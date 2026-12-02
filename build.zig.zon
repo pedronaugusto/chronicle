@@ -14,8 +14,8 @@
 
         // Durable files: every sync, atomic replace, batch and file identity.
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock#b789b8bc1bb713e0f6415e79ca372d997025f222",
-            .hash = "airlock-0.7.0-rfvu6FJHCQCIz2081j6R68Fj9HbQLzMndWNMqtEfC9HY",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.0#a8f9d3d3aae7b52315abe508b62fecf8be6056b2",
+            .hash = "airlock-0.8.0-rfvu6BpgCQBZ6TqduXh-YS2j5XIhXGSLOYaaiuVXvXSp",
         },
 
         // Test doubles, for the tests alone: no module a consumer builds
@@ -23,8 +23,8 @@
 
         // Record and index CRC-32C, with runtime CPU dispatch.
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp#cf071a1c916add8b3d1c39256325e3d1acd6b4f6",
-            .hash = "warp-0.5.0-JASxFaFcMQCJpopmDRt9VPcQNYTdC-DCcP7m9Nw9Ywl8",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.5.1#f84a1b687d93fb6f45292427ad5fcbabbaa0784e",
+            .hash = "warp-0.5.1-JASxFcBdMQDX6fs8eydVVddfgsJRcWLjhSFtWy-nb4I1",
         },
 
         .aegis = .{
@@ -42,8 +42,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#8a3c888cd048ecb522290aa32c96cd6528afd7ca",
-            .hash = "preflight-0.19.0-LX1ZwsJaIAC5FnwruUWz2GcABLrLnIY9MICowqN7t2zY",
+            .url = "git+https://github.com/pedronaugusto/preflight#e793930d01072c548ecfce29deb6dc101bf42d5a",
+            .hash = "preflight-0.20.0-LX1ZwrIOIQAYbbGAoE3d5N4dQcKhQhiE_32jnhR7rYLG",
         },
 
         .shakedown = .{

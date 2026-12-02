@@ -222,22 +222,23 @@ running them. CI also runs `bay docs -- usage --check`, and
 `bay check-consumer` builds a project that depends on chronicle with only aegis,
 strand, airlock and warp fetched.
 
-[CI](.github/workflows/ci.yml) has three tiers. The fast tier runs the source checks and
-the Debug suite with the examples on `ubuntu-latest`. The merge tier also runs the Debug
-suite on `macos-latest` and `windows-latest`. The release tier runs Debug and ReleaseSafe
-on all three hosts, ReleaseFast on Ubuntu, ReleaseSmall compile-only, every cross target,
-and the hardened profile: `bay hardened` (the suite with safety on and
-`std.testing.allocator` on shakedown's quarantine), `bay hardened-fuzz` (the properties
-under Zig's fuzzer) and, on x86_64 or aarch64 Linux, `bay hardened-tsan` (the suite under
-ThreadSanitizer). The merge and release tiers also run the Debug suite on Ubuntu with
-Zig master, a job that reports and never blocks.
+[CI](.github/workflows/ci.yml) has three tiers. The ci tier, on every push to main and every
+landing, runs the source checks, the documented snippets and the Debug suite with the examples
+on `ubuntu-latest`, `macos-latest` and `windows-latest`. The release tier, which a tag requires,
+adds ReleaseSafe on all three hosts and ReleaseFast on Ubuntu, the cross compile job, the
+Windows SDK and macOS links, and `bay hardened` (the suite with safety on and
+`std.testing.allocator` on shakedown's quarantine). The nightly tier runs ReleaseFast on macOS
+and Windows, the Debug suite on `ubuntu-24.04-arm`, `windows-11-arm` and musl, on riscv64 Linux
+under QEMU and on FreeBSD's own kernel under KVM, `bay hardened-fuzz` (the properties under
+Zig's fuzzer), `bay hardened-tsan` (the suite under ThreadSanitizer) and the fuzz job, and the
+Debug suite on Ubuntu with Zig master, a job that reports and never blocks.
 
 `bay bench` builds the benchmarks in [bench/](bench/) in ReleaseFast under
 `zig-out/bench` and runs each, one after another, over every workload it has; each says
 at its top how to run one workload alone. `bay test` runs each once with
 `--smoke`; CI times nothing.
 
-The release tier's compile-only jobs cover `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-linux-musl`,
+The release tier's cross compile job covers `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-linux-musl`,
 `x86_64-windows-gnu`, `aarch64-windows-gnu`, `x86_64-macos` and `aarch64-macos`.
 CRC32C uses [warp](https://github.com/pedronaugusto/warp), which selects its hardware
 kernel at run time, including in baseline builds. Additional Linux builds select
