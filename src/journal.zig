@@ -1679,7 +1679,19 @@ pub fn Journal(comptime Event: type) type {
             defer record_arena.deinit();
             var entries: [declared.count]std.ArrayList(field_index.format.Entry) = @splat(.empty);
             defer for (&entries) |*list| list.deinit(self.gpa);
-            while (try scan.next(io)) |line| {
+            // The scan opens the segment's file when it first reads, without
+            // the lock: compaction may have renamed a rewrite in and taken the
+            // file away since, as a read by key meets it (`Replay.gone`). The
+            // check under the lock below finds the segment changed, and
+            // nothing is written; one unchanged without its file is damage.
+            var gone = false;
+            while (scan.next(io) catch |err| switch (err) {
+                error.FileNotFound => taken: {
+                    gone = true;
+                    break :taken null;
+                },
+                else => |e| return e,
+            }) |line| {
                 _ = scan.takeBoundary();
                 if ((scan.walking() orelse break) != segment.base_seq) break;
                 const header = try line.parse({}, parseHeader);
@@ -1707,6 +1719,7 @@ pub fn Journal(comptime Event: type) type {
             const still = for (sealedSegments(s)) |now| {
                 if (now.base_seq == segment.base_seq) break now.bytes.eql(segment.bytes);
             } else false;
+            if (gone and still) return error.FileNotFound;
             if (still) inline for (0..declared.count) |i| if (needed[i]) {
                 const of = fileOf(segment, i);
                 try field_index.format.encode(self.gpa, of, entries[i].items, &s.indexes.buf);
