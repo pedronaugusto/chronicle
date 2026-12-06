@@ -17,6 +17,5 @@
       "cpu": "cortex_a72"
     }
   ],
-  "compile_once": false,
   "hardened": true
 }
