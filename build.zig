@@ -164,12 +164,11 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on chronicle by path, with strand, airlock
-    // and warp and nothing else to fetch: the build a consumer gets.
+    // A project that depends on chronicle by path, with the packages its
+    // manifest depends on and nothing else to fetch: the build a consumer gets.
     preflight.addConsumerCheck(b, p, .{
         .package = "chronicle",
         .program = p.path("ci/consumer.zig"),
-        .packages = &.{ aegis_dependency, p.dependency("strand", .{}), airlock_dependency, p.dependency("warp", .{}) },
     });
 }
 
