@@ -1,7 +1,7 @@
 .{
     .name = .chronicle,
     .version = "0.10.0",
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0xdc91dbecd4617a72,
     .dependencies = .{
 

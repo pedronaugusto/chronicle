@@ -189,7 +189,7 @@ exercises schema migration.
 
 ## Built with
 
-- [Zig](https://ziglang.org) 0.17.0 and its standard library; nothing is linked.
+- [Zig](https://ziglang.org) 0.17.1 and its standard library; nothing is linked.
 - [aegis](https://github.com/pedronaugusto/aegis) supplies the types that keep sequence
   numbers, byte counts and record counts apart, and the checked arithmetic on them.
 - [strand](https://github.com/pedronaugusto/strand) reads and writes each record's
