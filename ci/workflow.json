@@ -17,5 +17,8 @@
       "cpu": "cortex_a72"
     }
   ],
-  "hardened": true
+  "hardened": true,
+  "shards": {
+    "riscv64": 4
+  }
 }

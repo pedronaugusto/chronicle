@@ -227,11 +227,12 @@ landing, runs the source checks, the documented snippets and the Debug suite wit
 on `ubuntu-latest`, `macos-latest` and `windows-latest`. The release tier, which a tag requires,
 adds ReleaseSafe on all three hosts and ReleaseFast on Ubuntu, the cross compile job, the
 Windows SDK and macOS links, and `bay hardened` (the suite with safety on and
-`std.testing.allocator` on shakedown's quarantine). The nightly tier runs ReleaseFast on macOS
-and Windows, the Debug suite on `ubuntu-24.04-arm`, `windows-11-arm` and musl, on riscv64 Linux
-under QEMU and on FreeBSD's own kernel under KVM, `bay hardened-fuzz` (the properties under
-Zig's fuzzer), `bay hardened-tsan` (the suite under ThreadSanitizer) and the fuzz job, and the
-Debug suite on Ubuntu with Zig master, a job that reports and never blocks.
+`std.testing.allocator` on shakedown's quarantine). The nightly tier runs those again, the
+Debug suite on `ubuntu-24.04-arm`, musl and FreeBSD's own kernel under KVM, ReleaseSafe on
+`windows-11-arm` and, in four jobs, on riscv64 Linux under QEMU, `bay hardened-fuzz` (the
+properties under Zig's fuzzer), `bay hardened-tsan` (the suite under ThreadSanitizer), coverage
+and the fuzz job, and the Debug suite on Ubuntu with Zig master, a job that reports and never
+blocks.
 
 `bay bench` builds the benchmarks in [bench/](bench/) in ReleaseFast under
 `zig-out/bench` and runs each, one after another, over every workload it has; each says
