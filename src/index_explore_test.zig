@@ -138,13 +138,20 @@ fn scenario(io: Io, plan: Scenario) !void {
 }
 
 fn body(plan: Scenario, c: *shakedown.Case) anyerror!void {
-    const sim = try c.sim(.{ .fs = .{ .names = names }, .executor = .threads });
+    const sim = try c.sim(.{ .fs = .{ .names = names } });
     switch (sim.run(scenario, .{ sim.io(), plan })) {
         .finished => {},
         .failed => |err| return err,
         else => return error.Unfinished,
     }
 }
+
+/// The preemptions of the two searches that grow most with them, thousands of
+/// runs at two. A run's order is the simulation's, the same on every machine, so
+/// every native one searches them all. riscv64 is tested on a machine emulated
+/// instruction by instruction, where the two alone took ten minutes: it searches
+/// every order within one, some 250 runs each.
+const preemptions_of_longest: u8 = if (builtin.target.cpu.arch == .riscv64) 1 else 2;
 
 fn explore(plan: Scenario, preemptions: u8) !void {
     const searched = try shakedown.explore(testing.allocator, plan, body, .{ .preemptions = preemptions });
@@ -153,16 +160,16 @@ fn explore(plan: Scenario, preemptions: u8) !void {
     try testing.expect(searched.runs > 1);
 }
 
-test "a read by key meets a build and compaction taking its segment's file in every order within two preemptions" {
-    try explore(.{ .reader = true, .builder = false, .steps = .init(.{ .append_4 = .skip, .append_5 = .skip, .build = .during, .compact = .during }) }, 2);
+test "a read by key meets a build and compaction taking its segment's file in every order within its preemptions" {
+    try explore(.{ .reader = true, .builder = false, .steps = .init(.{ .append_4 = .skip, .append_5 = .skip, .build = .during, .compact = .during }) }, preemptions_of_longest);
 }
 
 test "a read by key meets the writer sealing a segment in every order within one preemption" {
     try explore(.{ .reader = true, .builder = false, .steps = .init(.{ .append_4 = .before, .append_5 = .during, .build = .skip, .compact = .skip }) }, 1);
 }
 
-test "a build meets compaction rewriting its segment in every order within two preemptions" {
-    try explore(.{ .reader = false, .builder = true, .steps = .init(.{ .append_4 = .skip, .append_5 = .skip, .build = .skip, .compact = .during }) }, 2);
+test "a build meets compaction rewriting its segment in every order within its preemptions" {
+    try explore(.{ .reader = false, .builder = true, .steps = .init(.{ .append_4 = .skip, .append_5 = .skip, .build = .skip, .compact = .during }) }, preemptions_of_longest);
 }
 
 test "a read by key and a build meet the writer and each other in every order within one preemption" {

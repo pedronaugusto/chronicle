@@ -61,7 +61,7 @@ fn tail(io: Io) !void {
 }
 
 fn body(_: void, c: *shakedown.Case) anyerror!void {
-    const sim = try c.sim(.{ .fs = .{ .names = names }, .executor = .threads });
+    const sim = try c.sim(.{ .fs = .{ .names = names } });
     switch (sim.run(tail, .{sim.io()})) {
         .finished => {},
         .failed => |err| return err,
