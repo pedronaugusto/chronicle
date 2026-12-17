@@ -130,9 +130,11 @@ pub fn dev(b: *std.Build, tools: type) void {
         });
         b.installArtifact(example);
         check_step.dependOn(&example.step);
+        // Each runs in a temporary directory of its own, which is under the
+        // caches: a suite compiled apart replays its runs where nothing it
+        // installed is carried.
         const run = b.addRunArtifact(example);
-        run.step.dependOn(b.getInstallStep());
-        run.setCwd(p.path("zig-out"));
+        run.setCwd(b.tmpPath());
         examples_step.dependOn(&run.step);
     }
     if (test_filter == null) test_step.dependOn(examples_step);
