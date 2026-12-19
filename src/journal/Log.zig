@@ -1552,7 +1552,7 @@ fn lastLineFrom(log: *Self, io: Io, file: Io.File, segment: Segment) OpenError!L
     var last: [1]u8 = undefined;
     const terminated = try file.readPositionalAll(io, &last, final.raw()) == 1 and last[0] == '\n';
     var reader = file.reader(io, &.{});
-    var tail: strand.jsonl.Tail(strand.json.Raw) = try .init(log.gpa, &reader, .{
+    var tail: strand.jsonl.Tail(strand.json.Raw, .{}) = try .init(log.gpa, &reader, .{
         .end = segment.bytes.raw(),
         .max_line_bytes = .fromRaw(std.math.maxInt(usize)),
         .skip_blank = false,

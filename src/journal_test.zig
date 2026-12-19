@@ -1506,7 +1506,7 @@ test "a record from an older schema goes through migrate" {
 
         fn f(arena: std.mem.Allocator, from_version: u32, event: chronicle.Raw) Journal.MigrateError!Event {
             if (from_version != 1) return error.Unmigratable;
-            const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}) catch |err| switch (err) {
+            const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Unmigratable,
             };
@@ -1591,7 +1591,7 @@ test "an older record kept as its bytes is a slice of its line, and checked" {
             fn f(arena: std.mem.Allocator, from_version: u32, event: chronicle.Raw) chronicle.Journal(Keeping).MigrateError!Keeping {
                 if (from_version != 1) return error.Unmigratable;
                 const V1 = union(enum) { created: struct { id: u32, title: []const u8 } };
-                const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}) catch return error.Unmigratable;
+                const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}, .{}) catch return error.Unmigratable;
                 return .{ .created = .{ .id = old.created.id, .name = old.created.title } };
             }
         }.f;
@@ -5852,7 +5852,7 @@ fn fuzzOpen(_: void, c: *shakedown.Case) anyerror!void {
     // Bounded so that a generated run of `[` cannot recurse the JSON parser
     // deeper than a stack holds. A journal record is not adversarial input.
     var buffer: [1024]u8 = undefined;
-    try checkOpen(c.io(), gen.bytesInto(c.source, &buffer));
+    try checkOpen(std.testing.io, gen.bytesInto(c.source, &buffer));
 }
 
 fn checkOpen(io: std.Io, bytes: []const u8) anyerror!void {
@@ -5924,7 +5924,7 @@ test "a segment whose first line is arbitrary" {
 
 fn fuzzFraming(_: void, c: *shakedown.Case) anyerror!void {
     var buffer: [256]u8 = undefined;
-    try checkFraming(c.io(), gen.bytesInto(c.source, &buffer));
+    try checkFraming(std.testing.io, gen.bytesInto(c.source, &buffer));
 }
 
 fn checkFraming(io: std.Io, head: []const u8) anyerror!void {
@@ -5972,7 +5972,7 @@ test "an arbitrary index file is a cache, never an answer" {
 
 fn fuzzIndex(_: void, c: *shakedown.Case) anyerror!void {
     var buffer: [512]u8 = undefined;
-    try checkIndex(c.io(), gen.bytesInto(c.source, &buffer));
+    try checkIndex(std.testing.io, gen.bytesInto(c.source, &buffer));
 }
 
 fn checkIndex(io: std.Io, bytes: []const u8) anyerror!void {
@@ -6015,7 +6015,7 @@ test "a sequence of calls, cut off part-way through" {
 }
 
 fn fuzzCrash(_: void, c: *shakedown.Case) anyerror!void {
-    const io = c.io();
+    const io = std.testing.io;
     const helper = test_options.lock_helper;
 
     var ws = try Workspace.init("log");
@@ -6131,7 +6131,7 @@ test "an arbitrary cursor file names a place in the log or an error" {
 
 fn fuzzCursor(_: void, c: *shakedown.Case) anyerror!void {
     var buffer: [512]u8 = undefined;
-    try checkCursor(c.io(), gen.bytesInto(c.source, &buffer));
+    try checkCursor(std.testing.io, gen.bytesInto(c.source, &buffer));
 }
 
 fn checkCursor(io: std.Io, bytes: []const u8) anyerror!void {
@@ -6189,7 +6189,7 @@ test "openWithSnapshot over an arbitrary snapshot file" {
 
 fn fuzzSnapshot(_: void, c: *shakedown.Case) anyerror!void {
     var buffer: [1024]u8 = undefined;
-    try checkSnapshot(c.io(), gen.bytesInto(c.source, &buffer));
+    try checkSnapshot(std.testing.io, gen.bytesInto(c.source, &buffer));
 }
 
 fn checkSnapshot(io: std.Io, bytes: []const u8) anyerror!void {
@@ -6318,7 +6318,7 @@ test "what is appended is what is read back, and folds the same" {
 
 fn fuzzRoundTrip(_: void, c: *shakedown.Case) anyerror!void {
     const s = c.source;
-    const io = c.io();
+    const io = std.testing.io;
     var ws = try Workspace.init("log");
     defer ws.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -6465,7 +6465,7 @@ fn damageSegment(a: std.mem.Allocator, ws: *Workspace, s: *shakedown.Source, cou
 
 fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
     const s = c.source;
-    const io = c.io();
+    const io = std.testing.io;
     var ws = try Workspace.init("log");
     defer ws.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -6574,7 +6574,7 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
 fn isJson(bytes: []const u8) bool {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    _ = strand.json.parseLeaky(strand.json.Value, arena.allocator(), bytes, .{}) catch return false;
+    _ = strand.json.parseLeaky(strand.json.Value, arena.allocator(), bytes, .{}, .{}) catch return false;
     return true;
 }
 
@@ -6601,7 +6601,7 @@ test "records checksummed and linked, but otherwise anything" {
 
 fn fuzzRecords(_: void, c: *shakedown.Case) anyerror!void {
     const s = c.source;
-    const io = c.io();
+    const io = std.testing.io;
     var ws = try Workspace.init("log");
     defer ws.deinit();
 
@@ -6719,7 +6719,7 @@ fn isLogName(name: []const u8) bool {
 
 fn fuzzStrayName(_: void, c: *shakedown.Case) anyerror!void {
     const s = c.source;
-    const io = c.io();
+    const io = std.testing.io;
     var ws = try Workspace.init("log");
     defer ws.deinit();
     {
@@ -7557,7 +7557,7 @@ test "copySince owns dynamic Value keys strings containers and number spelling" 
     const J = chronicle.Journal(strand.json.Value);
     const Migration = struct {
         fn migrate(a: std.mem.Allocator, _: u32, _: chronicle.Raw) J.MigrateError!strand.json.Value {
-            return strand.json.parseLeaky(strand.json.Value, a, "{\"key\":[\"text\",1e2]}", .{}) catch |err| switch (err) {
+            return strand.json.parseLeaky(strand.json.Value, a, "{\"key\":[\"text\",1e2]}", .{}, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Unmigratable,
             };

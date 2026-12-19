@@ -40,7 +40,7 @@ const implementation = @import("journal.zig");
 /// `unknown` arm of this type holds, and an `Event` of its own for a journal
 /// that carries events it does not read. It is strand's `json.Raw`, read back
 /// as a slice of the record's line; `strand.json.parseLeaky(T, arena,
-/// raw.bytes, .{})` reads it as a type.
+/// raw.bytes, .{}, .{})` reads it as a type.
 pub const Raw = strand.json.Raw;
 
 /// Where a record sits in the sequence, and so where a reader has got to.
@@ -290,7 +290,7 @@ pub fn Journal(comptime Event: type) type {
         /// `arena` is the arena that owns the record being built, and `event`
         /// is the record's `ev` member as its bytes, checked as JSON: a slice
         /// of the record's line, which lasts as long as the record does.
-        /// `event.parse(Old, arena, .{})` reads the old shape as a type,
+        /// `event.parse(Old, arena, .{}, .{})` reads the old shape as a type,
         /// with its strings borrowed from the line where they need no
         /// unescaping. What the hook allocates from `arena` — that parse, a
         /// string put together, a slice of the new form — lasts exactly as
