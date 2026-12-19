@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-19
+
 ### Breaking
 
 - A journal holds many streams, and a segment `compact` rewrote to take a truncated stream's events out says so in its header as format 2: chronicle 0.10 and older refuse such a segment by its header (`UnsupportedFormat`) rather than misread a stub. A journal no stream was truncated in keeps format 1 throughout.
@@ -33,7 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - chronicle's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass.
 - The crash sweeps' contexts allocate from what shakedown hands them, the simulation's allocator in `setUp` and the recovery's in `recover` and `check`, where they used the testing allocator, whose stack trace per allocation made the index crash sweeps take 33 s each in Debug, close enough to the test runner's 120 s bound that a loaded machine ran them out; they take about 2 s, and a leak in a recovery fails the sweep at its crash point.
 - A sealed segment's stream index (`<base>.sdx`) is a field index file: the exact index named `stream`, each stream's id kept whole and each record's version beside its seq and offset, after a split-block Bloom filter, with a CRC-32C, every byte of its header written in its place, little endian, so a segment's index file is the same bytes on every host and whoever writes it; it is written under a temporary name and renamed into place, with no sync. A stream index in the format before reads as none and is rebuilt from its segment when first read.
-- Pins aegis 0.5.0, airlock 0.8.1, warp 0.5.1 and strand 0.16.0, so a build has one aegis, one airlock and one warp; development on shakedown 0.8.0, preflight f88f05f and reactor 0.10.0, and the workflow generated for that preflight's ci, release and nightly tiers (its Linux release legs in pairs, its Windows links in one job and its riscv64 suite in three shards). The directory and files the log opens are owned by aegis's `own.Dir` and `own.File`, where the log declared owners of its own over them.
+- Pins aegis 0.5.0, airlock 0.8.1, warp 0.5.1 and strand 0.16.0, so a build has one aegis, one airlock and one warp; development on shakedown 0.8.0, preflight 0.20.1 and reactor 0.10.0, and the workflow generated for that preflight's ci, release and nightly tiers (its Linux release legs in pairs, its Windows links in one job and its riscv64 suite in three shards). The directory and files the log opens are owned by aegis's `own.Dir` and `own.File`, where the log declared owners of its own over them.
 - The sync tests name the call the BSDs make, a plain fsync, for an append's sync and each file a backup copies.
 - When there is no memory to keep a stream's head, chronicle logs that at debug level (scope `chronicle`) and goes on without it, where it went on silently.
 - The backup test asserts the device calls airlock plans for a batch, where it expected one flush on Windows too (Windows has no barrier, so a batch flushes before its renames and after); the backup's documentation says the same.
@@ -819,7 +821,8 @@ back.
 - Fuzz tests over arbitrary journal and snapshot file contents, because the
   file shapes this package exists to survive are the ones nobody chose.
 
-[Unreleased]: https://github.com/pedronaugusto/chronicle/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/chronicle/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/pedronaugusto/chronicle/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/pedronaugusto/chronicle/compare/v0.9.6...v0.10.0
 [0.9.6]: https://github.com/pedronaugusto/chronicle/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/pedronaugusto/chronicle/compare/v0.9.4...v0.9.5
