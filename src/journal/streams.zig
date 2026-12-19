@@ -482,6 +482,7 @@ pub const Book = struct {
 //=========================================================================
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a stream id is printable ASCII with neither quote nor backslash, 1 to 255 bytes" {
     try testing.expect(valid("order-7"));
@@ -512,16 +513,16 @@ test "a stream index finds each stream's records and refuses one of other bytes"
     try encode(gpa, .fromRaw(10), .fromRaw(200), &placed, &out);
     const of: Index.Of = .{ .base_seq = .fromRaw(10), .bytes = .fromRaw(200) };
     const index = try Index.parse(.init(out.items), of);
-    try testing.expectEqual(@as(u32, 2), index.streams);
+    try expect.equal(@as(u32, 2), index.streams);
     const b = index.find("b").?;
-    try testing.expectEqual(@as(usize, 2), b.len());
-    try testing.expectEqual(StreamVersion.fromRaw(2), b.last().version);
-    try testing.expectEqual(Bytes.fromRaw(40), b.at(0).offset);
-    try testing.expectEqual(Seq.fromRaw(11), index.find("a").?.at(0).seq);
+    try expect.equal(@as(usize, 2), b.len());
+    try expect.equal(StreamVersion.fromRaw(2), b.last().version);
+    try expect.equal(Bytes.fromRaw(40), b.at(0).offset);
+    try expect.equal(Seq.fromRaw(11), index.find("a").?.at(0).seq);
     try testing.expect(index.find("c") == null);
-    try testing.expectError(error.NotStreamIndex, Index.parse(.init(out.items), .{ .base_seq = .fromRaw(10), .bytes = .fromRaw(201) }));
+    try expect.failure(error.NotStreamIndex, Index.parse(.init(out.items), .{ .base_seq = .fromRaw(10), .bytes = .fromRaw(201) }));
     out.items[out.items.len - 10] ^= 1;
-    try testing.expectError(error.NotStreamIndex, Index.parse(.init(out.items), of));
+    try expect.failure(error.NotStreamIndex, Index.parse(.init(out.items), of));
 }
 
 test "a field index whose checksum holds is still no stream index when its ids or versions are not a journal's" {
@@ -542,7 +543,7 @@ test "a field index whose checksum holds is still no stream index when its ids o
     defer out.deinit(gpa);
     for (cases) |entries| {
         try format.encode(gpa, indexOf(of.base_seq, of.bytes), &entries, &out);
-        try testing.expectError(error.NotStreamIndex, Index.parse(.init(out.items), of));
+        try expect.failure(error.NotStreamIndex, Index.parse(.init(out.items), of));
     }
 }
 
@@ -552,10 +553,10 @@ test "a truncation point put back is the one it was, an absent one absent again"
     try book.setTruncation("a", .fromRaw(3));
     try book.setTruncation("a", .fromRaw(7));
     book.restoreTruncation("a", .fromRaw(3));
-    try testing.expectEqual(StreamVersion.fromRaw(3), book.truncation("a"));
+    try expect.equal(StreamVersion.fromRaw(3), book.truncation("a"));
     try book.setTruncation("b", .fromRaw(5));
     book.restoreTruncation("b", no_version);
-    try testing.expectEqual(no_version, book.truncation("b"));
+    try expect.equal(no_version, book.truncation("b"));
     try testing.expect(book.truncations.get("b") == null);
 }
 
@@ -566,7 +567,7 @@ test "the heads find every stream they keep after their memory grew and moved" {
     for (0..1000) |i| heads.put(try std.mem.print(&buf, "s-{d}", .{i}), .{ .version = .fromRaw(i + 1) });
     for (0..1000) |i| {
         const head = heads.get(try std.mem.print(&buf, "s-{d}", .{i})) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(StreamVersion.fromRaw(i + 1), head.version);
+        try expect.equal(StreamVersion.fromRaw(i + 1), head.version);
     }
 }
 
@@ -578,10 +579,10 @@ test "the heads keep the streams touched most recently, up to their capacity" {
     _ = heads.get("a");
     heads.put("c", .{ .version = .fromRaw(3) });
     try testing.expect(heads.get("b") == null);
-    try testing.expectEqual(StreamVersion.fromRaw(1), heads.get("a").?.version);
-    try testing.expectEqual(StreamVersion.fromRaw(3), heads.get("c").?.version);
+    try expect.equal(StreamVersion.fromRaw(1), heads.get("a").?.version);
+    try expect.equal(StreamVersion.fromRaw(3), heads.get("c").?.version);
     heads.put("a", .{ .version = .fromRaw(5) });
-    try testing.expectEqual(StreamVersion.fromRaw(5), heads.get("a").?.version);
+    try expect.equal(StreamVersion.fromRaw(5), heads.get("a").?.version);
     heads.clear();
     try testing.expect(heads.get("a") == null);
 }

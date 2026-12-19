@@ -242,6 +242,7 @@ pub const Summaries = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn encoded(entries: []const format.Entry, kind: format.Kind) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -260,7 +261,7 @@ test "a read asks for its key's postings past where it stands, by seq, and a sum
     const a: Asked = .exactKey("a");
     try testing.expect(a.admits(.of(index)));
     try a.postingsIn(gpa, index, .fromRaw(1), &out);
-    try testing.expectEqual(1, out.items.len);
+    try expect.equal(1, out.items.len);
     try testing.expect(out.items[0].seq.eql(.fromRaw(3)));
     const none: Asked = .exactKey(&@as([format.max_key_bytes + 1]u8, @splat('x')));
     try testing.expect(none == .none and !none.admits(.of(index)));
@@ -270,7 +271,7 @@ test "a read asks for its key's postings past where it stands, by seq, and a sum
     const oindex = try format.Index.parse(.init(ordered), .{ .base_seq = .fromRaw(1), .segment_bytes = .fromRaw(4096), .name = "k", .version = 1, .kind = .ordered });
     const r: Asked = .between(2, 9);
     try r.postingsIn(gpa, oindex, values.beginning, &out);
-    try testing.expectEqual(3, out.items.len);
+    try expect.equal(3, out.items.len);
     for (out.items, 1..) |p, seq| try testing.expect(p.seq.eql(.fromRaw(seq)));
     try testing.expect(!Asked.between(10, 20).admits(.of(oindex)));
     try testing.expect(Asked.between(9, 9).admits(.of(oindex)));
@@ -289,7 +290,7 @@ test "summaries are kept under their limit, the least recently used dropped firs
     try s.put(gpa, .{ .base_seq = 2, .segment_bytes = 1, .index = 0 }, index);
     _ = s.get(.{ .base_seq = 1, .segment_bytes = 1, .index = 0 });
     try s.put(gpa, .{ .base_seq = 3, .segment_bytes = 1, .index = 0 }, index);
-    try testing.expectEqual(2, s.count());
+    try expect.equal(2, s.count());
     try testing.expect(s.get(.{ .base_seq = 2, .segment_bytes = 1, .index = 0 }) == null);
     try testing.expect(s.get(.{ .base_seq = 1, .segment_bytes = 1, .index = 0 }) != null);
     try s.markStale(gpa, .{ .base_seq = 3, .segment_bytes = 1, .index = 0 });
@@ -297,7 +298,7 @@ test "summaries are kept under their limit, the least recently used dropped firs
     var tiny: Summaries = .init(.fromRaw(1));
     defer tiny.deinit(gpa);
     try tiny.put(gpa, .{ .base_seq = 1, .segment_bytes = 1, .index = 0 }, index);
-    try testing.expectEqual(0, tiny.count());
+    try expect.equal(0, tiny.count());
 }
 
 test "the summaries of segments of a million distinct keys each stay under the default summary memory" {

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const gen = shakedown.gen;
 const strand = @import("journal/jsonl.zig").strand;
@@ -62,30 +63,30 @@ fn checkEnvelope(line: []const u8) !void {
     const any: json.Accept = .{ .duplicates = null };
     const fields = read({}, line);
     const parsed = json.parseLeaky(json.Value, a, line, any, .{}) catch {
-        try testing.expectError(error.NotRecord, fields);
+        try expect.failure(error.NotRecord, fields);
         return;
     };
-    if (parsed != .object) return testing.expectError(error.NotRecord, fields);
+    if (parsed != .object) return expect.failure(error.NotRecord, fields);
     const members = parsed.object;
     inline for (names) |name| {
         var count: usize = 0;
         for (members) |member| {
             if (std.mem.eql(u8, member.key, name)) count += 1;
         }
-        if (count > 1) return testing.expectError(error.NotRecord, fields);
+        if (count > 1) return expect.failure(error.NotRecord, fields);
     }
     const found = try fields;
     for (members) |member| inline for (names[0..6]) |name| if (std.mem.eql(u8, member.key, name)) {
-        try testing.expectEqualDeep(member.value, try json.parseLeaky(json.Value, a, @field(found, name).?, any, .{}));
+        try expect.equalDeep(member.value, try json.parseLeaky(json.Value, a, @field(found, name).?, any, .{}));
     };
     for (members) |member| if (std.mem.eql(u8, member.key, "ev")) {
-        try testing.expectEqualDeep(member.value, try json.parseLeaky(json.Value, a, line[found.ev.?.from..found.ev.?.to], any, .{}));
+        try expect.equalDeep(member.value, try json.parseLeaky(json.Value, a, line[found.ev.?.from..found.ev.?.to], any, .{}));
     };
     const last = if (members.len == 0) null else members[members.len - 1];
     const closes = last != null and std.mem.eql(u8, last.?.key, "c") and last.?.value == .number and json.intOf(u32, last.?.value.number) != null;
-    try testing.expectEqual(closes, found.trailer != null);
+    try expect.equal(closes, found.trailer != null);
     if (found.trailer) |t| {
-        try testing.expectEqual(json.intOf(u32, last.?.value.number).?, t.c);
+        try expect.equal(json.intOf(u32, last.?.value.number).?, t.c);
         // Everything the object holds before `c`, and the comma after it.
         try testing.expect(line.ptr == t.covered.ptr and t.covered.len < line.len);
         try testing.expect(line[t.covered.len] == ',' or (members.len == 1 and line[t.covered.len] == '{'));
@@ -104,15 +105,15 @@ fn checkEnvelope(line: []const u8) !void {
     const written = try a.print("{s},\"c\":{d}}}", .{ prefix, if (found.trailer) |t| t.c else 7 });
     const again = try read({}, written);
     const other = try again.head();
-    try testing.expectEqual(head.seq, other.seq);
-    try testing.expectEqual(head.at, other.at);
-    try testing.expectEqual(head.v, other.v);
-    try testing.expectEqual(head.p, other.p);
-    try testing.expectEqual(head.batch, other.batch);
+    try expect.equal(head.seq, other.seq);
+    try expect.equal(head.at, other.at);
+    try expect.equal(head.v, other.v);
+    try expect.equal(head.p, other.p);
+    try expect.equal(head.batch, other.batch);
     try testing.expectEqualStrings(line[head.ev.from..head.ev.to], written[other.ev.from..other.ev.to]);
     try testing.expectEqualStrings(prefix, again.trailer.?.covered);
-    try testing.expectEqual(head.batch, again.batchOf());
-    try testing.expectEqual(@as(?u32, head.p), again.backLink());
+    try expect.equal(head.batch, again.batchOf());
+    try expect.equal(@as(?u32, head.p), again.backLink());
 }
 
 fn fuzzEnvelope(_: void, case: *shakedown.Case) anyerror!void {

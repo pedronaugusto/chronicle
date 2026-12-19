@@ -3,6 +3,7 @@
 //! 0x12345678. The input formula below covers every length through 33 and
 //! +/-9 bytes at 64, 192, 256, 768, 1024, 4096, 24576, 49152, 65536, 98304.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const chronicle = @import("chronicle.zig");
 const warp = @import("warp");
 const shakedown = @import("shakedown");
@@ -19,13 +20,13 @@ test "CRC-32C preserves the old implementation's captured outputs" {
         const expected = std.mem.readInt(u32, row[8..12], .little);
         const continued = std.mem.readInt(u32, row[12..16], .little);
         const bytes = buf[offset..][0..len];
-        try std.testing.expectEqual(expected, chronicle.checksum(bytes));
-        try std.testing.expectEqual(continued, warp.crc32c(0x12345678, bytes));
+        try expect.equal(expected, chronicle.checksum(bytes));
+        try expect.equal(continued, warp.crc32c(0x12345678, bytes));
         const cut = len / 2;
         var running: warp.Crc32c = .init;
         running.update(bytes[0..cut]);
         running.update(bytes[cut..]);
-        try std.testing.expectEqual(expected, running.final());
+        try expect.equal(expected, running.final());
     }
 }
 
@@ -38,8 +39,8 @@ fn checksumChunks(_: void, case: *shakedown.Case) anyerror!void {
     running.update(&.{});
     running.update(bytes[cut..]);
     const expected = std.hash.crc.@"CRC-32/ISCSI".hash(bytes);
-    try std.testing.expectEqual(expected, chronicle.checksum(bytes));
-    try std.testing.expectEqual(expected, running.final());
+    try expect.equal(expected, chronicle.checksum(bytes));
+    try expect.equal(expected, running.final());
 }
 
 fn byte(source: *shakedown.Source) u8 {

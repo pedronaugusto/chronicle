@@ -7,6 +7,7 @@ const shakedown = @import("shakedown");
 const format = @import("journal/index.zig").format;
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const gen = shakedown.gen;
 const Entry = format.Entry;
 const Index = format.Index;
@@ -54,7 +55,7 @@ fn exactOne(_: void, case: *shakedown.Case) anyerror!void {
     const file = try encoded(shuffled, of);
     defer gpa.free(file);
     const index = try Index.parse(.init(file), of);
-    try testing.expectEqual(@as(u32, @intCast(n)), index.postings);
+    try expect.equal(@as(u32, @intCast(n)), index.postings);
     // Each key drawn, and a stranger, read back as the entries with that key, oldest first.
     var probe: [12]u8 = undefined;
     const stranger = drawKey(s, &probe);
@@ -67,10 +68,10 @@ fn exactOne(_: void, case: *shakedown.Case) anyerror!void {
             try testing.expect(at < run.end);
             const p = index.at(at);
             try testing.expect(p.seq.eql(e.seq) and p.offset.eql(e.offset));
-            try testing.expectEqual(if (extra) e.extra else 0, p.extra);
+            try expect.equal(if (extra) e.extra else 0, p.extra);
             at += 1;
         }
-        try testing.expectEqual(run.end, at);
+        try expect.equal(run.end, at);
     }
 }
 
@@ -102,7 +103,7 @@ fn orderedOne(_: void, case: *shakedown.Case) anyerror!void {
             return a.word < b.word or (a.word == b.word and a.seq.compare(b.seq) == .lt);
         }
     }.lessThan);
-    try testing.expectEqual(m, run.end - run.first);
+    try expect.equal(m, run.end - run.first);
     for (expected[0..m], run.first..) |e, i| try testing.expect(index.at(i).seq.eql(e.seq));
 }
 
@@ -118,7 +119,7 @@ test "ordered keys keep their order, signed ones across zero" {
     try testing.expect(format.orderedKey(@as(i64, -1)) < format.orderedKey(@as(i64, 0)));
     try testing.expect(format.orderedKey(@as(i64, std.math.minInt(i64))) < format.orderedKey(@as(i64, -1)));
     try testing.expect(format.orderedKey(@as(i32, 7)) < format.orderedKey(@as(i64, 8)));
-    try testing.expectEqual(@as(u64, 9), format.orderedKey(@as(u64, 9)));
+    try expect.equal(@as(u64, 9), format.orderedKey(@as(u64, 9)));
 }
 
 test "an index of another segment or another index, or damaged anywhere, is refused" {
@@ -134,29 +135,29 @@ test "an index of another segment or another index, or damaged anywhere, is refu
     _ = try Index.parse(.init(file), of);
     var other = of;
     other.base_seq = .fromRaw(101);
-    try testing.expectError(error.NotIndex, Index.parse(.init(file), other));
+    try expect.failure(error.NotIndex, Index.parse(.init(file), other));
     other = of;
     other.segment_bytes = .fromRaw(segment_bytes + 1);
-    try testing.expectError(error.NotIndex, Index.parse(.init(file), other));
+    try expect.failure(error.NotIndex, Index.parse(.init(file), other));
     other = of;
     other.name = "kind";
-    try testing.expectError(error.NotIndex, Index.parse(.init(file), other));
+    try expect.failure(error.NotIndex, Index.parse(.init(file), other));
     other = of;
     other.version = 4;
-    try testing.expectError(error.NotIndex, Index.parse(.init(file), other));
+    try expect.failure(error.NotIndex, Index.parse(.init(file), other));
     other = of;
     other.extra = false;
-    try testing.expectError(error.NotIndex, Index.parse(.init(file), other));
+    try expect.failure(error.NotIndex, Index.parse(.init(file), other));
     other = of;
     other.kind = .ordered;
-    try testing.expectError(error.NotIndex, Index.parse(.init(file), other));
+    try expect.failure(error.NotIndex, Index.parse(.init(file), other));
     // Every shorter file, and every bit flipped.
-    for (0..file.len) |len| try testing.expectError(error.NotIndex, Index.parse(.init(file[0..len]), of));
+    for (0..file.len) |len| try expect.failure(error.NotIndex, Index.parse(.init(file[0..len]), of));
     const copy = try gpa.dupe(u8, file);
     defer gpa.free(copy);
     for (0..copy.len * 8) |bit| {
         copy[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
-        try testing.expectError(error.NotIndex, Index.parse(.init(copy), of));
+        try expect.failure(error.NotIndex, Index.parse(.init(copy), of));
         copy[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
     }
 }
@@ -166,10 +167,10 @@ test "a posting outside its segment, or before its first record, is refused thou
     const of = ofKind(.exact, false);
     const outside = try encoded(&.{.exact("a", .fromRaw(100), .fromRaw(segment_bytes), 0)}, of);
     defer gpa.free(outside);
-    try testing.expectError(error.NotIndex, Index.parse(.init(outside), of));
+    try expect.failure(error.NotIndex, Index.parse(.init(outside), of));
     const before = try encoded(&.{.exact("a", .fromRaw(99), .fromRaw(0), 0)}, of);
     defer gpa.free(before);
-    try testing.expectError(error.NotIndex, Index.parse(.init(before), of));
+    try expect.failure(error.NotIndex, Index.parse(.init(before), of));
 }
 
 /// Any bytes, or a good file with its bytes changed and its checksum made
@@ -216,13 +217,13 @@ test "a file's header is the same bytes on every host, its zero bytes zero, and 
         [_]u8{ 3, 0, 0, 0 } ++ [_]u8{ 0, 0, 0, 0 } ++ [_]u8{ 1, 0, 0, 0 } ++ // version, keys, postings
         [_]u8{ 16, 0, 0, 0 } ++ [_]u8{ 0, 0, 0, 0 } ++ [_]u8{ 0, 0, 0, 0 } ++ // summary and heap bytes, zero
         [_]u8{ 100, 0, 0, 0, 0, 0, 0, 0 } ++ [_]u8{ 0, 0, 16, 0, 0, 0, 0, 0 }; // base seq, segment bytes
-    try testing.expectEqualSlices(u8, expected, file[0..expected.len]);
+    try expect.equalSlices(u8, expected, file[0..expected.len]);
     for ([_]usize{ 15, 36, 39 }) |at| {
         const copy = try gpa.dupe(u8, file);
         defer gpa.free(copy);
         copy[at] = 1;
         std.mem.writeInt(u32, copy[copy.len - 4 ..][0..4], @import("warp").Crc32c.hash(copy[0 .. copy.len - 4]), .little);
-        try testing.expectError(error.NotIndex, Index.parse(.init(copy), of));
+        try expect.failure(error.NotIndex, Index.parse(.init(copy), of));
         try testing.expect(!format.describes(copy, of));
     }
 }

@@ -4,6 +4,7 @@
 //! segments.
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const chronicle = @import("chronicle.zig");
 const format = @import("journal/index.zig").format;
@@ -100,21 +101,21 @@ test "each sealed segment has its declared indexes beside it, holding its record
         var key: [8]u8 = undefined;
         std.mem.writeInt(u64, &key, 1, .little);
         const run = accounts.find(&key);
-        try testing.expectEqual(2, run.end - run.first);
-        try testing.expectEqual(@as(u64, 1), accounts.at(run.first).seq.raw());
-        try testing.expectEqual(@as(u64, 3), accounts.at(run.first + 1).seq.raw());
+        try expect.equal(2, run.end - run.first);
+        try expect.equal(@as(u64, 1), accounts.at(run.first).seq.raw());
+        try expect.equal(@as(u64, 3), accounts.at(run.first + 1).seq.raw());
     }
     {
         const amounts = (try readIndex(dir, 4, "amount", .ordered, &bytes)).?;
         defer testing.allocator.free(bytes);
         const run = amounts.range(format.orderedKey(@as(i64, 5)), format.orderedKey(@as(i64, 100)));
-        try testing.expectEqual(2, run.end - run.first);
-        try testing.expectEqual(@as(u64, 4), amounts.at(run.first).seq.raw());
+        try expect.equal(2, run.end - run.first);
+        try expect.equal(@as(u64, 4), amounts.at(run.first).seq.raw());
     }
     {
         const notes = (try readIndex(dir, 4, "note", .exact, &bytes)).?;
         defer testing.allocator.free(bytes);
-        try testing.expectEqual(@as(u32, 1), notes.keys);
+        try expect.equal(@as(u32, 1), notes.keys);
         try testing.expectEqualStrings("rent", notes.keyAt(0));
     }
     // The active segment has none yet.
@@ -129,10 +130,10 @@ test "a key past 255 bytes refuses its record before anything is written" {
     defer journal.deinit(io);
     _ = try journal.append(io, .fromRaw(0), paid(1, 1));
     var long: [256]u8 = @splat('n');
-    try testing.expectError(error.KeyTooLong, journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = 1, .note = &long } }));
+    try expect.failure(error.KeyTooLong, journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = 1, .note = &long } }));
     const entries = [_]Journal.Entry{ .{ .at = .fromRaw(0), .event = paid(2, 2) }, .{ .at = .fromRaw(0), .event = .{ .paid = .{ .account = 1, .amount = 1, .note = &long } } } };
-    try testing.expectError(error.KeyTooLong, journal.appendAll(io, &entries, .atomic));
-    try testing.expectEqual(chronicle.Seq.fromRaw(1), try journal.lastSeq(io));
+    try expect.failure(error.KeyTooLong, journal.appendAll(io, &entries, .atomic));
+    try expect.equal(chronicle.Seq.fromRaw(1), try journal.lastSeq(io));
 }
 
 test "past its index memory the active segment is sealed early, each sealed one indexed whole" {
@@ -183,7 +184,7 @@ test "a segment open before the journal was seals without index files; the next 
     try testing.expect(try readIndex(dir, 1, "account", .exact, &bytes) == null);
     const second = (try readIndex(dir, 3, "account", .exact, &bytes)).?;
     testing.allocator.free(bytes);
-    try testing.expectEqual(@as(u32, 2), second.postings);
+    try expect.equal(@as(u32, 2), second.postings);
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
@@ -206,11 +207,11 @@ test "a cut inside a sealed segment removes its index files, which appends could
         var bytes: []u8 = &.{};
         const sealed = (try readIndex(dir, 1, "account", .exact, &bytes)).?;
         testing.allocator.free(bytes);
-        try testing.expectEqual(@as(u32, 3), sealed.postings);
+        try expect.equal(@as(u32, 3), sealed.postings);
         try journal.truncateAfter(io, .fromRaw(2));
         var name_buf: [64]u8 = undefined;
         for ([_][]const u8{ "account", "amount" }) |name| {
-            try testing.expectError(error.FileNotFound, dir.access(io, fileName(&name_buf, 1, name), .{}));
+            try expect.failure(error.FileNotFound, dir.access(io, fileName(&name_buf, 1, name), .{}));
         }
         // The same record again: segment 1 is as long as it was, with other contents.
         _ = try journal.append(io, .fromRaw(0), paid(7, 1));

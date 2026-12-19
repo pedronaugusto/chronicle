@@ -5,6 +5,7 @@
 //! swapped, or lying with their checksums whole.
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const shakedown = @import("shakedown");
 const chronicle = @import("chronicle.zig");
@@ -211,7 +212,7 @@ fn modelOne(_: void, case: *shakedown.Case) anyerror!void {
                     try testing.expect(calls <= 64);
                 }
                 const status = try journal.indexStatus(io);
-                for (status.indexes) |each| try testing.expectEqual(0, each.missing);
+                for (status.indexes) |each| try expect.equal(0, each.missing);
             },
             else => {
                 try damage(s, io, dir);
@@ -230,7 +231,7 @@ fn modelOne(_: void, case: *shakedown.Case) anyerror!void {
             const walk = try q.read(journal, io, .after(.fromRaw(0)));
             defer walk.deinit(io);
             try readSeqs(walk, io, q, std.math.maxInt(usize), &got);
-            try testing.expectEqualSlices(u64, want.items, got.items);
+            try expect.equalSlices(u64, want.items, got.items);
         }
     }
 
@@ -244,15 +245,15 @@ fn modelOne(_: void, case: *shakedown.Case) anyerror!void {
         defer walk.deinit(io);
         const first = gen.intRange(s, usize, 0, want.items.len);
         try readSeqs(walk, io, q, first, &got);
-        try testing.expectEqualSlices(u64, want.items[0..got.items.len], got.items);
+        try expect.equalSlices(u64, want.items[0..got.items.len], got.items);
         const position = walk.position();
         const again = try q.read(journal, io, position);
         defer again.deinit(io);
         try readSeqs(again, io, q, std.math.maxInt(usize), &rest);
-        try testing.expectEqualSlices(u64, want.items[got.items.len..], rest.items);
+        try expect.equalSlices(u64, want.items[got.items.len..], rest.items);
         try walk.rearmAt(io, position);
         try readSeqs(walk, io, q, std.math.maxInt(usize), &rest);
-        try testing.expectEqualSlices(u64, want.items[got.items.len..], rest.items);
+        try expect.equalSlices(u64, want.items[got.items.len..], rest.items);
     }
 }
 
@@ -271,9 +272,9 @@ test "every read by key or range equals a full replay filtered by it, from any p
 }
 
 test "a read's key is the index's own type, and an ordered index is read by one key or a range" {
-    try testing.expectEqual(u64, Journal.KeyOf("account"));
-    try testing.expectEqual(i64, Journal.KeyOf("amount"));
-    try testing.expectEqual([]const u8, Journal.KeyOf("note"));
+    try expect.equal(u64, Journal.KeyOf("account"));
+    try expect.equal(i64, Journal.KeyOf("amount"));
+    try expect.equal([]const u8, Journal.KeyOf("note"));
     const io = testing.io;
     var place = try Place.init();
     defer place.deinit();
@@ -286,7 +287,7 @@ test "a read's key is the index's own type, and an ordered index is read by one 
         const walk = try journal.readIndexed(io, "amount", 0, .after(.fromRaw(0)));
         defer walk.deinit(io);
         try readSeqs(walk, io, .{ .amounts = .{ .lo = 0, .hi = 0 } }, 10, &got);
-        try testing.expectEqualSlices(u64, &.{4}, got.items);
+        try expect.equalSlices(u64, &.{4}, got.items);
     }
     {
         // Lowest above highest: nothing.
@@ -330,7 +331,7 @@ test "an index whose checksum holds but whose postings name records without the 
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
     defer dir.close(io);
     var starts: [3]u64 = undefined;
-    try testing.expectEqual(3, try lineStarts(io, dir, 1, &starts));
+    try expect.equal(3, try lineStarts(io, dir, 1, &starts));
     const segment = try dir.readFileAlloc(io, &chronicle.segmentName(.fromRaw(1)), gpa, .unlimited);
     const segment_bytes = segment.len;
     gpa.free(segment);
@@ -351,7 +352,7 @@ test "an index whose checksum holds but whose postings name records without the 
         const walk = try journal.readIndexed(io, "account", 1, .after(.fromRaw(0)));
         defer walk.deinit(io);
         try readSeqs(walk, io, .{ .account = 1 }, 10, &got);
-        try testing.expectEqualSlices(u64, &.{ 1, 3 }, got.items);
+        try expect.equalSlices(u64, &.{ 1, 3 }, got.items);
     }
 }
 
@@ -369,8 +370,8 @@ test "a read stopped at a position whose record has changed is StalePosition" {
     const position = walk.position();
     try journal.truncateAfter(io, .fromRaw(3));
     for (0..2) |_| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 2 } });
-    try testing.expectError(error.StalePosition, journal.readIndexed(io, "account", 1, position));
-    try testing.expectError(error.StalePosition, walk.rearmAt(io, position));
+    try expect.failure(error.StalePosition, journal.readIndexed(io, "account", 1, position));
+    try expect.failure(error.StalePosition, walk.rearmAt(io, position));
 }
 
 /// `Event` as a journal without indexes writes it: the same records.
@@ -402,19 +403,19 @@ test "indexes declared on a journal that holds records: reads are right before t
     defer got.deinit(gpa);
     const q: Query = .{ .account = 1 };
     try modelled(journal, io, .fromRaw(0), q, &want);
-    try testing.expectEqualSlices(u64, &.{ 2, 5 }, want.items);
+    try expect.equalSlices(u64, &.{ 2, 5 }, want.items);
     {
         const walk = try q.read(journal, io, .after(.fromRaw(0)));
         defer walk.deinit(io);
         try readSeqs(walk, io, q, 10, &got);
-        try testing.expectEqualSlices(u64, want.items, got.items);
+        try expect.equalSlices(u64, want.items, got.items);
     }
     // Both sealed segments read whole, and the active one, whose indexes in memory the reopen left stale.
     status = try journal.indexStatus(io);
-    try testing.expectEqual(3, status.indexes[0].scanned);
+    try expect.equal(3, status.indexes[0].scanned);
 
-    try testing.expectEqual(Journal.BuildProgress{ .segment = .fromRaw(1), .left = 1 }, (try journal.buildIndexes(io)).?);
-    try testing.expectEqual(Journal.BuildProgress{ .segment = .fromRaw(4), .left = 0 }, (try journal.buildIndexes(io)).?);
+    try expect.equal(Journal.BuildProgress{ .segment = .fromRaw(1), .left = 1 }, (try journal.buildIndexes(io)).?);
+    try expect.equal(Journal.BuildProgress{ .segment = .fromRaw(4), .left = 0 }, (try journal.buildIndexes(io)).?);
     try testing.expect(try journal.buildIndexes(io) == null);
     status = try journal.indexStatus(io);
     for (status.indexes) |each| try testing.expect(each.indexed == 2 and each.missing == 0 and each.rebuilt == 2);
@@ -422,11 +423,11 @@ test "indexes declared on a journal that holds records: reads are right before t
         const walk = try q.read(journal, io, .after(.fromRaw(0)));
         defer walk.deinit(io);
         try readSeqs(walk, io, q, 10, &got);
-        try testing.expectEqualSlices(u64, want.items, got.items);
+        try expect.equalSlices(u64, want.items, got.items);
     }
     // Only the active segment was read whole this time.
     status = try journal.indexStatus(io);
-    try testing.expectEqual(4, status.indexes[0].scanned);
+    try expect.equal(4, status.indexes[0].scanned);
 }
 
 test "a version raised makes every file of the index stale, and buildIndexes writes them again" {
@@ -468,7 +469,7 @@ test "a version raised makes every file of the index stale, and buildIndexes wri
     try testing.expect(status.indexes[0].missing == 2 and status.indexes[1].indexed == 2);
     var calls: usize = 0;
     while (try journal.buildIndexes(io)) |_| calls += 1;
-    try testing.expectEqual(2, calls);
+    try expect.equal(2, calls);
     status = try journal.indexStatus(io);
     try testing.expect(status.indexes[0].indexed == 2 and status.indexes[0].rebuilt == 2 and status.indexes[1].rebuilt == 0);
 }
@@ -486,7 +487,7 @@ test "a journal opened to read builds no index" {
     read_options.access = .read;
     const journal = try Journal.open(testing.allocator, io, place.path, read_options);
     defer journal.deinit(io);
-    try testing.expectError(error.ReadOnly, journal.buildIndexes(io));
+    try expect.failure(error.ReadOnly, journal.buildIndexes(io));
 }
 
 test "a segment's index files built from it are the files its seal wrote, byte for byte" {
@@ -515,6 +516,6 @@ test "a segment's index files built from it are the files its seal wrote, byte f
     for (names, sealed) |name, bytes| {
         const built = try dir.readFileAlloc(io, name, gpa, .unlimited);
         defer gpa.free(built);
-        try testing.expectEqualSlices(u8, bytes, built);
+        try expect.equalSlices(u8, bytes, built);
     }
 }

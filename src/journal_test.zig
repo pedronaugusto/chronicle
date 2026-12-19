@@ -4,6 +4,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const chronicle = @import("chronicle.zig");
 const strand = @import("journal/jsonl.zig").strand;
@@ -414,8 +415,8 @@ test "an append returns the sequence number and puts one line in the first segme
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
 
-    try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(1_000), created(1, "one")));
-    try testing.expectEqual(Seq.fromRaw(2), try journal.append(io, .fromRaw(2_000), created(2, "two")));
+    try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(1_000), created(1, "one")));
+    try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(2_000), created(2, "two")));
 
     // What is on the disk: the line that says what the file is, then the
     // records, each carrying the checksum of the one before it. `c` is the
@@ -448,22 +449,22 @@ test "an append returns the sequence number and puts one line in the first segme
     const all = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer all.deinit();
     try testing.expect(all.complete());
-    try testing.expectEqual(@as(usize, 2), all.records().len);
+    try expect.equal(@as(usize, 2), all.records().len);
     try testing.expectEqualStrings("two", all.records()[1].event.created.name);
-    try testing.expectEqual(@as(i64, 2_000), all.records()[1].at.raw());
+    try expect.equal(@as(i64, 2_000), all.records()[1].at.raw());
 
     // A cursor is where a reader got to, so `copySince` is the rest of the tail --
     // and a cursor past the end is a reader ahead of this process, not an
     // error.
     const copied_tail_2 = try journal.copySince(testing.allocator, io, Seq.fromRaw(1));
     defer copied_tail_2.deinit();
-    try testing.expectEqual(@as(usize, 1), copied_tail_2.records().len);
+    try expect.equal(@as(usize, 1), copied_tail_2.records().len);
     const copied_tail_3 = try journal.copySince(testing.allocator, io, Seq.fromRaw(2));
     defer copied_tail_3.deinit();
-    try testing.expectEqual(@as(usize, 0), copied_tail_3.records().len);
+    try expect.equal(@as(usize, 0), copied_tail_3.records().len);
     const copied_tail_4 = try journal.copySince(testing.allocator, io, Seq.fromRaw(99));
     defer copied_tail_4.deinit();
-    try testing.expectEqual(@as(usize, 0), copied_tail_4.records().len);
+    try expect.equal(@as(usize, 0), copied_tail_4.records().len);
     const copied_tail_5 = try journal.copySince(testing.allocator, io, Seq.fromRaw(99));
     defer copied_tail_5.deinit();
     try testing.expect(copied_tail_5.complete());
@@ -472,7 +473,7 @@ test "an append returns the sequence number and puts one line in the first segme
     // one index.
     try testing.expect(ws.exists(try ws.sub(chronicle.lock_name)));
     try testing.expect(ws.exists(try ws.index(1)));
-    try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+    try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
 }
 
 test "a reopened journal continues the sequence and appends after the last line" {
@@ -489,10 +490,10 @@ test "a reopened journal continues the sequence and appends after the last line"
 
     const second = try Journal.open(testing.allocator, io, ws.path, .{});
     defer second.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(2), try second.lastSeq(io));
+    try expect.equal(Seq.fromRaw(2), try second.lastSeq(io));
     const copied_tail_6 = try second.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_6.deinit();
-    try testing.expectEqual(@as(usize, 2), copied_tail_6.records().len);
+    try expect.equal(@as(usize, 2), copied_tail_6.records().len);
     const copied_tail_7 = try second.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_7.deinit();
     try testing.expectEqualStrings("before", copied_tail_7.records()[0].event.created.name);
@@ -500,9 +501,9 @@ test "a reopened journal continues the sequence and appends after the last line"
     // Two records sharing a number would make a cursor ambiguous, so the seq
     // continues rather than starting again -- and the line lands after the
     // history rather than over it.
-    try testing.expectEqual(Seq.fromRaw(3), try second.append(io, .fromRaw(3), created(3, "after")));
+    try expect.equal(Seq.fromRaw(3), try second.append(io, .fromRaw(3), created(3, "after")));
     const on_disk = try ws.read(try ws.segment(1));
-    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, on_disk, "\n"));
+    try expect.equal(@as(usize, 4), std.mem.count(u8, on_disk, "\n"));
     try testing.expect(std.mem.find(u8, on_disk, "\"seq\":3") != null);
 }
 
@@ -521,7 +522,7 @@ test "appendAll writes every entry and numbers them in order" {
     try journal.subscribe(io, folded.sink());
 
     // An empty batch writes nothing and says where the log got to.
-    try testing.expectEqual(Seq.fromRaw(0), try journal.appendAll(io, &.{}, .group));
+    try expect.equal(Seq.fromRaw(0), try journal.appendAll(io, &.{}, .group));
 
     _ = try journal.append(io, .fromRaw(1), created(1, "alone"));
     const batch = [_]Journal.Entry{
@@ -531,20 +532,20 @@ test "appendAll writes every entry and numbers them in order" {
     };
     // The returned number is the last of the batch, so the records it wrote
     // are the three sequence numbers ending there.
-    try testing.expectEqual(Seq.fromRaw(4), try journal.appendAll(io, &batch, .group));
-    try testing.expectEqual(Seq.fromRaw(4), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(4), try journal.appendAll(io, &batch, .group));
+    try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
 
     // Every record went to the sinks, in order, as if appended one at a time.
-    try testing.expectEqual(@as(u32, 4), folded.events);
-    try testing.expectEqual(@as(u64, 4), folded.last);
-    try testing.expectEqual(@as(u32, 1), folded.live);
+    try expect.equal(@as(u32, 4), folded.events);
+    try expect.equal(@as(u64, 4), folded.last);
+    try expect.equal(@as(u32, 1), folded.live);
 
     // And the lines are on the disk with their own timestamps and checksums.
     const on_disk = try ws.read(try ws.segment(1));
-    try testing.expectEqual(@as(usize, 5), std.mem.count(u8, on_disk, "\n"));
-    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, on_disk, ",\"c\":"));
+    try expect.equal(@as(usize, 5), std.mem.count(u8, on_disk, "\n"));
+    try expect.equal(@as(usize, 4), std.mem.count(u8, on_disk, ",\"c\":"));
     try testing.expect(std.mem.find(u8, on_disk, "\"seq\":3,\"at\":30") != null);
-    try testing.expectEqual(Records.fromRaw(4), try journal.verify(io));
+    try expect.equal(Records.fromRaw(4), try journal.verify(io));
 
     // A batch crossing a rotation is still one batch.
     var rolled = try Workspace.init("rolled");
@@ -553,9 +554,9 @@ test "appendAll writes every entry and numbers them in order" {
     defer rolling.deinit(io);
     var many: [7]Journal.Entry = undefined;
     for (&many, 0..) |*entry, i| entry.* = .{ .at = .fromRaw(@intCast(i)), .event = created(@intCast(i), "n") };
-    try testing.expectEqual(Seq.fromRaw(7), try rolling.appendAll(io, &many, .group));
-    try testing.expectEqual(@as(usize, 4), (try rolling.segmentCount(io)));
-    try testing.expectEqual(Records.fromRaw(7), try rolling.verify(io));
+    try expect.equal(Seq.fromRaw(7), try rolling.appendAll(io, &many, .group));
+    try expect.equal(@as(usize, 4), (try rolling.segmentCount(io)));
+    try expect.equal(Records.fromRaw(7), try rolling.verify(io));
 }
 
 test "a batch this journal cannot form leaves the log exactly as it was" {
@@ -586,15 +587,15 @@ test "a batch this journal cannot form leaves the log exactly as it was" {
         .{ .at = .fromRaw(4), .event = created(4, "four") },
         .{ .at = .fromRaw(5), .event = created(5, &long) },
     };
-    try testing.expectError(error.RecordTooLarge, journal.appendAll(io, &batch, .group));
+    try expect.failure(error.RecordTooLarge, journal.appendAll(io, &batch, .group));
 
-    try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
-    try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+    try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
     try testing.expectEqualStrings(was, try ws.read(try ws.segment(1)));
-    try testing.expectEqual(Records.fromRaw(1), try journal.verify(io));
+    try expect.equal(Records.fromRaw(1), try journal.verify(io));
 
     // And the log goes on from where it was.
-    try testing.expectEqual(Seq.fromRaw(2), try journal.append(io, .fromRaw(6), created(6, "after")));
+    try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(6), created(6, "after")));
 }
 
 test "a refused batch whose records outgrow the write buffer is taken back whole" {
@@ -629,17 +630,17 @@ fn refusedBatchOutgrowingTheBuffer(reserve: u64) !void {
         _ = try journal.append(io, .fromRaw(1), created(1, "before"));
         const was = try ws.read(try ws.segment(1));
 
-        try testing.expectError(error.RecordTooLarge, journal.appendAll(io, &batch, .group));
+        try expect.failure(error.RecordTooLarge, journal.appendAll(io, &batch, .group));
         try testing.expect(!(try journal.status(io)).persistence_failed);
-        try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
-        try testing.expectEqual(Seq.fromRaw(1), try journal.reconcile(io));
+        try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(1), try journal.reconcile(io));
         try testing.expectEqualStrings(was, try ws.read(try ws.segment(1)));
-        try testing.expectEqual(Seq.fromRaw(2), try journal.append(io, .fromRaw(5), created(5, "after")));
+        try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(5), created(5, "after")));
     }
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(2), try journal.verify(io));
+    try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+    try expect.equal(Records.fromRaw(2), try journal.verify(io));
 }
 
 test "a batch cut off at any byte leaves a prefix of it, and the log goes on" {
@@ -658,10 +659,10 @@ test "a batch cut off at any byte leaves a prefix of it, and the log goes on" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(4), try journal.appendAll(io, &batch, .group));
+        try expect.equal(Seq.fromRaw(4), try journal.appendAll(io, &batch, .group));
     }
     const whole = try ws.read(try ws.segment(1));
-    try testing.expectEqual(@as(usize, 5), std.mem.count(u8, whole, "\n"));
+    try expect.equal(@as(usize, 5), std.mem.count(u8, whole, "\n"));
 
     const name = try ws.segment(1);
     // From the end of the line that says what the file is: a crash before
@@ -682,13 +683,13 @@ test "a batch cut off at any byte leaves a prefix of it, and the log goes on" {
         // What survived is a prefix of the batch, byte for byte -- not a
         // rewritten one, and never a record the batch did not write.
         try testing.expectEqualStrings(kept, try ws.read(name));
-        try testing.expectEqual(Bytes.fromRaw(stopped.len - kept.len), (try journal.status(io)).dropped_bytes);
-        try testing.expectEqual(Seq.fromRaw(records), try journal.lastSeq(io));
-        try testing.expectEqual(Records.fromRaw(records), try journal.verify(io));
+        try expect.equal(Bytes.fromRaw(stopped.len - kept.len), (try journal.status(io)).dropped_bytes);
+        try expect.equal(Seq.fromRaw(records), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(records), try journal.verify(io));
 
         // And the log the crash left is one that continues: the next record
         // takes the number after the last one that survived.
-        try testing.expectEqual(
+        try expect.equal(
             Seq.fromRaw(records + 1),
             try journal.append(io, .fromRaw(99), created(9, "after the crash")),
         );
@@ -701,9 +702,9 @@ test "a batch cut off at any byte leaves a prefix of it, and the log goes on" {
     try ws.write(name, whole[0 .. head - 3]);
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(head - 3), (try journal.status(io)).dropped_bytes);
-    try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(99), created(9, "the first")));
+    try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(head - 3), (try journal.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(99), created(9, "the first")));
 }
 
 //========================================================================
@@ -728,26 +729,26 @@ test "a final line the writer did not finish is dropped and the segment repaired
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
 
-        try testing.expectEqual(Bytes.fromRaw(partial.len), (try journal.status(io)).dropped_bytes);
+        try expect.equal(Bytes.fromRaw(partial.len), (try journal.status(io)).dropped_bytes);
         const copied_tail_8 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer copied_tail_8.deinit();
-        try testing.expectEqual(@as(usize, 1), copied_tail_8.records().len);
-        try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
+        try expect.equal(@as(usize, 1), copied_tail_8.records().len);
+        try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
 
         // Repaired means the next append is well formed, not merely that this
         // process ignored the tail.
         _ = try journal.append(io, .fromRaw(3), created(2, "next"));
         const on_disk = try ws.read(try ws.segment(1));
         try testing.expect(std.mem.find(u8, on_disk, "crea\"") == null);
-        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, on_disk, "\n"));
+        try expect.equal(@as(usize, 3), std.mem.count(u8, on_disk, "\n"));
     }
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{});
     defer reopened.deinit(io);
     const copied_tail_9 = try reopened.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_9.deinit();
-    try testing.expectEqual(@as(usize, 2), copied_tail_9.records().len);
-    try testing.expectEqual(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
+    try expect.equal(@as(usize, 2), copied_tail_9.records().len);
+    try expect.equal(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
 }
 
 test "on_truncated .fail refuses the journal and leaves the segment as found" {
@@ -764,7 +765,7 @@ test "on_truncated .fail refuses the journal and leaves the segment as found" {
     const bytes = try testing.allocator.dupe(u8, crashed.written());
     defer testing.allocator.free(bytes);
     try ws.write(try ws.segment(1), bytes);
-    try testing.expectError(
+    try expect.failure(
         error.TruncatedRecord,
         Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail }),
     );
@@ -799,15 +800,15 @@ test "a final record torn with its newline kept is dropped on open" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
-        try testing.expectEqual(Bytes.fromRaw(torn.len - last), (try journal.status(io)).dropped_bytes);
+        try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+        try expect.equal(Bytes.fromRaw(torn.len - last), (try journal.status(io)).dropped_bytes);
         try testing.expectEqualStrings(torn[0..last], try ws.read(try ws.segment(1)));
-        try testing.expectEqual(Seq.fromRaw(3), try journal.append(io, .fromRaw(4), created(3, "again")));
+        try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(4), created(3, "again")));
     }
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(3), try reopened.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(3), try reopened.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
 }
 
 test "on_truncated .fail refuses a final record torn with its newline kept" {
@@ -817,7 +818,7 @@ test "on_truncated .fail refuses a final record torn with its newline kept" {
     const torn = try tornFinalRecord(io, &ws);
     // The zeros are no JSON: the line is not a record before any checksum
     // can be found in it.
-    try testing.expectError(
+    try expect.failure(
         error.CorruptRecord,
         Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail }),
     );
@@ -840,7 +841,7 @@ test "a damaged record before the final one is refused, not dropped" {
     try ws.root.deleteFile(io, try ws.index(1));
     // Zeros inside a string are no JSON: the record is refused as damage
     // before its checksum is read.
-    try testing.expectError(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{}));
     try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
 }
 
@@ -856,13 +857,13 @@ test "a reader opening while the writer creates the journal finds it empty" {
 
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
         defer reader.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(0), try reader.lastSeq(io));
+        try expect.equal(Seq.fromRaw(0), try reader.lastSeq(io));
 
         const writer = try Journal.open(testing.allocator, io, ws.path, .{});
         defer writer.deinit(io);
         _ = try writer.append(io, .fromRaw(1), created(1, "first"));
         try reader.refresh(io);
-        try testing.expectEqual(Seq.fromRaw(1), try reader.lastSeq(io));
+        try expect.equal(Seq.fromRaw(1), try reader.lastSeq(io));
     }
 }
 
@@ -890,7 +891,7 @@ test "a torn line in a sealed segment is refused when something reads it" {
         \\{"removed":{"id":1}}
     );
     try ws.write(try ws.segment(4), newest.written());
-    try testing.expectError(
+    try expect.failure(
         error.TruncatedRecord,
         Journal.open(testing.allocator, io, ws.path, .{}),
     );
@@ -911,7 +912,7 @@ test "a corrupt or discontinuous line is refused" {
     };
     for (raw) |case| {
         try ws.writeRaw(1, case.bytes);
-        try testing.expectError(case.want, Journal.open(testing.allocator, io, ws.path, .{}));
+        try expect.failure(case.want, Journal.open(testing.allocator, io, ws.path, .{}));
     }
 
     // Every member but the back-link, and the checksum it should carry --
@@ -922,7 +923,7 @@ test "a corrupt or discontinuous line is refused" {
         \\{"seq":1,"at":1,"v":1,"ev":{"removed":{"id":1}}
     );
     try ws.write(try ws.segment(1), unlinked.written());
-    try testing.expectError(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{}));
 
     // Records that are records, in an order that cannot be.
     try ws.writeRecords(2, 1, &.{
@@ -930,13 +931,13 @@ test "a corrupt or discontinuous line is refused" {
         .{ .seq = 4, .ev = removed },
     });
     try ws.root.deleteFile(io, try ws.segment(1));
-    try testing.expectError(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
 
     // A segment whose records disagree with the name it is under: a cursor
     // into it would point at a record that is not there.
     try ws.root.deleteFile(io, try ws.segment(2));
     try ws.writeRecords(1, 1, &.{.{ .seq = 9, .ev = removed }});
-    try testing.expectError(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
 }
 
 test "a gap between two segments is refused" {
@@ -948,7 +949,7 @@ test "a gap between two segments is refused" {
     ;
     try ws.writeRecords(1, 1, &.{.{ .seq = 1, .ev = removed }});
     try ws.writeRecords(7, 1, &.{.{ .seq = 7, .ev = removed }});
-    try testing.expectError(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
 }
 
 test "a write that does not reach the disk publishes nothing and latches" {
@@ -965,21 +966,21 @@ test "a write that does not reach the disk publishes nothing and latches" {
     // Refuse an unbuffered write before any bytes reach disk. No staged
     // bytes remain for the reopen to flush after the seam is restored.
     try fio.setPlan(&.{writes_fail});
-    try testing.expectError(error.WriteFailed, journal.append(io, .fromRaw(2), created(2, "lost")));
+    try expect.failure(error.WriteFailed, journal.append(io, .fromRaw(2), created(2, "lost")));
     try testing.expect((try journal.status(io)).persistence_failed);
-    try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
     const copied_tail_10 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_10.deinit();
-    try testing.expectEqual(@as(usize, 1), copied_tail_10.records().len);
-    try testing.expectError(error.PersistenceFailed, journal.append(io, .fromRaw(3), created(3, "also refused")));
-    try testing.expectError(error.PersistenceFailed, journal.compact(io, Seq.fromRaw(0)));
+    try expect.equal(@as(usize, 1), copied_tail_10.records().len);
+    try expect.failure(error.PersistenceFailed, journal.append(io, .fromRaw(3), created(3, "also refused")));
+    try expect.failure(error.PersistenceFailed, journal.compact(io, Seq.fromRaw(0)));
 
     // Reconciliation reopens the authoritative bytes, clears the latch and
     // tells the caller whether the attempted sequence actually survived.
     try fio.setPlan(&.{});
-    try testing.expectEqual(Seq.fromRaw(1), try journal.reconcile(io));
+    try expect.equal(Seq.fromRaw(1), try journal.reconcile(io));
     try testing.expect(!(try journal.status(io)).persistence_failed);
-    try testing.expectEqual(Seq.fromRaw(2), try journal.append(io, .fromRaw(2), created(2, "retried")));
+    try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(2), created(2, "retried")));
 }
 
 test "reconcile hands a sink the record that survived a failed write" {
@@ -1000,16 +1001,16 @@ test "reconcile hands a sink the record that survived a failed write" {
         .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } },
         .fault = .{ .fail_after = error.InputOutput },
     }});
-    try testing.expectError(error.WriteFailed, journal.append(io, .fromRaw(2), created(2, "two")));
+    try expect.failure(error.WriteFailed, journal.append(io, .fromRaw(2), created(2, "two")));
     try fio.setPlan(&.{});
-    try testing.expectEqual(@as(u64, 1), fold.last);
+    try expect.equal(@as(u64, 1), fold.last);
 
-    try testing.expectEqual(Seq.fromRaw(2), try journal.reconcile(io));
-    try testing.expectEqual(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "three")));
+    try expect.equal(Seq.fromRaw(2), try journal.reconcile(io));
+    try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "three")));
     // The fold saw exactly the records the log holds.
     try testing.expect(fold.ok);
-    try testing.expectEqual(@as(u64, 3), fold.seen);
-    try testing.expectEqual(Records.fromRaw(3), try journal.verify(io));
+    try expect.equal(@as(u64, 3), fold.seen);
+    try expect.equal(Records.fromRaw(3), try journal.verify(io));
 }
 
 test "refresh wakes a waiter and hands a read journal's sinks what arrived" {
@@ -1048,9 +1049,9 @@ test "refresh wakes a waiter and hands a read journal's sinks what arrived" {
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     try testing.expect(returned.load(.acquire) == .up);
-    try testing.expectEqual(Seq.fromRaw(1), try future.await(io));
+    try expect.equal(Seq.fromRaw(1), try future.await(io));
     try testing.expect(fold.ok);
-    try testing.expectEqual(@as(u64, 1), fold.last);
+    try expect.equal(@as(u64, 1), fold.last);
 }
 
 /// Every file write fails before any byte reaches the disk, through the same
@@ -1064,21 +1065,21 @@ const writes_fail: shakedown.IoPlan.Entry = .{
 /// The writes of a journal's life, each one a cancel point that fires: on a
 /// task of its own, since a task is what has a cancel protection to block.
 fn writeThroughCancels(io: Io, journal: *Journal, fold: *Registry) !void {
-    try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "one")));
-    try testing.expectEqual(Seq.fromRaw(3), try journal.appendAll(io, &.{
+    try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "one")));
+    try expect.equal(Seq.fromRaw(3), try journal.appendAll(io, &.{
         .{ .at = .fromRaw(2), .event = created(2, "two") },
         .{ .at = .fromRaw(3), .event = created(3, "three") },
     }, .group));
     try testing.expect(!(try journal.status(io)).persistence_failed);
-    try testing.expectEqual(@as(u32, 3), fold.events);
+    try expect.equal(@as(u32, 3), fold.events);
     try journal.snapshot(io, "state");
     try journal.truncateAfter(io, Seq.fromRaw(2));
     try journal.compact(io, Seq.fromRaw(1));
-    try testing.expectEqual(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "again")));
-    try testing.expectEqual(Seq.fromRaw(4), try journal.appendDeferred(io, .fromRaw(4), created(4, "deferred")));
+    try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "again")));
+    try expect.equal(Seq.fromRaw(4), try journal.appendDeferred(io, .fromRaw(4), created(4, "deferred")));
     // and nothing swallowed the cancel: a write outside the journal's is
     // still where it lands
-    try testing.expectError(error.Canceled, io.vtable.fileWritePositional(io.userdata, quiescent(journal).log.active.?.file.borrow().*, "", &.{""}, 1, 0));
+    try expect.failure(error.Canceled, io.vtable.fileWritePositional(io.userdata, quiescent(journal).log.active.?.file.borrow().*, "", &.{""}, 1, 0));
 }
 
 test "a cancel that lands on a write is not a failed write" {
@@ -1109,7 +1110,7 @@ test "a cancel that lands on a write is not a failed write" {
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(4), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(4), try reopened.lastSeq(io));
 }
 
 //========================================================================
@@ -1126,23 +1127,23 @@ test "a deferred record is published at once and made durable with the next flus
     try journal.subscribe(io, fold.sink());
 
     const syncs = quiescent(journal).log.record_syncs;
-    try testing.expectEqual(Seq.fromRaw(1), try journal.appendDeferred(io, .fromRaw(1), created(1, "one")));
-    try testing.expectEqual(Seq.fromRaw(2), try journal.appendDeferred(io, .fromRaw(2), created(2, "two")));
+    try expect.equal(Seq.fromRaw(1), try journal.appendDeferred(io, .fromRaw(1), created(1, "one")));
+    try expect.equal(Seq.fromRaw(2), try journal.appendDeferred(io, .fromRaw(2), created(2, "two")));
     // Published at once: the fold has both, and a reader of the files
     // beside the writer finds them there.
-    try testing.expectEqual(@as(u32, 2), fold.events);
-    try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
+    try expect.equal(@as(u32, 2), fold.events);
+    try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
     {
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
         defer reader.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(2), try reader.lastSeq(io));
+        try expect.equal(Seq.fromRaw(2), try reader.lastSeq(io));
     }
     // Nothing was made durable for them, and the next record that asks
     // for it makes all three durable with one flush.
-    try testing.expectEqual(syncs, quiescent(journal).log.record_syncs);
-    try testing.expectEqual(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "three")));
-    try testing.expectEqual(syncs + 1, quiescent(journal).log.record_syncs);
-    try testing.expectEqual(@as(u32, 3), fold.events);
+    try expect.equal(syncs, quiescent(journal).log.record_syncs);
+    try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "three")));
+    try expect.equal(syncs + 1, quiescent(journal).log.record_syncs);
+    try expect.equal(@as(u32, 3), fold.events);
 }
 
 test "every fsync policy writes a log that opens with the same records" {
@@ -1164,8 +1165,8 @@ test "every fsync policy writes a log that opens with the same records" {
         }
         const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
         defer reopened.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(7), try reopened.lastSeq(io));
-        try testing.expectEqual(@as(usize, 3), (try reopened.segmentCount(io)));
+        try expect.equal(Seq.fromRaw(7), try reopened.lastSeq(io));
+        try expect.equal(@as(usize, 3), (try reopened.segmentCount(io)));
     }
 }
 
@@ -1176,9 +1177,9 @@ test "the durable write is the one this platform needs" {
     // Windows. This is the assertion behind README.md's durability rules: if
     // the platform row changes, this fails rather than the document going
     // quietly out of date.
-    try testing.expectEqual(chronicle.Flush.full, chronicle.flush);
+    try expect.equal(chronicle.Flush.full, chronicle.flush);
     // And it is airlock's answer, not one restated here.
-    try testing.expectEqual(airlock.Reached.expected(.full), chronicle.flush);
+    try expect.equal(airlock.Reached.expected(.full), chronicle.flush);
 
     // What a record got is what the filesystem answered: the call asked for
     // where it takes it, which the one under the suite does.
@@ -1187,9 +1188,9 @@ test "the durable write is the one this platform needs" {
     defer ws.deinit();
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try testing.expectEqual(@as(?chronicle.Flush, null), (try journal.status(io)).flushed);
+    try expect.equal(@as(?chronicle.Flush, null), (try journal.status(io)).flushed);
     _ = try journal.append(io, .fromRaw(1), created(1, "n"));
-    try testing.expectEqual(@as(?chronicle.Flush, chronicle.flush), (try journal.status(io)).flushed);
+    try expect.equal(@as(?chronicle.Flush, chronicle.flush), (try journal.status(io)).flushed);
 }
 
 test "a sync that fails on an append latches the journal, and nothing is synced past it" {
@@ -1207,11 +1208,11 @@ test "a sync that fails on an append latches the journal, and nothing is synced 
     const failed = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
     hooked.setPlan(&failed);
     const before = hooked.syncs();
-    try testing.expectError(error.InputOutput, journal.append(hooked.io(), .fromRaw(2), created(2, "lost")));
+    try expect.failure(error.InputOutput, journal.append(hooked.io(), .fromRaw(2), created(2, "lost")));
     try testing.expect((try journal.status(hooked.io())).persistence_failed);
     // A second sync could come back clean over the lost record: there is none.
-    try testing.expectError(error.PersistenceFailed, journal.append(hooked.io(), .fromRaw(3), created(3, "refused")));
-    try testing.expectEqual(before + 1, hooked.syncs());
+    try expect.failure(error.PersistenceFailed, journal.append(hooked.io(), .fromRaw(3), created(3, "refused")));
+    try expect.equal(before + 1, hooked.syncs());
 }
 
 test "a cache's file is renamed into place whole, with no sync" {
@@ -1226,7 +1227,7 @@ test "a cache's file is renamed into place whole, with no sync" {
     const before = hooked.syncs();
     try log.writeCache(hooked.io(), "00000000000000000001.kind.cdx", "first");
     try log.writeCache(hooked.io(), "00000000000000000001.kind.cdx", "second, longer");
-    try testing.expectEqual(before, hooked.syncs());
+    try expect.equal(before, hooked.syncs());
     const bytes = try ws.root.readFileAlloc(io, "log/00000000000000000001.kind.cdx", testing.allocator, .limited(64));
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("second, longer", bytes);
@@ -1266,8 +1267,8 @@ test "a backup makes every copy durable, a clone too, with the device flushes ai
     const os = builtin.target.os.tag;
     const per_file: seam.Call = if (os == .linux) .sync_data else if (os.isDarwin() or os == .windows) .sync_writeout else .sync_plain;
     try testing.expect(hooked.count(per_file) >= copied);
-    try testing.expectEqual(airlock.Batch.device_calls.full, hooked.count(.sync_full));
-    try testing.expectEqual(airlock.Batch.device_calls.barrier, hooked.count(.sync_barrier));
+    try expect.equal(airlock.Batch.device_calls.full, hooked.count(.sync_full));
+    try expect.equal(airlock.Batch.device_calls.barrier, hooked.count(.sync_barrier));
 }
 
 test "writing a file beside the log never writes into another writer's temporary" {
@@ -1283,7 +1284,7 @@ test "writing a file beside the log never writes into another writer's temporary
     try journal.snapshot(io, "state");
     try testing.expectEqualStrings("someone else's", try ws.read(try ws.sub(chronicle.snapshot_name ++ ".tmp")));
     try testing.expect(std.mem.endsWith(u8, try ws.read(try ws.sub(chronicle.snapshot_name)), "\"state\":\"c3RhdGU=\"}"));
-    try testing.expectEqual(@as(usize, 0), try ws.temporaries());
+    try expect.equal(@as(usize, 0), try ws.temporaries());
 }
 
 test "a writer's open removes the temporaries a crash left, and none still being written" {
@@ -1311,7 +1312,7 @@ test "a writer's open removes the temporaries a crash left, and none still being
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
         defer reader.deinit(io);
     }
-    try testing.expectEqual(@as(usize, 2), try ws.temporaries());
+    try expect.equal(@as(usize, 2), try ws.temporaries());
 
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
@@ -1337,19 +1338,19 @@ test "a reserved segment is written into rather than extended, and reserves noth
         // is zeros, and the next append goes into it.
         const held = (try ws.read(try ws.segment(1))).len;
         try testing.expect(held >= reserve);
-        try testing.expectEqual(Seq.fromRaw(50), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(50), try journal.lastSeq(io));
     }
 
     // A close cuts the reservation back, so a segment on the disk is its
     // records and nothing else.
     const closed = try ws.read(try ws.segment(1));
     try testing.expect(closed.len < reserve);
-    try testing.expectEqual(@as(u8, '\n'), closed[closed.len - 1]);
+    try expect.equal(@as(u8, '\n'), closed[closed.len - 1]);
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .preallocate_bytes = Bytes.fromRaw(reserve) });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(50), try reopened.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(50), try reopened.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
 }
 
 test "space a writer reserved and never filled is not a record it did not finish" {
@@ -1376,15 +1377,15 @@ test "space a writer reserved and never filled is not a record it did not finish
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail });
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(3), try journal.lastSeq(io));
-        try testing.expectEqual(Bytes.fromRaw(0), (try journal.status(io)).dropped_bytes);
+        try expect.equal(Seq.fromRaw(3), try journal.lastSeq(io));
+        try expect.equal(Bytes.fromRaw(0), (try journal.status(io)).dropped_bytes);
         _ = try journal.append(io, .fromRaw(4), created(4, "into the space"));
     }
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(4), try reopened.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(4), try reopened.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
 }
 
 test "an open refused after a repair it found writes none of it, and an accepted one writes it" {
@@ -1411,7 +1412,7 @@ test "an open refused after a repair it found writes none of it, and an accepted
     const middle = try ws.read(try ws.segment(3));
     try ws.root.deleteFile(io, try ws.segment(3));
     for ([_]chronicle.OnTruncated{ .fail, .drop }) |on_truncated| {
-        try testing.expectError(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = on_truncated, .sync = .never }));
+        try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = on_truncated, .sync = .never }));
         try testing.expectEqualStrings(crashed, try ws.read(try ws.segment(1)));
     }
 
@@ -1420,8 +1421,8 @@ test "an open refused after a repair it found writes none of it, and an accepted
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .sync = .never });
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(6), try journal.lastSeq(io));
-        try testing.expectEqual(@as(u64, 6), (try journal.verify(io)).raw());
+        try expect.equal(Seq.fromRaw(6), try journal.lastSeq(io));
+        try expect.equal(@as(u64, 6), (try journal.verify(io)).raw());
     }
     try testing.expectEqualStrings(records, try ws.read(try ws.segment(1)));
 }
@@ -1446,7 +1447,7 @@ test "a reader stops at a live writer's oversized zero reservation" {
     defer reader.deinit(io);
     const replay = try reader.replay(io, Seq.fromRaw(0));
     defer replay.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), (try replay.next(io)).?.seq);
+    try expect.equal(Seq.fromRaw(1), (try replay.next(io)).?.seq);
     try testing.expect((try replay.next(io)) == null);
 }
 
@@ -1471,9 +1472,9 @@ test "a half-written record before the reserved zeros is dropped, and only it" {
 
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(3), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(3), try journal.lastSeq(io));
     // The count is the bytes somebody wrote, not the zeros nobody did.
-    try testing.expectEqual(Bytes.fromRaw(torn.len), (try journal.status(io)).dropped_bytes);
+    try expect.equal(Bytes.fromRaw(torn.len), (try journal.status(io)).dropped_bytes);
 }
 
 test "a record from a newer schema is refused rather than guessed at" {
@@ -1483,7 +1484,7 @@ test "a record from a newer schema is refused rather than guessed at" {
     try ws.writeRecords(1, 1, &.{.{ .seq = 1, .v = 9, .ev =
         \\{"removed":{"id":1}}
     }});
-    try testing.expectError(
+    try expect.failure(
         error.NewerSchema,
         Journal.open(testing.allocator, io, ws.path, .{ .schema_version = 2 }),
     );
@@ -1526,8 +1527,8 @@ test "a record from an older schema goes through migrate" {
     const copied_tail_11 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_11.deinit();
     const record = copied_tail_11.records()[0];
-    try testing.expectEqual(@as(u32, 1), record.version);
-    try testing.expectEqual(@as(u32, 7), record.event.created.id);
+    try expect.equal(@as(u32, 1), record.version);
+    try expect.equal(@as(u32, 7), record.event.created.id);
     try testing.expectEqualStrings("old (v1)", record.event.created.name);
 
     // What the hook made lives in the record's own arena, so it is still there
@@ -1553,7 +1554,7 @@ test "without a migrate hook an older record lands in the unknown arm" {
     const copied_tail_13 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_13.deinit();
     const record = copied_tail_13.records()[0];
-    try testing.expectEqual(@as(u32, 1), record.version);
+    try expect.equal(@as(u32, 1), record.version);
     try testing.expect(record.event == .unknown);
     try testing.expectEqualStrings("retired", record.event.unknown.object[0].key);
 }
@@ -1614,7 +1615,7 @@ test "an older record kept as its bytes is a slice of its line, and checked" {
         try ws.writeRecords(1, 1, &.{.{ .seq = 1, .ev =
             \\{"retired":{"id":7}
         }});
-        try testing.expectError(error.CorruptRecord, chronicle.Journal(Keeping).open(testing.allocator, io, ws.path, .{ .schema_version = 2 }));
+        try expect.failure(error.CorruptRecord, chronicle.Journal(Keeping).open(testing.allocator, io, ws.path, .{ .schema_version = 2 }));
     }
 }
 
@@ -1627,7 +1628,7 @@ test "without a migrate hook and without an unknown arm an older record is refus
     }});
 
     const Strict = union(enum) { removed: struct { id: u32 } };
-    try testing.expectError(
+    try expect.failure(
         error.OlderSchema,
         chronicle.Journal(Strict).open(testing.allocator, io, ws.path, .{ .schema_version = 2 }),
     );
@@ -1665,12 +1666,12 @@ test "finish reports a failure while finalizing the active segment and leaves th
             return err;
         },
     }
-    try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
     journal.deinit(io);
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(1), try reopened.lastSeq(io));
 }
 
 //========================================================================
@@ -1698,13 +1699,13 @@ test "a fold built from the disk equals the fold built live" {
     defer reopened.deinit(io);
     try reopened.subscribe(io, replayed.sink());
 
-    try testing.expectEqual(@as(u32, 4), replayed.events);
-    try testing.expectEqual(live, replayed);
+    try expect.equal(@as(u32, 4), replayed.events);
+    try expect.equal(live, replayed);
 
     // And a sink keeps seeing records after it has caught up.
     _ = try reopened.append(io, .fromRaw(5), created(3, "delta"));
-    try testing.expectEqual(@as(u32, 5), replayed.events);
-    try testing.expectEqual(@as(u32, 2), replayed.live);
+    try expect.equal(@as(u32, 5), replayed.events);
+    try expect.equal(@as(u32, 2), replayed.live);
 }
 
 test "one pass feeds every fold, and equals the folds fed one at a time" {
@@ -1725,16 +1726,16 @@ test "one pass feeds every fold, and equals the folds fed one at a time" {
     try journal.subscribeAll(io, &sinks);
 
     for (&together, &one_at_a_time) |shared, separate| {
-        try testing.expectEqual(separate, shared);
-        try testing.expectEqual(@as(u32, 300), shared.events);
+        try expect.equal(separate, shared);
+        try expect.equal(@as(u32, 300), shared.events);
     }
 
     // And every fold, however it was registered, takes the records that come
     // after it.
     _ = try journal.append(io, .fromRaw(301), created(301, "n"));
     for (&together, &one_at_a_time) |shared, separate| {
-        try testing.expectEqual(@as(u64, 301), shared.last);
-        try testing.expectEqual(@as(u64, 301), separate.last);
+        try expect.equal(@as(u64, 301), shared.last);
+        try expect.equal(@as(u64, 301), separate.last);
     }
 }
 
@@ -1755,8 +1756,8 @@ test "a fold can be dropped, and stops being called" {
     try testing.expect(try journal.unsubscribe(io, leaving.sink()));
     _ = try journal.append(io, .fromRaw(2), created(2, "two"));
 
-    try testing.expectEqual(@as(u64, 1), leaving.last);
-    try testing.expectEqual(@as(u64, 2), staying.last);
+    try expect.equal(@as(u64, 1), leaving.last);
+    try expect.equal(@as(u64, 2), staying.last);
     // A fold that is not registered is not one that can be dropped.
     try testing.expect(!try journal.unsubscribe(io, leaving.sink()));
 }
@@ -1795,11 +1796,11 @@ test "a record appended beside a shared subscribe lands in every fold exactly on
     for (&folds) |fold| {
         try testing.expect(fold.ok);
         try testing.expect(fold.seen == 2_000 or fold.seen == 2_001);
-        try testing.expectEqual(fold.seen, fold.last);
+        try expect.equal(fold.seen, fold.last);
     }
     // The append either landed in the replay or arrived live, but every fold
     // has to agree about which.
-    for (&folds) |fold| try testing.expectEqual(folds[0].seen, fold.seen);
+    for (&folds) |fold| try expect.equal(folds[0].seen, fold.seen);
 }
 
 /// A fold that only checks the shape of what it is handed: the sequence
@@ -1861,10 +1862,10 @@ test "waitPast blocks until an append arrives" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
 
-    try testing.expectEqual(Seq.fromRaw(1), try appendToWaitingReader(fio, journal, created(1, "awaited")));
+    try expect.equal(Seq.fromRaw(1), try appendToWaitingReader(fio, journal, created(1, "awaited")));
     const batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer batch.deinit();
-    try testing.expectEqual(@as(usize, 1), batch.records().len);
+    try expect.equal(@as(usize, 1), batch.records().len);
     try testing.expectEqualStrings("awaited", batch.records()[0].event.created.name);
 }
 
@@ -1879,12 +1880,12 @@ test "a refused append cancels its blocked waiter" {
     defer journal.deinit(io);
 
     const name: [512]u8 = @splat('x');
-    try testing.expectError(error.RecordTooLarge, appendToWaitingReader(fio, journal, created(1, &name)));
-    try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
+    try expect.failure(error.RecordTooLarge, appendToWaitingReader(fio, journal, created(1, &name)));
+    try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
     // The canceled reader left the condition: an append finds nobody to wake.
     const wakes = fio.count(.futexWake);
     _ = try journal.append(io, .fromRaw(1), created(1, "alone"));
-    try testing.expectEqual(wakes, fio.count(.futexWake));
+    try expect.equal(wakes, fio.count(.futexWake));
 }
 
 test "an append nobody waits on wakes nobody, and one somebody waits on wakes them" {
@@ -1900,7 +1901,7 @@ test "an append nobody waits on wakes nobody, and one somebody waits on wakes th
     // No reader: nothing is signaled and no system call is made for it.
     for (1..4) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "alone"));
     journal.nudge(io);
-    try testing.expectEqual(@as(u64, 0), fio.count(.futexWake));
+    try expect.equal(@as(u64, 0), fio.count(.futexWake));
 
     const reader = struct {
         fn f(inner: Io, j: *Journal, cursor: u64) Io.Cancelable!Seq {
@@ -1916,7 +1917,7 @@ test "an append nobody waits on wakes nobody, and one somebody waits on wakes th
     // Once the reader has parked the next append has somebody to wake, and does.
     try untilParked(io, fio, 1);
     _ = try journal.append(io, .fromRaw(4), created(4, "awaited"));
-    try testing.expectEqual(Seq.fromRaw(4), try future.await(io));
+    try expect.equal(Seq.fromRaw(4), try future.await(io));
     // At least the reader's; the lock it took back while the append held it
     // may have made one more.
     try testing.expect(fio.count(.futexWake) >= 1);
@@ -1955,7 +1956,7 @@ test "one append wakes every reader parked on the journal" {
     }
 
     _ = try journal.append(io, .fromRaw(1), created(1, "for all"));
-    for (&woken) |*future| try testing.expectEqual(Seq.fromRaw(1), try future.await(io));
+    for (&woken) |*future| try expect.equal(Seq.fromRaw(1), try future.await(io));
     // Each was signaled; the lock they took back while the append held it
     // may have made more.
     try testing.expect(fio.count(.futexWake) >= 3);
@@ -1993,7 +1994,7 @@ test "waitPast is woken by a nudge with no record behind it" {
         defer woken.store(.up, .release);
         break :nothing try journal.waitPast(io, Seq.fromRaw(0));
     };
-    try testing.expectEqual(Seq.fromRaw(0), nothing);
+    try expect.equal(Seq.fromRaw(0), nothing);
     try group.await(io);
 }
 
@@ -2074,7 +2075,7 @@ test "a walk canceled as it reads an index is canceled" {
         var future = try io.concurrent(reader, .{ io, journal, &started });
         while (started.load(.acquire) != .up) std.atomic.spinLoopHint();
         for (0..(round % 32) * 20) |_| std.atomic.spinLoopHint();
-        if (future.cancel(io)) |_| {} else |err| try testing.expectEqual(error.Canceled, err);
+        if (future.cancel(io)) |_| {} else |err| try expect.equal(error.Canceled, err);
     }
 }
 
@@ -2103,25 +2104,25 @@ test "the log rotates into segments named after their first record" {
         defer journal.deinit(io);
         for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
 
-        try testing.expectEqual(@as(usize, 3), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 3), (try journal.segmentCount(io)));
         try testing.expect(ws.exists(try ws.segment(1)));
         try testing.expect(ws.exists(try ws.segment(5)));
         try testing.expect(ws.exists(try ws.segment(9)));
         // One line saying what the file is, then its records.
-        try testing.expectEqual(@as(usize, 5), std.mem.count(u8, try ws.read(try ws.segment(1)), "\n"));
-        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, try ws.read(try ws.segment(9)), "\n"));
+        try expect.equal(@as(usize, 5), std.mem.count(u8, try ws.read(try ws.segment(1)), "\n"));
+        try expect.equal(@as(usize, 3), std.mem.count(u8, try ws.read(try ws.segment(9)), "\n"));
     }
 
     // And a reopen walks them in order.
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(10), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(10), try reopened.lastSeq(io));
     const all = try reopened.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer all.deinit();
     try testing.expect(all.complete());
-    try testing.expectEqual(@as(usize, 10), all.records().len);
-    try testing.expectEqual(Seq.fromRaw(1), all.records()[0].seq);
-    try testing.expectEqual(Seq.fromRaw(10), all.records()[9].seq);
+    try expect.equal(@as(usize, 10), all.records().len);
+    try expect.equal(Seq.fromRaw(1), all.records()[0].seq);
+    try expect.equal(Seq.fromRaw(10), all.records()[9].seq);
 }
 
 test "stats counts the segments, the records and the bytes they take" {
@@ -2133,7 +2134,7 @@ test "stats counts the segments, the records and the bytes they take" {
     defer journal.deinit(io);
     // An empty log has one segment and no records, and says so in numbers
     // rather than in a zero that could mean either.
-    try testing.expectEqual(Journal.Stats{
+    try expect.equal(Journal.Stats{
         .segments = 1,
         .records = Records.fromRaw(0),
         .bytes = Bytes.fromRaw(0),
@@ -2143,24 +2144,24 @@ test "stats counts the segments, the records and the bytes they take" {
 
     for (1..8) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     const full = try journal.stats(io);
-    try testing.expectEqual(@as(usize, 3), full.segments);
-    try testing.expectEqual(Records.fromRaw(7), full.records);
-    try testing.expectEqual(Seq.fromRaw(1), full.oldest_seq);
-    try testing.expectEqual(Seq.fromRaw(7), full.newest_seq);
+    try expect.equal(@as(usize, 3), full.segments);
+    try expect.equal(Records.fromRaw(7), full.records);
+    try expect.equal(Seq.fromRaw(1), full.oldest_seq);
+    try expect.equal(Seq.fromRaw(7), full.newest_seq);
     // The bytes are the segment files: the lines and the newlines that end
     // them, and nothing else in the directory.
     const on_disk = recordBytes(try ws.read(try ws.segment(1))) +
         recordBytes(try ws.read(try ws.segment(4))) +
         recordBytes(try ws.read(try ws.segment(7)));
-    try testing.expectEqual(Bytes.fromRaw(on_disk), full.bytes);
+    try expect.equal(Bytes.fromRaw(on_disk), full.bytes);
 
     // Dropping a prefix moves the oldest sequence number and takes the bytes
     // of the segments it unlinked with it.
     _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(3));
     const dropped = try journal.stats(io);
-    try testing.expectEqual(@as(usize, 2), dropped.segments);
-    try testing.expectEqual(Seq.fromRaw(4), dropped.oldest_seq);
-    try testing.expectEqual(Records.fromRaw(4), dropped.records);
+    try expect.equal(@as(usize, 2), dropped.segments);
+    try expect.equal(Seq.fromRaw(4), dropped.oldest_seq);
+    try expect.equal(Records.fromRaw(4), dropped.records);
     try testing.expect(scalar.below(dropped.bytes, full.bytes));
 }
 
@@ -2181,8 +2182,8 @@ test "the tail is bounded and a cursor older than it is an incomplete window" {
     const fresh = try journal.copySince(testing.allocator, io, Seq.fromRaw(39));
     defer fresh.deinit();
     try testing.expect(fresh.complete());
-    try testing.expectEqual(@as(usize, 1), fresh.records().len);
-    try testing.expectEqual(Seq.fromRaw(40), fresh.records()[0].seq);
+    try expect.equal(@as(usize, 1), fresh.records().len);
+    try expect.equal(Seq.fromRaw(40), fresh.records()[0].seq);
 
     // What the window does not reach is on the disk, in order, entire.
     const walk = try journal.replay(io, Seq.fromRaw(0));
@@ -2190,15 +2191,15 @@ test "the tail is bounded and a cursor older than it is an incomplete window" {
     var seen: u64 = 0;
     while (try walk.next(io)) |record| {
         seen += 1;
-        try testing.expectEqual(Seq.fromRaw(seen), record.seq);
+        try expect.equal(Seq.fromRaw(seen), record.seq);
     }
-    try testing.expectEqual(@as(u64, 40), seen);
+    try expect.equal(@as(u64, 40), seen);
 
     // And a replay from a cursor starts at the record straight after it.
     const from_thirty = try journal.replay(io, Seq.fromRaw(30));
     defer from_thirty.deinit(io);
     const first = (try from_thirty.next(io)) orelse return error.TestExpectedRecord;
-    try testing.expectEqual(Seq.fromRaw(31), first.seq);
+    try expect.equal(Seq.fromRaw(31), first.seq);
 }
 
 test "a reopened journal fills its tail from the newest records only" {
@@ -2214,14 +2215,14 @@ test "a reopened journal fills its tail from the newest records only" {
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(8, 4));
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(40), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(40), try reopened.lastSeq(io));
     try testing.expect(quiescent(reopened).tail.entries.items.len <= 4);
     try testing.expect(quiescent(reopened).tail.entries.items.len >= 1);
     const window = try reopened.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer window.deinit();
     try testing.expect(!window.complete());
-    try testing.expectEqual(Seq.fromRaw(40), window.records()[window.records().len - 1].seq);
-    try testing.expectEqual(Seq.fromRaw(41), try reopened.append(io, .fromRaw(41), created(41, "n")));
+    try expect.equal(Seq.fromRaw(40), window.records()[window.records().len - 1].seq);
+    try expect.equal(Seq.fromRaw(41), try reopened.append(io, .fromRaw(41), created(41, "n")));
 }
 
 test "subscribe folds a history longer than the tail, streaming from the disk" {
@@ -2242,14 +2243,14 @@ test "subscribe folds a history longer than the tail, streaming from the disk" {
     defer reopened.deinit(io);
     try reopened.subscribe(io, replayed.sink());
 
-    try testing.expectEqual(@as(u32, 50), replayed.events);
-    try testing.expectEqual(@as(u64, 50), replayed.last);
-    try testing.expectEqual(live, replayed);
+    try expect.equal(@as(u32, 50), replayed.events);
+    try expect.equal(@as(u64, 50), replayed.last);
+    try expect.equal(live, replayed);
 
     // No record twice at the seam between the disk and the tail.
     var from_forty: Registry = .{};
     try reopened.subscribeFrom(io, from_forty.sink(), Seq.fromRaw(40));
-    try testing.expectEqual(@as(u32, 10), from_forty.events);
+    try expect.equal(@as(u32, 10), from_forty.events);
 }
 
 /// An event that writes and cannot read back: written as a string, read as
@@ -2284,8 +2285,8 @@ test "a record nothing will read is not parsed back, and one something will read
         // not survive that is refused before anything reaches the disk.
         const journal = try Fragile.open(testing.allocator, io, ws.path, .{ .sync = .never });
         defer journal.deinit(io);
-        try testing.expectError(error.NotRoundTrippable, journal.append(io, .fromRaw(1), fragile()));
-        try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
+        try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), fragile()));
+        try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
     }
 
     {
@@ -2298,7 +2299,7 @@ test "a record nothing will read is not parsed back, and one something will read
             .verify_round_trip = true,
         });
         defer journal.deinit(io);
-        try testing.expectError(error.NotRoundTrippable, journal.append(io, .fromRaw(1), fragile()));
+        try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), fragile()));
     }
 
     {
@@ -2312,11 +2313,11 @@ test "a record nothing will read is not parsed back, and one something will read
             .tail_records = Records.fromRaw(0),
         });
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), fragile()));
+        try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), fragile()));
 
         const walk = try journal.replay(io, Seq.fromRaw(0));
         defer walk.deinit(io);
-        try testing.expectError(error.CorruptRecord, walk.next(io));
+        try expect.failure(error.CorruptRecord, walk.next(io));
     }
 }
 
@@ -2347,14 +2348,14 @@ test "an event with a member it does not read back is refused before it is writt
             .verify_round_trip = true,
         });
         defer journal.deinit(io);
-        try testing.expectError(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{ .id = 7 }));
-        try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
-        try testing.expectEqual(Records.fromRaw(0), try journal.verify(io));
+        try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{ .id = 7 }));
+        try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(0), try journal.verify(io));
     }
     // The journal still opens: nothing it refuses to read was written.
     const journal = try J.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
 }
 
 test "a journal with no tail still appends, and a sink still gets every record" {
@@ -2371,7 +2372,7 @@ test "a journal with no tail still appends, and a sink still gets every record" 
     for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     const copied_tail_20 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_20.deinit();
-    try testing.expectEqual(@as(usize, 0), copied_tail_20.records().len);
+    try expect.equal(@as(usize, 0), copied_tail_20.records().len);
 
     // Subscribing makes the records needed again, from the disk and then
     // live, and an event whose slices point at a stack buffer is still safe
@@ -2382,7 +2383,7 @@ test "a journal with no tail still appends, and a sink still gets every record" 
     var name: [8]u8 = "onstackk".*;
     _ = try journal.append(io, .fromRaw(11), created(11, &name));
     @memset(&name, 'z');
-    try testing.expectEqual(@as(u32, 11), fold.seen);
+    try expect.equal(@as(u32, 11), fold.seen);
     try testing.expectEqualStrings("onstackk", fold.name[0..fold.length]);
 }
 
@@ -2427,7 +2428,7 @@ test "a tailer remembers where it got to, in a file of its own" {
     // A name that has never committed a cursor starts at the beginning.
     const reports = try journal.tailer(io, "reports");
     defer reports.deinit();
-    try testing.expectEqual(Seq.fromRaw(0), (try reports.cursor(io)));
+    try expect.equal(Seq.fromRaw(0), (try reports.cursor(io)));
     try testing.expect(!ws.exists(try ws.sub("reports.cursor")));
 
     // Read some records, then say so.
@@ -2441,44 +2442,44 @@ test "a tailer remembers where it got to, in a file of its own" {
         }
         try reports.commit(io, Seq.fromRaw(seen));
     }
-    try testing.expectEqual(Seq.fromRaw(4), (try reports.cursor(io)));
+    try expect.equal(Seq.fromRaw(4), (try reports.cursor(io)));
     try testing.expectEqualStrings("{\"fmt\":1,\"seq\":4}", try ws.read(try ws.sub("reports.cursor")));
-    try testing.expectEqual(@as(usize, 0), try ws.temporaries());
+    try expect.equal(@as(usize, 0), try ws.temporaries());
 
     // A tailer opened again under the same name is that reader again, and it
     // reads on from where it stopped.
     const again = try journal.tailer(io, "reports");
     defer again.deinit();
-    try testing.expectEqual(Seq.fromRaw(4), (try again.cursor(io)));
+    try expect.equal(Seq.fromRaw(4), (try again.cursor(io)));
     const walk = try again.replay(io);
     defer walk.deinit(io);
     const next = (try walk.next(io)) orelse return error.TestExpectedRecord;
-    try testing.expectEqual(Seq.fromRaw(5), next.seq);
+    try expect.equal(Seq.fromRaw(5), next.seq);
 
     // Two names are two readers, and neither moves the other.
     const audit = try journal.tailer(io, "audit");
     defer audit.deinit();
-    try testing.expectEqual(Seq.fromRaw(0), (try audit.cursor(io)));
+    try expect.equal(Seq.fromRaw(0), (try audit.cursor(io)));
     try audit.commit(io, Seq.fromRaw(9));
     const unmoved = try journal.tailer(io, "reports");
     defer unmoved.deinit();
-    try testing.expectEqual(Seq.fromRaw(4), (try unmoved.cursor(io)));
+    try expect.equal(Seq.fromRaw(4), (try unmoved.cursor(io)));
 
     // A cursor may go backwards, which is how a reader is asked to do a
     // stretch of history over.
     try audit.commit(io, Seq.fromRaw(2));
-    try testing.expectEqual(Seq.fromRaw(2), (try audit.cursor(io)));
+    try expect.equal(Seq.fromRaw(2), (try audit.cursor(io)));
 
     // And forgetting a name puts it back where it started.
     try audit.forget(io);
     try testing.expect(!ws.exists(try ws.sub("audit.cursor")));
     const fresh = try journal.tailer(io, "audit");
     defer fresh.deinit();
-    try testing.expectEqual(Seq.fromRaw(0), (try fresh.cursor(io)));
+    try expect.equal(Seq.fromRaw(0), (try fresh.cursor(io)));
 
     // The cursor files sit beside the log and are not part of it.
-    try testing.expectEqual(@as(usize, 3), (try journal.segmentCount(io)));
-    try testing.expectEqual(Records.fromRaw(9), try journal.verify(io));
+    try expect.equal(@as(usize, 3), (try journal.segmentCount(io)));
+    try expect.equal(Records.fromRaw(9), try journal.verify(io));
 }
 
 test "an open takes a cancel at each line of a segment it scans" {
@@ -2515,7 +2516,7 @@ test "an open takes a cancel at each line of a segment it scans" {
     // lines: without a point at each line, a cancel waited for the end.
     try testing.expect(points.state.seen >= records);
     points.state = .{ .cancel_at = records / 2 };
-    try testing.expectError(error.Canceled, Journal.open(testing.allocator, points.io(), ws.path, .{ .access = .read }));
+    try expect.failure(error.Canceled, Journal.open(testing.allocator, points.io(), ws.path, .{ .access = .read }));
 }
 
 test "a cancel that lands on a cursor file's length is the tailer's Canceled, not lost" {
@@ -2541,11 +2542,11 @@ test "a cancel that lands on a cursor file's length is the tailer's Canceled, no
         .at = .{ .nth = .{ .call = .fileStat, .n = 1 } },
         .fault = .cancel,
     }});
-    try testing.expectError(error.Canceled, journal.tailer(io, "kept"));
+    try expect.failure(error.Canceled, journal.tailer(io, "kept"));
     try fio.setPlan(&.{});
     const again = try journal.tailer(io, "kept");
     defer again.deinit();
-    try testing.expectEqual(Seq.fromRaw(1), try again.cursor(io));
+    try expect.equal(Seq.fromRaw(1), try again.cursor(io));
 }
 
 test "a reader's tailer writes its cursor and nothing else" {
@@ -2596,11 +2597,11 @@ test "a reader's tailer writes its cursor and nothing else" {
             }
         }
     }
-    try testing.expectEqual(@as(usize, 1), added);
+    try expect.equal(@as(usize, 1), added);
 
     // Everything else a reader is refused is still refused.
-    try testing.expectError(error.ReadOnly, reader.append(io, .fromRaw(7), created(7, "no")));
-    try testing.expectError(error.ReadOnly, reader.snapshot(io, "no"));
+    try expect.failure(error.ReadOnly, reader.append(io, .fromRaw(7), created(7, "no")));
+    try expect.failure(error.ReadOnly, reader.snapshot(io, "no"));
 }
 
 test "retention can see what its readers have consumed" {
@@ -2613,11 +2614,11 @@ test "retention can see what its readers have consumed" {
     for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
 
     // Nothing has committed a cursor, so there is nothing to keep for.
-    try testing.expectEqual(@as(?Seq, null), try journal.minCursor(io));
+    try expect.equal(@as(?Seq, null), try journal.minCursor(io));
     {
         const none = try journal.readers(testing.allocator, io);
         defer none.deinit();
-        try testing.expectEqual(@as(usize, 0), none.items().len);
+        try expect.equal(@as(usize, 0), none.items().len);
     }
 
     {
@@ -2633,18 +2634,18 @@ test "retention can see what its readers have consumed" {
     // directory rather than a register this journal keeps.
     const list = try journal.readers(testing.allocator, io);
     defer list.deinit();
-    try testing.expectEqual(@as(usize, 2), list.items().len);
+    try expect.equal(@as(usize, 2), list.items().len);
     for (list.items()) |reader| {
-        if (std.mem.eql(u8, reader.name, "reports")) try testing.expectEqual(Seq.fromRaw(9), reader.cursor);
-        if (std.mem.eql(u8, reader.name, "billing")) try testing.expectEqual(Seq.fromRaw(5), reader.cursor);
+        if (std.mem.eql(u8, reader.name, "reports")) try expect.equal(Seq.fromRaw(9), reader.cursor);
+        if (std.mem.eql(u8, reader.name, "billing")) try expect.equal(Seq.fromRaw(5), reader.cursor);
     }
 
     // And the lowest of them is what retention may drop up to: the records
     // every reader is past.
     const behind = (try journal.minCursor(io)).?;
-    try testing.expectEqual(Seq.fromRaw(5), behind);
+    try expect.equal(Seq.fromRaw(5), behind);
     _ = try journal.dropSegmentsBefore(io, behind);
-    try testing.expectEqual(Seq.fromRaw(5), (try journal.oldestSeq(io)));
+    try expect.equal(Seq.fromRaw(5), (try journal.oldestSeq(io)));
 }
 
 test "a reader forgotten while the readers are listed is not listed at cursor zero" {
@@ -2686,9 +2687,9 @@ test "a reader forgotten while the readers are listed is not listed at cursor ze
     // can wait for; listing it at zero would hold every record back.
     const list = try journal.readers(testing.allocator, racing);
     defer list.deinit();
-    try testing.expectEqual(@as(usize, 1), list.items().len);
+    try expect.equal(@as(usize, 1), list.items().len);
     try testing.expectEqualStrings("kept", list.items()[0].name);
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try journal.minCursor(io));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try journal.minCursor(io));
 }
 
 test "a tailer's name has to be one that can be a file" {
@@ -2703,16 +2704,16 @@ test "a tailer's name has to be one that can be a file" {
     // Uppercase too: a filesystem that folds case would give "Reports" and
     // "reports" one cursor file.
     for ([_][]const u8{ "", "..", "a/b", "a\\b", ".hidden", "with space", "sub/dir", &@as([65]u8, @splat('a')), "Reports" }) |name| {
-        try testing.expectError(error.InvalidName, journal.tailer(io, name));
+        try expect.failure(error.InvalidName, journal.tailer(io, name));
     }
     const fine = try journal.tailer(io, "a_fine-name9");
     defer fine.deinit();
-    try testing.expectEqual(Seq.fromRaw(0), (try fine.cursor(io)));
+    try expect.equal(Seq.fromRaw(0), (try fine.cursor(io)));
 
     // A cursor file that is not the object `commit` writes is named, never
     // read as a number that was never reached.
     try ws.write(try ws.sub("broken.cursor"), "{\"seq\":");
-    try testing.expectError(error.CorruptCursor, journal.tailer(io, "broken"));
+    try expect.failure(error.CorruptCursor, journal.tailer(io, "broken"));
 }
 
 //========================================================================
@@ -2738,7 +2739,7 @@ test "a missing index is rebuilt and a stale one is not trusted" {
 
     const journal = try Journal.open(testing.allocator, io, ws.path, small(5, 2));
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(20), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(20), try journal.lastSeq(io));
 
     // A seek into either of those segments still lands on the right record,
     // index or no index.
@@ -2746,39 +2747,39 @@ test "a missing index is rebuilt and a stale one is not trusted" {
         const walk = try journal.replay(io, Seq.fromRaw(cursor));
         defer walk.deinit(io);
         const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
-        try testing.expectEqual(Seq.fromRaw(cursor + 1), record.seq);
+        try expect.equal(Seq.fromRaw(cursor + 1), record.seq);
     }
 
     // A call that holds the journal's lock is what builds one: a walk takes
     // no lock and writes nothing.
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(1)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(1)));
 
     // The missing one was rebuilt on the way, and it describes its segment.
     // These five records are well under one interval apart, so one entry
     // names the first of them and the bisection walks to the rest.
     try testing.expect(ws.exists(try ws.index(1)));
     const rebuilt = try ws.read(try ws.index(1));
-    try testing.expectEqual(@as(usize, 96 + 24), rebuilt.len);
+    try expect.equal(@as(usize, 96 + 24), rebuilt.len);
     try testing.expectEqualStrings("chridx\x03\n", rebuilt[0..8]);
-    try testing.expectEqual(@as(i64, 1), std.mem.readInt(i64, rebuilt[16..24], .little));
-    try testing.expectEqual(@as(i64, 5), std.mem.readInt(i64, rebuilt[24..32], .little));
-    try testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, rebuilt[32..40], .little));
-    try testing.expectEqual(@as(u64, 5), std.mem.readInt(u64, rebuilt[40..48], .little));
-    try testing.expectEqual(@as(u32, 4096), std.mem.readInt(u32, rebuilt[48..52], .little));
+    try expect.equal(@as(i64, 1), std.mem.readInt(i64, rebuilt[16..24], .little));
+    try expect.equal(@as(i64, 5), std.mem.readInt(i64, rebuilt[24..32], .little));
+    try expect.equal(@as(u64, 1), std.mem.readInt(u64, rebuilt[32..40], .little));
+    try expect.equal(@as(u64, 5), std.mem.readInt(u64, rebuilt[40..48], .little));
+    try expect.equal(@as(u32, 4096), std.mem.readInt(u32, rebuilt[48..52], .little));
     // The timestamps rise, which is the bit that lets a lookup by time
     // bisect rather than read every entry.
-    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, rebuilt[52..56], .little));
+    try expect.equal(@as(u32, 1), std.mem.readInt(u32, rebuilt[52..56], .little));
     // The spare bytes are zero, and the last word is the checksum of the
     // entries -- so the next fact an index carries is a field, not a format.
-    for (rebuilt[56..92]) |byte| try testing.expectEqual(@as(u8, 0), byte);
-    try testing.expectEqual(
+    for (rebuilt[56..92]) |byte| try expect.equal(@as(u8, 0), byte);
+    try expect.equal(
         chronicle.checksum(rebuilt[96..]),
         std.mem.readInt(u32, rebuilt[92..96], .little),
     );
     // One entry: the sequence number, the byte offset and the timestamp of
     // the first record.
-    try testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, rebuilt[96..104], .little));
-    try testing.expectEqual(@as(i64, 1), std.mem.readInt(i64, rebuilt[112..120], .little));
+    try expect.equal(@as(u64, 1), std.mem.readInt(u64, rebuilt[96..104], .little));
+    try expect.equal(@as(i64, 1), std.mem.readInt(i64, rebuilt[112..120], .little));
 }
 
 test "an index interval too wide for its on-disk field is refused" {
@@ -2786,7 +2787,7 @@ test "an index interval too wide for its on-disk field is refused" {
     var ws = try Workspace.init("log");
     defer ws.deinit();
 
-    try testing.expectError(
+    try expect.failure(
         error.IndexIntervalTooLarge,
         Journal.open(testing.allocator, io, ws.path, .{
             .index_interval_bytes = Bytes.fromRaw(@as(u64, std.math.maxInt(u32)) + 1),
@@ -2833,7 +2834,7 @@ test "an indexed replay checks the record before its cursor" {
     defer journal.deinit(io);
     const walk = try journal.replay(io, Seq.fromRaw(2));
     defer walk.deinit(io);
-    try testing.expectError(error.BrokenChain, walk.next(io));
+    try expect.failure(error.BrokenChain, walk.next(io));
 }
 
 test "a clean close leaves an index the next open takes rather than rebuilds" {
@@ -2845,7 +2846,7 @@ test "a clean close leaves an index the next open takes rather than rebuilds" {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
         defer journal.deinit(io);
         for (1..2_001) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-        try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
     }
 
     // A mark a rescan would overwrite: the timestamp beside the first
@@ -2863,15 +2864,15 @@ test "a clean close leaves an index the next open takes rather than rebuilds" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(2_000), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(2_000), try journal.lastSeq(io));
         _ = try journal.append(io, .fromRaw(2_001), created(2_001, "n"));
     }
 
     const after = try ws.read(try ws.index(1));
-    try testing.expectEqual(@as(i64, -777), std.mem.readInt(i64, after[entry_at..][0..8], .little));
+    try expect.equal(@as(i64, -777), std.mem.readInt(i64, after[entry_at..][0..8], .little));
     // And the index is still the one the close left: the record appended
     // after the reopen is inside the same interval, so it earns no entry.
-    try testing.expectEqual(marked.len, after.len);
+    try expect.equal(marked.len, after.len);
     try testing.expectEqualStrings(marked[0..8], after[0..8]);
 }
 
@@ -2903,9 +2904,9 @@ test "the index of a sealed segment is checked once, not once a seek" {
         const walk = try journal.replay(io, Seq.fromRaw(2));
         defer walk.deinit(io);
         const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
-        try testing.expectEqual(Seq.fromRaw(3), record.seq);
+        try expect.equal(Seq.fromRaw(3), record.seq);
     }
-    try testing.expectEqual(before, quiescent(journal).log.index_opens);
+    try expect.equal(before, quiescent(journal).log.index_opens);
 }
 
 test "a seek into the segment being written to reads its index, not the segment" {
@@ -2921,13 +2922,13 @@ test "a seek into the segment being written to reads its index, not the segment"
     defer journal.deinit(io);
     const count = 5_000;
     for (1..count + 1) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-    try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+    try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
 
     const walk = try journal.replay(io, Seq.fromRaw(count - 2));
     defer walk.deinit(io);
     const landed = replayState(Event, walk).scan.position;
     const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
-    try testing.expectEqual(Seq.fromRaw(count - 1), record.seq);
+    try expect.equal(Seq.fromRaw(count - 1), record.seq);
 
     // Where the walk began: inside the last percent of the segment, which is
     // where the record it was asked for is.
@@ -2960,9 +2961,9 @@ test "an index for the wrong segment length is refused and rebuilt" {
         const walk = try journal.replay(io, Seq.fromRaw(2));
         defer walk.deinit(io);
         const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
-        try testing.expectEqual(Seq.fromRaw(3), record.seq);
+        try expect.equal(Seq.fromRaw(3), record.seq);
     }
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(1)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(1)));
     try testing.expectEqualStrings(good, try ws.read(try ws.index(1)));
 }
 
@@ -2992,15 +2993,15 @@ test "an index that counts more records than the sequence can number is a stale 
 
     const journal = try Journal.open(testing.allocator, io, ws.path, small(5, 1024));
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(12), try journal.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try journal.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(12), try journal.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try journal.status(io)).dropped_bytes);
     // A seek into the segment whose index lied reads the records, and rebuilds
     // the index it did not trust.
     const walk = try journal.replay(io, Seq.fromRaw(2));
     defer walk.deinit(io);
     const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
-    try testing.expectEqual(Seq.fromRaw(3), record.seq);
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(1)));
+    try expect.equal(Seq.fromRaw(3), record.seq);
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(1)));
     try testing.expectEqualStrings(sealed, try ws.read(try ws.index(1)));
 }
 
@@ -3022,15 +3023,15 @@ test "an index whose last entry lies past its segment is a stale cache, not a cr
     const good = try ws.read(try ws.index(1));
     const bad = try testing.allocator.dupe(u8, good);
     defer testing.allocator.free(bad);
-    try testing.expectEqual(@as(usize, 96 + 3 * 24), bad.len);
+    try expect.equal(@as(usize, 96 + 3 * 24), bad.len);
     std.mem.writeInt(u64, bad[96 + 2 * 24 + 8 ..][0..8], 1 << 40, .little);
     std.mem.writeInt(u32, bad[92..96], chronicle.checksum(bad[96..]), .little);
     try ws.write(try ws.index(1), bad);
 
     const journal = try Journal.open(testing.allocator, io, ws.path, options);
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(4), try journal.append(io, .fromRaw(4), created(4, "after")));
-    try testing.expectEqual(Records.fromRaw(4), try journal.verify(io));
+    try expect.equal(Seq.fromRaw(4), try journal.append(io, .fromRaw(4), created(4, "after")));
+    try expect.equal(Records.fromRaw(4), try journal.verify(io));
 }
 
 test "a preallocation as large as a number can be reserves up to the segment limit" {
@@ -3050,13 +3051,13 @@ test "a preallocation as large as a number can be reserves up to the segment lim
         _ = try journal.append(io, .fromRaw(2), created(2, "two"));
         // Reserved to the limit and no further: the zeros are the segment's
         // whole allowance.
-        try testing.expectEqual(@as(usize, 4096), (try ws.read(try ws.segment(1))).len);
+        try expect.equal(@as(usize, 4096), (try ws.read(try ws.segment(1))).len);
     }
     // A close cuts the reservation back to the records.
     const journal = try Journal.open(testing.allocator, io, ws.path, options);
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(2), try journal.verify(io));
+    try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+    try expect.equal(Records.fromRaw(2), try journal.verify(io));
 }
 
 test "a file named like a segment but past the last sequence number is not one" {
@@ -3076,9 +3077,9 @@ test "a file named like a segment but past the last sequence number is not one" 
 
     const journal = try Journal.open(testing.allocator, io, ws.path, small(5, 1024));
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
-    try testing.expectEqual(@as(usize, 1), try journal.segmentCount(io));
-    try testing.expectEqual(Records.fromRaw(2), try journal.verify(io));
+    try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+    try expect.equal(@as(usize, 1), try journal.segmentCount(io));
+    try expect.equal(Records.fromRaw(2), try journal.verify(io));
 }
 
 //========================================================================
@@ -3095,31 +3096,31 @@ test "seqAtOrAfter finds the first record at or after a moment" {
         defer journal.deinit(io);
 
         // An empty log has nothing at any moment.
-        try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(0)));
+        try expect.equal(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(0)));
 
         // Nine records at 100, 200, ... 900, over three segments.
         for (1..10) |i| _ = try journal.append(io, .fromRaw(@intCast(i * 100)), created(@intCast(i), "n"));
-        try testing.expectEqual(@as(usize, 3), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 3), (try journal.segmentCount(io)));
 
         // Before everything, exactly on a record, and between two of them.
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(std.math.minInt(i64))));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(100)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(2)), try journal.seqAtOrAfter(io, .fromRaw(101)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrAfter(io, .fromRaw(500)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(9)), try journal.seqAtOrAfter(io, .fromRaw(900)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(std.math.minInt(i64))));
+        try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(100)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(2)), try journal.seqAtOrAfter(io, .fromRaw(101)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrAfter(io, .fromRaw(500)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(9)), try journal.seqAtOrAfter(io, .fromRaw(900)));
 
         // Past the newest record there is nothing yet -- not record nine.
-        try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(901)));
-        try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(std.math.maxInt(i64))));
+        try expect.equal(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(901)));
+        try expect.equal(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(std.math.maxInt(i64))));
     }
 
     // The answer survives a reopen, where the timestamps of the sealed
     // segments come back from their index headers rather than from appends.
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer reopened.deinit(io);
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(4)), try reopened.seqAtOrAfter(io, .fromRaw(350)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(9)), try reopened.seqAtOrAfter(io, .fromRaw(850)));
-    try testing.expectEqual(@as(?Seq, null), try reopened.seqAtOrAfter(io, .fromRaw(901)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(4)), try reopened.seqAtOrAfter(io, .fromRaw(350)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(9)), try reopened.seqAtOrAfter(io, .fromRaw(850)));
+    try expect.equal(@as(?Seq, null), try reopened.seqAtOrAfter(io, .fromRaw(901)));
 }
 
 test "an out-of-order timestamp is found, not assumed away" {
@@ -3138,16 +3139,16 @@ test "an out-of-order timestamp is found, not assumed away" {
 
     // The lowest sequence number whose `at` reaches the moment -- which for 50
     // is record 5, sitting in the middle of the log.
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(50)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(500)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try journal.seqAtOrAfter(io, .fromRaw(501)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(6)), try journal.seqAtOrAfter(io, .fromRaw(750)));
-    try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(801)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(50)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(500)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try journal.seqAtOrAfter(io, .fromRaw(501)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(6)), try journal.seqAtOrAfter(io, .fromRaw(750)));
+    try expect.equal(@as(?Seq, null), try journal.seqAtOrAfter(io, .fromRaw(801)));
     // Record 5, at 50, is the oldest moment in the log and sits in the middle
     // of it. Asking for 750 still answers 6 and not 5, and asking for 801
     // still answers nothing, both of which a search that assumed the stamps
     // rose with the sequence could get wrong.
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(4)), try journal.seqAtOrAfter(io, .fromRaw(700)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(4)), try journal.seqAtOrAfter(io, .fromRaw(700)));
 
     // A negative timestamp is a timestamp.
     var back = try Workspace.init("back");
@@ -3157,10 +3158,10 @@ test "an out-of-order timestamp is found, not assumed away" {
     for ([_]i64{ -500, -100, -900 }, 1..) |at, i| {
         _ = try earlier.append(io, .fromRaw(at), created(@intCast(i), "n"));
     }
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try earlier.seqAtOrAfter(io, .fromRaw(-1_000)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try earlier.seqAtOrAfter(io, .fromRaw(-500)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(2)), try earlier.seqAtOrAfter(io, .fromRaw(-499)));
-    try testing.expectEqual(@as(?Seq, null), try earlier.seqAtOrAfter(io, .fromRaw(0)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try earlier.seqAtOrAfter(io, .fromRaw(-1_000)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try earlier.seqAtOrAfter(io, .fromRaw(-500)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(2)), try earlier.seqAtOrAfter(io, .fromRaw(-499)));
+    try expect.equal(@as(?Seq, null), try earlier.seqAtOrAfter(io, .fromRaw(0)));
 }
 
 test "a lookup by time rebuilds a stale index and reads the rest from it" {
@@ -3182,9 +3183,9 @@ test "a lookup by time rebuilds a stale index and reads the rest from it" {
 
     const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1));
     defer journal.deinit(io);
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try journal.seqAtOrAfter(io, .fromRaw(25)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(7)), try journal.seqAtOrAfter(io, .fromRaw(65)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(11)), try journal.seqAtOrAfter(io, .fromRaw(105)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try journal.seqAtOrAfter(io, .fromRaw(25)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(7)), try journal.seqAtOrAfter(io, .fromRaw(65)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(11)), try journal.seqAtOrAfter(io, .fromRaw(105)));
 
     // The two sealed ones now describe their segments in the current format,
     // timestamps and all. The newest is the active segment, whose index is
@@ -3192,16 +3193,16 @@ test "a lookup by time rebuilds a stale index and reads the rest from it" {
     for ([_]u64{ 1, 5 }) |base| {
         const bytes = try ws.read(try ws.index(base));
         try testing.expectEqualStrings("chridx\x03\n", bytes[0..8]);
-        try testing.expectEqual(@as(usize, 96 + 24), bytes.len);
-        try testing.expectEqual(@as(i64, @intCast(base * 10)), std.mem.readInt(i64, bytes[16..24], .little));
-        try testing.expectEqual(@as(i64, @intCast((base + 3) * 10)), std.mem.readInt(i64, bytes[24..32], .little));
+        try expect.equal(@as(usize, 96 + 24), bytes.len);
+        try expect.equal(@as(i64, @intCast(base * 10)), std.mem.readInt(i64, bytes[16..24], .little));
+        try expect.equal(@as(i64, @intCast((base + 3) * 10)), std.mem.readInt(i64, bytes[24..32], .little));
     }
 
     // A reader cannot write an index, and answers anyway.
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read, .tail_records = Records.fromRaw(4) });
     defer reader.deinit(io);
     try ws.write(try ws.index(1), "gone again");
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try reader.seqAtOrAfter(io, .fromRaw(25)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try reader.seqAtOrAfter(io, .fromRaw(25)));
     try testing.expectEqualStrings("gone again", try ws.read(try ws.index(1)));
 }
 
@@ -3233,14 +3234,14 @@ test "a record with no timestamp is named rather than stepped over" {
 
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .tail_records = Records.fromRaw(0) });
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(4), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
 
     // The segment holding it has no range to skip by, so the lookup goes into
     // it and says what it found rather than stepping over the record.
-    try testing.expectError(error.CorruptRecord, journal.seqAtOrAfter(io, .fromRaw(25)));
+    try expect.failure(error.CorruptRecord, journal.seqAtOrAfter(io, .fromRaw(25)));
     // And the segment after it still answers, because the refusal is about
     // one segment and not about the log.
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(5)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(io, .fromRaw(5)));
 }
 
 test "a lookup by time halves the index when the timestamps rise" {
@@ -3272,7 +3273,7 @@ test "a lookup by time halves the index when the timestamps rise" {
     defer journal.deinit(io);
 
     const before = quiescent(journal).log.index_reads;
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3_000)), try journal.seqAtOrAfter(io, .fromRaw(30_000)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3_000)), try journal.seqAtOrAfter(io, .fromRaw(30_000)));
     const read = quiescent(journal).log.index_reads - before;
     // Halving four thousand entries is twelve reads and a bit, not four
     // thousand. The budget is loose enough not to be a transcription of the
@@ -3282,7 +3283,7 @@ test "a lookup by time halves the index when the timestamps rise" {
     // The timestamps rose, which is what the index header says and what the
     // lookup relied on.
     const bytes = try ws.read(try ws.index(1));
-    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, bytes[52..56], .little));
+    try expect.equal(@as(u32, 1), std.mem.readInt(u32, bytes[52..56], .little));
 }
 
 test "seqAtOrBefore finds the last record at or before a moment" {
@@ -3295,31 +3296,31 @@ test "seqAtOrBefore finds the last record at or before a moment" {
         defer journal.deinit(io);
 
         // An empty log has nothing at any moment.
-        try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(0)));
+        try expect.equal(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(0)));
 
         // Nine records at 100, 200, ... 900, over three segments.
         for (1..10) |i| _ = try journal.append(io, .fromRaw(@intCast(i * 100)), created(@intCast(i), "n"));
 
         // Before everything there is nothing, not record one.
-        try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(std.math.minInt(i64))));
-        try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(99)));
+        try expect.equal(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(std.math.minInt(i64))));
+        try expect.equal(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(99)));
         // Exactly on a record, and between two of them.
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrBefore(io, .fromRaw(100)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrBefore(io, .fromRaw(199)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(500)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(8)), try journal.seqAtOrBefore(io, .fromRaw(899)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrBefore(io, .fromRaw(100)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrBefore(io, .fromRaw(199)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(500)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(8)), try journal.seqAtOrBefore(io, .fromRaw(899)));
         // At and past the newest record, the newest.
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(9)), try journal.seqAtOrBefore(io, .fromRaw(900)));
-        try testing.expectEqual(@as(?Seq, Seq.fromRaw(9)), try journal.seqAtOrBefore(io, .fromRaw(std.math.maxInt(i64))));
+        try expect.equal(@as(?Seq, Seq.fromRaw(9)), try journal.seqAtOrBefore(io, .fromRaw(900)));
+        try expect.equal(@as(?Seq, Seq.fromRaw(9)), try journal.seqAtOrBefore(io, .fromRaw(std.math.maxInt(i64))));
     }
 
     // The answer survives a reopen, where the timestamps of the sealed
     // segments come back from their index headers rather than from appends.
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer reopened.deinit(io);
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try reopened.seqAtOrBefore(io, .fromRaw(350)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(8)), try reopened.seqAtOrBefore(io, .fromRaw(850)));
-    try testing.expectEqual(@as(?Seq, null), try reopened.seqAtOrBefore(io, .fromRaw(99)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try reopened.seqAtOrBefore(io, .fromRaw(350)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(8)), try reopened.seqAtOrBefore(io, .fromRaw(850)));
+    try expect.equal(@as(?Seq, null), try reopened.seqAtOrBefore(io, .fromRaw(99)));
 }
 
 test "seqAtOrBefore answers the newest record at or before a moment when the timestamps do not rise" {
@@ -3335,13 +3336,13 @@ test "seqAtOrBefore answers the newest record at or before a moment when the tim
     const stamps = [_]i64{ 500, 100, 600, 700, 50, 800 };
     for (stamps, 1..) |at, i| _ = try journal.append(io, .fromRaw(at), created(@intCast(i), "n"));
 
-    try testing.expectEqual(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(49)));
+    try expect.equal(@as(?Seq, null), try journal.seqAtOrBefore(io, .fromRaw(49)));
     // Record 5, at 50, is the newest record at or before every moment from 50
     // to 799: a search that assumed the stamps rose would answer 1, 2, 3 or 4.
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(50)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(100)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(700)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(6)), try journal.seqAtOrBefore(io, .fromRaw(800)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(50)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(100)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(5)), try journal.seqAtOrBefore(io, .fromRaw(700)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(6)), try journal.seqAtOrBefore(io, .fromRaw(800)));
 
     // A negative timestamp is a timestamp.
     var back = try Workspace.init("back");
@@ -3351,10 +3352,10 @@ test "seqAtOrBefore answers the newest record at or before a moment when the tim
     for ([_]i64{ -500, -100, -900 }, 1..) |at, i| {
         _ = try earlier.append(io, .fromRaw(at), created(@intCast(i), "n"));
     }
-    try testing.expectEqual(@as(?Seq, null), try earlier.seqAtOrBefore(io, .fromRaw(-1_000)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try earlier.seqAtOrBefore(io, .fromRaw(-900)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try earlier.seqAtOrBefore(io, .fromRaw(-101)));
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3)), try earlier.seqAtOrBefore(io, .fromRaw(0)));
+    try expect.equal(@as(?Seq, null), try earlier.seqAtOrBefore(io, .fromRaw(-1_000)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try earlier.seqAtOrBefore(io, .fromRaw(-900)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try earlier.seqAtOrBefore(io, .fromRaw(-101)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try earlier.seqAtOrBefore(io, .fromRaw(0)));
 }
 
 test "seqAtOrBefore equals the newest record at or before the moment, read from every record" {
@@ -3395,7 +3396,7 @@ fn expectEveryMoment(journal: *Journal, stamps: []const i64) !void {
         for (stamps, 1..) |at, i| if (at <= want) {
             expected = Seq.fromRaw(i);
         };
-        try testing.expectEqual(expected, try journal.seqAtOrBefore(testing.io, .fromRaw(want)));
+        try expect.equal(expected, try journal.seqAtOrBefore(testing.io, .fromRaw(want)));
     }
 }
 
@@ -3410,7 +3411,7 @@ fn expectWindow(journal: *Journal, stamps: []const i64, lo: i64, hi: i64) !void 
     var handed: std.ArrayList(Seq) = .empty;
     defer handed.deinit(testing.allocator);
     while (try walk.next(testing.io)) |record| try handed.append(testing.allocator, record.seq);
-    try testing.expectEqualSlices(Seq, expected.items, handed.items);
+    try expect.equalSlices(Seq, expected.items, handed.items);
 }
 
 test "replayBetween hands on the records whose at is in the window, read from every record" {
@@ -3497,10 +3498,10 @@ test "replayBetween over rising times opens no segment past the window and reads
         const walk = try journal.replayBetween(io, .fromRaw(125), .fromRaw(205));
         defer walk.deinit(opens.io());
         var seq: u64 = 13;
-        while (try walk.next(opens.io())) |record| : (seq += 1) try testing.expectEqual(Seq.fromRaw(seq), record.seq);
-        try testing.expectEqual(@as(u64, 21), seq);
-        try testing.expectEqualSlices(u64, &.{ 13, 17 }, opens.state.bases.items);
-        try testing.expectEqual(Seq.fromRaw(20), walk.position().cursor);
+        while (try walk.next(opens.io())) |record| : (seq += 1) try expect.equal(Seq.fromRaw(seq), record.seq);
+        try expect.equal(@as(u64, 21), seq);
+        try expect.equalSlices(u64, &.{ 13, 17 }, opens.state.bases.items);
+        try expect.equal(Seq.fromRaw(20), walk.position().cursor);
     }
     // [135, 195]: the window ends inside a segment, at 19 (190); 20 at 200
     // is past it, and nothing after it is read, the rest of the log unopened.
@@ -3509,10 +3510,10 @@ test "replayBetween over rising times opens no segment past the window and reads
         const walk = try journal.replayBetween(io, .fromRaw(135), .fromRaw(195));
         defer walk.deinit(opens.io());
         var seq: u64 = 14;
-        while (try walk.next(opens.io())) |record| : (seq += 1) try testing.expectEqual(Seq.fromRaw(seq), record.seq);
-        try testing.expectEqual(@as(u64, 20), seq);
-        try testing.expectEqualSlices(u64, &.{ 13, 17 }, opens.state.bases.items);
-        try testing.expectEqual(Seq.fromRaw(20), walk.position().cursor);
+        while (try walk.next(opens.io())) |record| : (seq += 1) try expect.equal(Seq.fromRaw(seq), record.seq);
+        try expect.equal(@as(u64, 20), seq);
+        try expect.equalSlices(u64, &.{ 13, 17 }, opens.state.bases.items);
+        try expect.equal(Seq.fromRaw(20), walk.position().cursor);
     }
 }
 
@@ -3543,11 +3544,11 @@ test "seqAtOrBefore rebuilds a stale index and halves it when the timestamps ris
         .tail_records = Records.fromRaw(1),
     });
     defer journal.deinit(io);
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(2_999)), try journal.seqAtOrBefore(io, .fromRaw(29_995)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(2_999)), try journal.seqAtOrBefore(io, .fromRaw(29_995)));
 
     // Rebuilt, the index is halved: a dozen reads and a bit, not four thousand.
     const before = quiescent(journal).log.index_reads;
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(3_000)), try journal.seqAtOrBefore(io, .fromRaw(30_005)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(3_000)), try journal.seqAtOrBefore(io, .fromRaw(30_005)));
     try testing.expect(quiescent(journal).log.index_reads - before <= 20);
 }
 
@@ -3575,10 +3576,10 @@ test "seqAtOrBefore names a record with no timestamp rather than stepping over i
     defer journal.deinit(io);
 
     // The newest segment answers when it can, without the one before it.
-    try testing.expectEqual(@as(?Seq, Seq.fromRaw(4)), try journal.seqAtOrBefore(io, .fromRaw(45)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(4)), try journal.seqAtOrBefore(io, .fromRaw(45)));
     // Below its lowest, the lookup goes into the segment holding the untimed
     // record and says what it found.
-    try testing.expectError(error.CorruptRecord, journal.seqAtOrBefore(io, .fromRaw(35)));
+    try expect.failure(error.CorruptRecord, journal.seqAtOrBefore(io, .fromRaw(35)));
 }
 
 test "an index of one entry per interval is a fortieth of one per record" {
@@ -3603,7 +3604,7 @@ test "an index of one entry per interval is a fortieth of one per record" {
         });
         defer journal.deinit(io);
         try fill(io, journal, 1, count, "n");
-        try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
 
         // Whatever the index holds, a seek lands on the record asked for:
         // with one entry per interval the walk starts at the entry before it
@@ -3613,7 +3614,7 @@ test "an index of one entry per interval is a fortieth of one per record" {
             const walk = try journal.replay(io, Seq.fromRaw(cursor));
             defer walk.deinit(io);
             const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
-            try testing.expectEqual(Seq.fromRaw(cursor + 1), record.seq);
+            try expect.equal(Seq.fromRaw(cursor + 1), record.seq);
         }
 
         try quiescent(journal).log.active.?.index_writer.interface.flush();
@@ -3655,12 +3656,12 @@ test "a snapshot plus the records after it folds to the whole log" {
 
     const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
-    try testing.expectEqual(Seq.fromRaw(10), snapshot.seq);
+    try expect.equal(Seq.fromRaw(10), snapshot.seq);
     var restored: Registry = std.mem.bytesToValue(Registry, snapshot.state[0..@sizeOf(Registry)]);
     try reopened.subscribeFrom(io, restored.sink(), snapshot.seq);
 
-    try testing.expectEqual(whole, restored);
-    try testing.expectEqual(Seq.fromRaw(15), try reopened.lastSeq(io));
+    try expect.equal(whole, restored);
+    try expect.equal(Seq.fromRaw(15), try reopened.lastSeq(io));
 }
 
 test "a fold restored to a cursor older than the log's history is told" {
@@ -3672,24 +3673,24 @@ test "a fold restored to a cursor older than the log's history is told" {
     defer journal.deinit(io);
     for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(6));
-    try testing.expectEqual(Seq.fromRaw(7), try journal.oldestSeq(io));
+    try expect.equal(Seq.fromRaw(7), try journal.oldestSeq(io));
 
     var stale: Sequenced = .{ .last = 2 };
-    try testing.expectError(error.HistoryDropped, journal.subscribeFrom(io, stale.sink(), Seq.fromRaw(2)));
-    try testing.expectEqual(@as(u64, 0), stale.seen);
+    try expect.failure(error.HistoryDropped, journal.subscribeFrom(io, stale.sink(), Seq.fromRaw(2)));
+    try expect.equal(@as(u64, 0), stale.seen);
     // Nothing was registered: an append reaches no sink.
     _ = try journal.append(io, .fromRaw(11), created(11, "n"));
-    try testing.expectEqual(@as(u64, 0), stale.seen);
+    try expect.equal(@as(u64, 0), stale.seen);
 
     // From just before the oldest record, nothing is missed.
     var exact: Sequenced = .{ .last = 6 };
     try journal.subscribeFrom(io, exact.sink(), Seq.fromRaw(6));
     try testing.expect(exact.ok);
-    try testing.expectEqual(@as(u64, 11), exact.last);
+    try expect.equal(@as(u64, 11), exact.last);
     // And zero is everything the log holds.
     var everything: Registry = .{};
     try journal.subscribe(io, everything.sink());
-    try testing.expectEqual(@as(u32, 5), everything.events);
+    try expect.equal(@as(u32, 5), everything.events);
 }
 
 test "a snapshot newer than a truncated log is not restored" {
@@ -3708,7 +3709,7 @@ test "a snapshot newer than a truncated log is not restored" {
     const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(3, 1024));
     const reopened = opened.journal;
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(5), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(5), try reopened.lastSeq(io));
     try testing.expect(opened.snapshot == null);
 }
 
@@ -3730,7 +3731,7 @@ test "a snapshot past a truncation is not restored over the history that replace
     const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(3, 1024));
     const reopened = opened.journal;
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(10), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(10), try reopened.lastSeq(io));
     try testing.expect(opened.snapshot == null);
 }
 
@@ -3753,7 +3754,7 @@ test "a truncation that keeps a snapshot's records keeps the snapshot" {
     defer reopened.deinit(io);
     const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
-    try testing.expectEqual(Seq.fromRaw(5), snapshot.seq);
+    try expect.equal(Seq.fromRaw(5), snapshot.seq);
 }
 
 test "snapshot refuses a document larger than its read limit" {
@@ -3767,7 +3768,7 @@ test "snapshot refuses a document larger than its read limit" {
         defer journal.deinit(io);
         _ = try journal.append(io, .fromRaw(1), created(1, "one"));
         try journal.snapshot(io, "ok");
-        try testing.expectError(error.SnapshotTooLarge, journal.snapshot(io, &@as([64]u8, @splat('x'))));
+        try expect.failure(error.SnapshotTooLarge, journal.snapshot(io, &@as([64]u8, @splat('x'))));
     }
 
     const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, options);
@@ -3793,20 +3794,20 @@ test "compact empties the log and the sequence still continues" {
         try journal.compact(io, Seq.fromRaw(999));
         const copied_tail_21 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer copied_tail_21.deinit();
-        try testing.expectEqual(@as(usize, 0), copied_tail_21.records().len);
-        try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
-        try testing.expectEqual(Seq.fromRaw(5), try journal.lastSeq(io));
+        try expect.equal(@as(usize, 0), copied_tail_21.records().len);
+        try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
+        try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
         const empty = try journal.stats(io);
-        try testing.expectEqual(Records.fromRaw(0), empty.records);
-        try testing.expectEqual(Seq.fromRaw(0), empty.oldest_seq);
-        try testing.expectEqual(Seq.fromRaw(0), empty.newest_seq);
-        try testing.expectEqual(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "n")));
+        try expect.equal(Records.fromRaw(0), empty.records);
+        try expect.equal(Seq.fromRaw(0), empty.oldest_seq);
+        try expect.equal(Seq.fromRaw(0), empty.newest_seq);
+        try expect.equal(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "n")));
     }
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(6), try reopened.lastSeq(io));
-    try testing.expectEqual(Seq.fromRaw(7), try reopened.append(io, .fromRaw(7), created(7, "n")));
+    try expect.equal(Seq.fromRaw(6), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(7), try reopened.append(io, .fromRaw(7), created(7, "n")));
 }
 
 test "compact keeps the records after the cut, byte for byte" {
@@ -3823,11 +3824,11 @@ test "compact keeps the records after the cut, byte for byte" {
         const kept = try ws.arena.allocator().dupe(u8, copied_tail_22.records()[6].bytes);
 
         try journal.compact(io, Seq.fromRaw(6));
-        try testing.expectEqual(Seq.fromRaw(7), (try journal.oldestSeq(io)));
-        try testing.expectEqual(Seq.fromRaw(10), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(7), (try journal.oldestSeq(io)));
+        try expect.equal(Seq.fromRaw(10), try journal.lastSeq(io));
         const window = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer window.deinit();
-        try testing.expectEqual(@as(usize, 4), window.records().len);
+        try expect.equal(@as(usize, 4), window.records().len);
         try testing.expectEqualStrings(kept, window.records()[0].bytes);
         try testing.expect(!ws.exists(try ws.segment(1)));
         try testing.expect(ws.exists(try ws.segment(7)));
@@ -3846,8 +3847,8 @@ test "compact keeps the records after the cut, byte for byte" {
     defer reopened.deinit(io);
     const copied_tail_26 = try reopened.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_26.deinit();
-    try testing.expectEqual(@as(usize, 4), copied_tail_26.records().len);
-    try testing.expectEqual(Seq.fromRaw(11), try reopened.append(io, .fromRaw(11), created(11, "n")));
+    try expect.equal(@as(usize, 4), copied_tail_26.records().len);
+    try expect.equal(Seq.fromRaw(11), try reopened.append(io, .fromRaw(11), created(11, "n")));
 }
 
 test "compact can cut inside the segment being written to" {
@@ -3858,21 +3859,21 @@ test "compact can cut inside the segment being written to" {
     const journal = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer journal.deinit(io);
     for (1..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-    try testing.expectEqual(@as(usize, 2), (try journal.segmentCount(io)));
+    try expect.equal(@as(usize, 2), (try journal.segmentCount(io)));
 
     // The cut falls inside segment 4, which is the one open for appending: it
     // is let go of before the replacement is renamed over it, and picked up
     // again afterwards.
     try journal.compact(io, Seq.fromRaw(4));
-    try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
-    try testing.expectEqual(Seq.fromRaw(5), (try journal.oldestSeq(io)));
+    try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
+    try expect.equal(Seq.fromRaw(5), (try journal.oldestSeq(io)));
     const copied_tail_27 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_27.deinit();
-    try testing.expectEqual(@as(usize, 1), copied_tail_27.records().len);
-    try testing.expectEqual(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "n")));
+    try expect.equal(@as(usize, 1), copied_tail_27.records().len);
+    try expect.equal(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "n")));
     try testing.expect(ws.exists(try ws.segment(5)));
     try testing.expect(!ws.exists(try ws.segment(1)));
-    try testing.expectEqual(@as(usize, 0), try ws.temporaries());
+    try expect.equal(@as(usize, 0), try ws.temporaries());
 }
 
 test "the tail gives way by bytes as well as by count" {
@@ -3899,7 +3900,7 @@ test "the tail gives way by bytes as well as by count" {
     defer copied_tail_29.deinit();
     const copied_tail_30 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_30.deinit();
-    try testing.expectEqual(Seq.fromRaw(40), copied_tail_29.records()[copied_tail_30.records().len - 1].seq);
+    try expect.equal(Seq.fromRaw(40), copied_tail_29.records()[copied_tail_30.records().len - 1].seq);
 
     // Everything the tail let go of is still on the disk, in order.
     const walk = try journal.replay(io, Seq.fromRaw(0));
@@ -3907,9 +3908,9 @@ test "the tail gives way by bytes as well as by count" {
     var seen: u64 = 0;
     while (try walk.next(io)) |record| {
         seen += 1;
-        try testing.expectEqual(Seq.fromRaw(seen), record.seq);
+        try expect.equal(Seq.fromRaw(seen), record.seq);
     }
-    try testing.expectEqual(@as(u64, 40), seen);
+    try expect.equal(@as(u64, 40), seen);
 }
 
 test "truncateAfter drops the records past the cut and hands the numbers back" {
@@ -3920,41 +3921,41 @@ test "truncateAfter drops the records past the cut and hands the numbers back" {
     const journal = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer journal.deinit(io);
     for (1..10) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-    try testing.expectEqual(@as(usize, 3), (try journal.segmentCount(io)));
+    try expect.equal(@as(usize, 3), (try journal.segmentCount(io)));
 
     // A cut past the newest record is not a cut.
     try journal.truncateAfter(io, Seq.fromRaw(99));
-    try testing.expectEqual(Seq.fromRaw(9), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(9), try journal.lastSeq(io));
 
     // Inside a segment: the whole segments past it are unlinked, and the one
     // holding the cut is shortened to the record boundary.
     try journal.truncateAfter(io, Seq.fromRaw(5));
-    try testing.expectEqual(Seq.fromRaw(5), try journal.lastSeq(io));
-    try testing.expectEqual(@as(usize, 2), (try journal.segmentCount(io)));
+    try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+    try expect.equal(@as(usize, 2), (try journal.segmentCount(io)));
     try testing.expect(!ws.exists(try ws.segment(7)));
-    try testing.expectEqual(Records.fromRaw(5), try journal.verify(io));
+    try expect.equal(Records.fromRaw(5), try journal.verify(io));
 
     // The number comes back, which is the one thing this call is for.
-    try testing.expectEqual(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "again")));
+    try expect.equal(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "again")));
 
     // On a segment boundary nothing is rewritten, only unlinked.
     try journal.truncateAfter(io, Seq.fromRaw(3));
-    try testing.expectEqual(Seq.fromRaw(3), try journal.lastSeq(io));
-    try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+    try expect.equal(Seq.fromRaw(3), try journal.lastSeq(io));
+    try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
 
     // To nothing, which leaves the sequence exactly where it was told to.
     try journal.truncateAfter(io, Seq.fromRaw(0));
-    try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
     const copied_tail_31 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_31.deinit();
-    try testing.expectEqual(@as(usize, 0), copied_tail_31.records().len);
-    try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "from the top")));
+    try expect.equal(@as(usize, 0), copied_tail_31.records().len);
+    try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "from the top")));
 
     // And below the oldest record the log still holds there is nothing to
     // truncate to, because the history it would claim has been dropped.
     for (2..8) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(3));
-    try testing.expectError(error.SeqTooOld, journal.truncateAfter(io, Seq.fromRaw(1)));
+    try expect.failure(error.SeqTooOld, journal.truncateAfter(io, Seq.fromRaw(1)));
 }
 
 test "a compaction interrupted after its rename leaves a segment the next open removes" {
@@ -3981,11 +3982,11 @@ test "a compaction interrupted after its rename leaves a segment the next open r
     const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer journal.deinit(io);
     try testing.expect(!ws.exists(try ws.segment(1)));
-    try testing.expectEqual(Seq.fromRaw(3), (try journal.oldestSeq(io)));
-    try testing.expectEqual(Seq.fromRaw(8), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(3), (try journal.oldestSeq(io)));
+    try expect.equal(Seq.fromRaw(8), try journal.lastSeq(io));
     const copied_tail_32 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_32.deinit();
-    try testing.expectEqual(@as(usize, 6), copied_tail_32.records().len);
+    try expect.equal(@as(usize, 6), copied_tail_32.records().len);
 }
 
 test "a compaction interrupted after its rename takes the older segments with it" {
@@ -3997,7 +3998,7 @@ test "a compaction interrupted after its rename takes the older segments with it
         const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
         defer journal.deinit(io);
         for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-        try testing.expectEqual(@as(usize, 3), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 3), (try journal.segmentCount(io)));
     }
 
     // A compaction keeping the records after 9 renamed its rewrite of the
@@ -4015,9 +4016,9 @@ test "a compaction interrupted after its rename takes the older segments with it
     {
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
         defer reader.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(10), (try reader.oldestSeq(io)));
-        try testing.expectEqual(Seq.fromRaw(12), try reader.lastSeq(io));
-        try testing.expectEqual(Records.fromRaw(3), try reader.verify(io));
+        try expect.equal(Seq.fromRaw(10), (try reader.oldestSeq(io)));
+        try expect.equal(Seq.fromRaw(12), try reader.lastSeq(io));
+        try expect.equal(Records.fromRaw(3), try reader.verify(io));
         try testing.expect(ws.exists(try ws.segment(1)));
     }
 
@@ -4025,10 +4026,10 @@ test "a compaction interrupted after its rename takes the older segments with it
     const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer journal.deinit(io);
     for ([_]u64{ 1, 5, 9 }) |base| try testing.expect(!ws.exists(try ws.segment(base)));
-    try testing.expectEqual(Seq.fromRaw(10), (try journal.oldestSeq(io)));
-    try testing.expectEqual(Seq.fromRaw(12), try journal.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(3), try journal.verify(io));
-    try testing.expectEqual(Seq.fromRaw(13), try journal.append(io, .fromRaw(13), created(13, "n")));
+    try expect.equal(Seq.fromRaw(10), (try journal.oldestSeq(io)));
+    try expect.equal(Seq.fromRaw(12), try journal.lastSeq(io));
+    try expect.equal(Records.fromRaw(3), try journal.verify(io));
+    try expect.equal(Seq.fromRaw(13), try journal.append(io, .fromRaw(13), created(13, "n")));
 }
 
 test "an interrupted empty compaction drops the old prefix marker" {
@@ -4052,15 +4053,15 @@ test "an interrupted empty compaction drops the old prefix marker" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(5), (try journal.oldestSeq(io)));
+        try expect.equal(Seq.fromRaw(5), (try journal.oldestSeq(io)));
         try testing.expect(!ws.exists(try ws.segment(1)));
-        try testing.expectEqual(Seq.fromRaw(5), try journal.append(io, .fromRaw(5), created(5, "after")));
+        try expect.equal(Seq.fromRaw(5), try journal.append(io, .fromRaw(5), created(5, "after")));
     }
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(5), try reopened.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(1), try reopened.verify(io));
+    try expect.equal(Seq.fromRaw(5), try reopened.lastSeq(io));
+    try expect.equal(Records.fromRaw(1), try reopened.verify(io));
 }
 
 test "a temporary file a crash left behind is ignored" {
@@ -4076,14 +4077,14 @@ test "a temporary file a crash left behind is ignored" {
         try ws.write(try ws.sub(temporary_name), "half a segment, no newline");
         try ws.write(try ws.sub(chronicle.snapshot_name ++ ".tmp"), "{ not a snapshot");
         try journal.refresh(io);
-        try testing.expectEqual(Seq.fromRaw(5), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
     }
 
     const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(4, 1024));
     const reopened = opened.journal;
     defer reopened.deinit(io);
     try testing.expect(opened.snapshot == null);
-    try testing.expectEqual(Seq.fromRaw(5), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(5), try reopened.lastSeq(io));
 }
 
 test "dropSegmentsBefore unlinks whole segments and never the newest one" {
@@ -4095,30 +4096,30 @@ test "dropSegmentsBefore unlinks whole segments and never the newest one" {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
         defer journal.deinit(io);
         for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-        try testing.expectEqual(@as(usize, 3), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 3), (try journal.segmentCount(io)));
 
         // Only segments whose every record is covered go, so a cut inside one
         // leaves it alone.
-        try testing.expectEqual(@as(u64, 1), try journal.dropSegmentsBefore(io, Seq.fromRaw(5)));
-        try testing.expectEqual(Seq.fromRaw(5), (try journal.oldestSeq(io)));
+        try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(io, Seq.fromRaw(5)));
+        try expect.equal(Seq.fromRaw(5), (try journal.oldestSeq(io)));
         try testing.expect(!ws.exists(try ws.segment(1)));
         try testing.expect(!ws.exists(try ws.index(1)));
         const retained = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer retained.deinit();
         try testing.expect(!retained.complete());
-        try testing.expectEqual(Seq.fromRaw(5), retained.records()[0].seq);
+        try expect.equal(Seq.fromRaw(5), retained.records()[0].seq);
 
         // Asked to drop everything, it keeps the segment being written to.
-        try testing.expectEqual(@as(u64, 1), try journal.dropSegmentsBefore(io, Seq.fromRaw(1_000)));
-        try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
-        try testing.expectEqual(Seq.fromRaw(10), try journal.lastSeq(io));
-        try testing.expectEqual(Seq.fromRaw(11), try journal.append(io, .fromRaw(11), created(11, "n")));
+        try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(io, Seq.fromRaw(1_000)));
+        try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
+        try expect.equal(Seq.fromRaw(10), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(11), try journal.append(io, .fromRaw(11), created(11, "n")));
     }
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(9), (try reopened.oldestSeq(io)));
-    try testing.expectEqual(Seq.fromRaw(11), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(9), (try reopened.oldestSeq(io)));
+    try expect.equal(Seq.fromRaw(11), try reopened.lastSeq(io));
 }
 
 //========================================================================
@@ -4142,11 +4143,11 @@ test "a backup is a whole journal, snapshot and indexes and all" {
         _ = try journal.append(io, .fromRaw(120), created(12, "after the snapshot"));
 
         copied = try journal.backup(io, copy_path);
-        try testing.expectEqual(Seq.fromRaw(12), copied);
+        try expect.equal(Seq.fromRaw(12), copied);
 
         // A copy over the journal's own directory would truncate the segments
         // it was reading, so it is refused by name.
-        try testing.expectError(error.BackupInPlace, journal.backup(io, ws.path));
+        try expect.failure(error.BackupInPlace, journal.backup(io, ws.path));
     }
 
     // What went into the copy, before anything opens it and adds to it: the
@@ -4166,7 +4167,7 @@ test "a backup is a whole journal, snapshot and indexes and all" {
                 return std.mem.lessThan(u8, a, b);
             }
         }.lessThan);
-        try testing.expectEqual(@as(usize, 6), names.items.len);
+        try expect.equal(@as(usize, 6), names.items.len);
         try testing.expectEqualStrings("00000000000000000001.idx", names.items[0]);
         try testing.expectEqualStrings("00000000000000000001.log", names.items[1]);
         try testing.expectEqualStrings("00000000000000000005.idx", names.items[2]);
@@ -4184,18 +4185,18 @@ test "a backup is a whole journal, snapshot and indexes and all" {
     defer copy.deinit(io);
     const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
-    try testing.expectEqual(Seq.fromRaw(11), snapshot.seq);
+    try expect.equal(Seq.fromRaw(11), snapshot.seq);
 
-    try testing.expectEqual(copied, try copy.lastSeq(io));
-    try testing.expectEqual(scalar.span(scalar.first_record, copied).?, try copy.verify(io));
-    try testing.expectEqual(@as(usize, 3), (try copy.segmentCount(io)));
+    try expect.equal(copied, try copy.lastSeq(io));
+    try expect.equal(scalar.span(scalar.first_record, copied).?, try copy.verify(io));
+    try expect.equal(@as(usize, 3), (try copy.segmentCount(io)));
 
     var refolded: Registry = .{};
     try copy.subscribe(io, refolded.sink());
-    try testing.expectEqual(whole, refolded);
+    try expect.equal(whole, refolded);
 
     // And the copy goes on from where it was cut.
-    try testing.expectEqual(Seq.fromRaw(13), try copy.append(io, .fromRaw(130), created(13, "onwards")));
+    try expect.equal(Seq.fromRaw(13), try copy.append(io, .fromRaw(130), created(13, "onwards")));
 }
 
 test "a backup refuses its own directory reached through a symbolic link" {
@@ -4225,21 +4226,21 @@ test "a backup refuses its own directory reached through a symbolic link" {
 
     // The link itself, and a path that passes through a link to the
     // directory above: neither spells the journal's path.
-    try testing.expectError(error.BackupInPlace, journal.backup(io, link));
+    try expect.failure(error.BackupInPlace, journal.backup(io, link));
     const root_link = try ws.beside("root-alias");
     try cwd.symLink(io, std.Io.Dir.path.dirname(ws.path).?, root_link, .{ .is_directory = true });
     const through = try std.Io.Dir.path.join(ws.arena.allocator(), &.{ root_link, ws.name });
-    try testing.expectError(error.BackupInPlace, journal.backup(io, through));
+    try expect.failure(error.BackupInPlace, journal.backup(io, through));
 
     // Nothing was cleared or copied over: the segments are as they were, and
     // the journal reads back whole.
     const after = try ws.read(try ws.segment(1));
     try testing.expectEqualStrings(before, after);
-    try testing.expectEqual(Records.fromRaw(2), try journal.verify(io));
+    try expect.equal(Records.fromRaw(2), try journal.verify(io));
 
     // And a directory that is not the journal's, beside it, is still a
     // destination.
-    try testing.expectEqual(Seq.fromRaw(2), try journal.backup(io, try ws.beside("copy")));
+    try expect.equal(Seq.fromRaw(2), try journal.backup(io, try ws.beside("copy")));
 }
 
 /// One line of a helper's output. `takeDelimiterExclusive` leaves the newline
@@ -4274,14 +4275,14 @@ test "a backup shares the bytes of a sealed segment where the filesystem can" {
     _ = try journal.backup(io, dest);
     // APFS clones whole files: the two sealed segments and their indexes.
     if (builtin.target.os.tag.isDarwin()) {
-        try testing.expectEqual(clones + 4, quiescent(journal).log.clones);
+        try expect.equal(clones + 4, quiescent(journal).log.clones);
     }
-    try testing.expectEqual(Seq.fromRaw(12), try journal.backup(io, dest));
+    try expect.equal(Seq.fromRaw(12), try journal.backup(io, dest));
 
     const copied = try Journal.open(testing.allocator, io, dest, .{ .verify = .full });
     defer copied.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(12), try copied.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(12), try copied.verify(io));
+    try expect.equal(Seq.fromRaw(12), try copied.lastSeq(io));
+    try expect.equal(Records.fromRaw(12), try copied.verify(io));
 
     // Byte for byte, whether the filesystem shared the extents or this
     // process moved them.
@@ -4307,24 +4308,24 @@ test "a backup returns what stops a copy, and leaves no temp and no torn copy be
     for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     const first: []const u8 = &chronicle.segmentName(Seq.fromRaw(1));
     const dest = try ws.beside("copy");
-    try testing.expectEqual(Seq.fromRaw(12), try journal.backup(io, dest));
+    try expect.equal(Seq.fromRaw(12), try journal.backup(io, dest));
 
     // The earlier backup's segment cannot be removed: the new one stops
     // there rather than leave it beside a backup it is not part of.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 1, .path = .{ .suffix = first } } }, .fault = .{ .fail = error.AccessDenied } }});
-    try testing.expectError(error.AccessDenied, journal.backup(io, dest));
+    try expect.failure(error.AccessDenied, journal.backup(io, dest));
 
     // A source that cannot be opened is the backup's failure, and the copies
     // already made in its chunk are not published.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .suffix = first } } }, .fault = .{ .fail = error.SystemResources } }});
-    try testing.expectError(error.SystemResources, journal.backup(io, dest));
+    try expect.failure(error.SystemResources, journal.backup(io, dest));
     var dir = try std.Io.Dir.cwd().openDir(testing.io, dest, .{ .iterate = true });
     defer dir.close(testing.io);
     var it = dir.iterate();
     while (try it.next(testing.io)) |entry| try testing.expect(!std.mem.startsWith(u8, entry.name, ".backup-"));
 
     try fio.setPlan(&.{});
-    try testing.expectEqual(Seq.fromRaw(12), try journal.backup(io, dest));
+    try expect.equal(Seq.fromRaw(12), try journal.backup(io, dest));
 }
 
 test "a second backup removes segments no longer in the source" {
@@ -4336,16 +4337,16 @@ test "a second backup removes segments no longer in the source" {
     const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer journal.deinit(io);
     for (1..13) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
-    try testing.expectEqual(Seq.fromRaw(12), try journal.backup(io, dest));
+    try expect.equal(Seq.fromRaw(12), try journal.backup(io, dest));
     try testing.expect(ws.exists(try ws.sub("../copy/00000000000000000009.log")));
 
     try journal.truncateAfter(io, Seq.fromRaw(5));
-    try testing.expectEqual(Seq.fromRaw(5), try journal.backup(io, dest));
+    try expect.equal(Seq.fromRaw(5), try journal.backup(io, dest));
     try testing.expect(!ws.exists(try ws.sub("../copy/00000000000000000009.log")));
 
     const copied = try Journal.open(testing.allocator, io, dest, .{ .verify = .full });
     defer copied.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(5), try copied.lastSeq(io));
+    try expect.equal(Seq.fromRaw(5), try copied.lastSeq(io));
 }
 
 test "a backup taken while another process appends opens as a journal" {
@@ -4403,14 +4404,14 @@ test "a backup taken while another process appends opens as a journal" {
         // `.verify = .full` has already read every record of every segment
         // through the checksum and the sequence; this says how many there
         // were and that the copy agrees with what backup reported.
-        try testing.expectEqual(copied, try copy.lastSeq(io));
-        try testing.expectEqual(scalar.span(scalar.first_record, copied).?, try copy.verify(io));
-        try testing.expectEqual(Seq.fromRaw(1), (try copy.oldestSeq(io)));
-        try testing.expectEqual(scalar.following(copied), try copy.append(io, .fromRaw(0), .{ .ping = 7 }));
+        try expect.equal(copied, try copy.lastSeq(io));
+        try expect.equal(scalar.span(scalar.first_record, copied).?, try copy.verify(io));
+        try expect.equal(Seq.fromRaw(1), (try copy.oldestSeq(io)));
+        try expect.equal(scalar.following(copied), try copy.append(io, .fromRaw(0), .{ .ping = 7 }));
     }
 
     // The writer is still the writer, and this process still cannot be one.
-    try testing.expectError(error.Locked, PingJournal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.Locked, PingJournal.open(testing.allocator, io, ws.path, .{}));
 
     child.stdin.?.close(io);
     child.stdin = null;
@@ -4435,11 +4436,11 @@ test "a reader backup refreshes rotations and never copies an ahead snapshot" {
     for (4..11) |seq| _ = try writer.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
     try writer.snapshot(io, "state through ten");
 
-    try testing.expectEqual(Seq.fromRaw(10), try reader.backup(io, copy_path));
+    try expect.equal(Seq.fromRaw(10), try reader.backup(io, copy_path));
     const opened = try Journal.openWithSnapshot(testing.allocator, io, copy_path, small(4, 1024));
     const copied = opened.journal;
     defer copied.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(10), try copied.lastSeq(io));
+    try expect.equal(Seq.fromRaw(10), try copied.lastSeq(io));
     // A reader cannot freeze a concurrent snapshot and segment view together,
     // so it leaves the optional snapshot out rather than copy one ahead.
     try testing.expect(opened.snapshot == null);
@@ -4476,15 +4477,15 @@ test "a second writer is refused while the first holds the lock" {
     try testing.expectEqualStrings("locked", line);
 
     // A second writer is told so, rather than interleaving half-records.
-    try testing.expectError(error.Locked, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.Locked, Journal.open(testing.allocator, io, ws.path, .{}));
 
     // A reader is not: it takes no lock and writes nothing.
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
     defer reader.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), try reader.lastSeq(io));
-    try testing.expectError(error.ReadOnly, reader.append(io, .fromRaw(2), created(2, "not mine")));
-    try testing.expectError(error.ReadOnly, reader.compact(io, Seq.fromRaw(0)));
-    try testing.expectError(error.ReadOnly, reader.snapshot(io, "state"));
+    try expect.equal(Seq.fromRaw(1), try reader.lastSeq(io));
+    try expect.failure(error.ReadOnly, reader.append(io, .fromRaw(2), created(2, "not mine")));
+    try expect.failure(error.ReadOnly, reader.compact(io, Seq.fromRaw(0)));
+    try expect.failure(error.ReadOnly, reader.snapshot(io, "state"));
 
     // And the lock comes back when the process holding it goes.
     child.stdin.?.close(io);
@@ -4492,7 +4493,7 @@ test "a second writer is refused while the first holds the lock" {
     _ = try child.wait(io);
     const second = try Journal.open(testing.allocator, io, ws.path, .{});
     defer second.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(2), try second.append(io, .fromRaw(2), created(2, "mine again")));
+    try expect.equal(Seq.fromRaw(2), try second.append(io, .fromRaw(2), created(2, "mine again")));
 }
 
 test "a reader tails a writer by refreshing past its cursor" {
@@ -4506,21 +4507,21 @@ test "a reader tails a writer by refreshing past its cursor" {
 
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read, .tail_records = Records.fromRaw(1024) });
     defer reader.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(3), try reader.lastSeq(io));
+    try expect.equal(Seq.fromRaw(3), try reader.lastSeq(io));
 
     // The writer rotates past the reader; refreshing is what picks that up.
     for (4..10) |i| _ = try writer.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     try reader.refresh(io);
-    try testing.expectEqual(Seq.fromRaw(9), try reader.lastSeq(io));
+    try expect.equal(Seq.fromRaw(9), try reader.lastSeq(io));
 
     const walk = try reader.replay(io, Seq.fromRaw(3));
     defer walk.deinit(io);
     var seen: u64 = 3;
     while (try walk.next(io)) |record| {
         seen += 1;
-        try testing.expectEqual(Seq.fromRaw(seen), record.seq);
+        try expect.equal(Seq.fromRaw(seen), record.seq);
     }
-    try testing.expectEqual(@as(u64, 9), seen);
+    try expect.equal(@as(u64, 9), seen);
 }
 
 test "a reader beside a writer mid-record sees the records, not the fragment" {
@@ -4542,8 +4543,8 @@ test "a reader beside a writer mid-record sees the records, not the fragment" {
 
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
     defer reader.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), try reader.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try reader.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(1), try reader.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try reader.status(io)).dropped_bytes);
     try testing.expectEqualStrings(before, try ws.read(try ws.segment(1)));
     try testing.expect(!ws.exists(try ws.sub(chronicle.lock_name)));
 }
@@ -4571,7 +4572,7 @@ test "a flipped byte is caught by the checksum, and a parse would not have been"
     bytes[std.mem.find(u8, bytes, "two").?] = 'x';
     try ws.write(try ws.segment(1), bytes);
 
-    try testing.expectError(
+    try expect.failure(
         error.ChecksumMismatch,
         Journal.open(testing.allocator, io, ws.path, .{}),
     );
@@ -4599,15 +4600,15 @@ test "a flipped byte in a sealed segment is what the full open is for" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(3, 2));
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(9), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(9), try journal.lastSeq(io));
 
         // Reading it is what finds it, and `verify` is reading all of it.
-        try testing.expectError(error.ChecksumMismatch, journal.verify(io));
+        try expect.failure(error.ChecksumMismatch, journal.verify(io));
     }
 
     var full = small(3, 2);
     full.verify = .full;
-    try testing.expectError(
+    try expect.failure(
         error.ChecksumMismatch,
         Journal.open(testing.allocator, io, ws.path, full),
     );
@@ -4621,7 +4622,7 @@ test "a checksum that is not the last member of its line is not a checksum" {
     // A `c` this package cannot have written: there is no prefix it could be
     // the checksum of, so the line is refused rather than read unverified.
     try ws.writeRaw(1, "{\"seq\":1,\"c\":0,\"at\":1,\"v\":1,\"p\":0,\"ev\":{\"removed\":{\"id\":1}}}\n");
-    try testing.expectError(
+    try expect.failure(
         error.CorruptRecord,
         Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail }),
     );
@@ -4643,7 +4644,7 @@ test "a checksum written with a zero in front of it is not a checksum" {
     const padded = try std.mem.concat(testing.allocator, u8, &.{ line[0..at], "0", line[at..] });
     defer testing.allocator.free(padded);
     try ws.write(try ws.segment(1), padded);
-    try testing.expectError(
+    try expect.failure(
         error.CorruptRecord,
         Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail }),
     );
@@ -4673,8 +4674,8 @@ test "a file whose name only parses as a segment's number is not a segment" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(5), try journal.lastSeq(io));
-        try testing.expectEqual(Records.fromRaw(5), try journal.verify(io));
+        try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(5), try journal.verify(io));
 
         // A backup clears the names it manages in its destination, and only
         // those.
@@ -4708,7 +4709,7 @@ test "an empty segment in the middle of the log is damage, not a rotation to und
     // that, and left where it is.
     try ws.write(try ws.segment(2), "");
     for ([_]chronicle.OnTruncated{ .fail, .drop }) |mode| {
-        try testing.expectError(
+        try expect.failure(
             error.UnsupportedFormat,
             Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = mode, .sync = .never }),
         );
@@ -4746,12 +4747,12 @@ test "an open that refuses the log closes every file it opened" {
     try ws.write(try ws.segment(1), "");
     const before = try openDescriptors();
     for (0..3) |_| {
-        try testing.expectError(
+        try expect.failure(
             error.DiscontinuousSeq,
             Journal.open(testing.allocator, io, ws.path, .{ .sync = .never }),
         );
     }
-    try testing.expectEqual(before, try openDescriptors());
+    try expect.equal(before, try openDescriptors());
 }
 
 test "a segment in an older framing is refused by name, not read" {
@@ -4764,7 +4765,7 @@ test "a segment in an older framing is refused by name, not read" {
     // framing were the current one would mean records with no back-link and
     // no way to tell one file's records from another's, so it is refused.
     try ws.write(try ws.segment(1), "{\"seq\":1,\"at\":1,\"v\":1,\"ev\":{\"created\":{\"id\":1,\"name\":\"old\"}}}\n");
-    try testing.expectError(
+    try expect.failure(
         error.UnsupportedFormat,
         Journal.open(testing.allocator, io, ws.path, .{}),
     );
@@ -4772,7 +4773,7 @@ test "a segment in an older framing is refused by name, not read" {
     // And a framing version this one does not know is refused the same way,
     // rather than read as if the records behind it were these ones.
     try ws.write(try ws.segment(1), "{\"chronicle\":99,\"base\":1,\"root\":0}\n");
-    try testing.expectError(
+    try expect.failure(
         error.UnsupportedFormat,
         Journal.open(testing.allocator, io, ws.path, .{}),
     );
@@ -4795,8 +4796,8 @@ test "a segment header may span read-buffer chunks" {
         .read_buffer_size = Bytes.fromRaw(1),
     });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), try reopened.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(1), try reopened.verify(io));
+    try expect.equal(Seq.fromRaw(1), try reopened.lastSeq(io));
+    try expect.equal(Records.fromRaw(1), try reopened.verify(io));
 }
 
 test "a record that does not link to the one before it is named" {
@@ -4821,7 +4822,7 @@ test "a record that does not link to the one before it is named" {
     );
     try ws.write(try ws.segment(1), spliced.written());
 
-    try testing.expectError(
+    try expect.failure(
         error.BrokenChain,
         Journal.open(testing.allocator, io, ws.path, .{}),
     );
@@ -4849,7 +4850,7 @@ test "the first record must match its segment base and root" {
     );
     try ws.write(try ws.segment(4), second.written());
 
-    try testing.expectError(
+    try expect.failure(
         error.DiscontinuousSeq,
         Journal.open(testing.allocator, io, ws.path, .{ .verify = .full }),
     );
@@ -4867,7 +4868,7 @@ test "the checksum is the same number however it is computed" {
     for (0..8) |start| {
         for (0..4097) |length| {
             const slice = bytes[start..][0..length];
-            try testing.expectEqual(
+            try expect.equal(
                 std.hash.crc.@"CRC-32/ISCSI".hash(slice),
                 chronicle.checksum(slice),
             );
@@ -4875,7 +4876,7 @@ test "the checksum is the same number however it is computed" {
     }
 
     // And the number a record on the disk carries has not moved.
-    try testing.expectEqual(
+    try expect.equal(
         @as(u32, 825182072),
         chronicle.checksum("{\"seq\":1,\"at\":1,\"v\":1,\"ev\":{\"created\":{\"id\":1,\"name\":\"x\"}}"),
     );
@@ -4910,7 +4911,7 @@ test "the two documents beside the log say which shape they are in" {
     try ws.write(try ws.sub(chronicle.snapshot_name),
         \\{"fmt":2,"seq":1,"state":"aGk="}
     );
-    try testing.expectError(
+    try expect.failure(
         error.UnsupportedFormat,
         Journal.openWithSnapshot(testing.allocator, io, ws.path, .{}),
     );
@@ -4920,7 +4921,7 @@ test "the two documents beside the log say which shape they are in" {
     try ws.write(try ws.sub("reports.cursor"),
         \\{"fmt":2,"seq":1}
     );
-    try testing.expectError(error.UnsupportedFormat, journal.tailer(io, "reports"));
+    try expect.failure(error.UnsupportedFormat, journal.tailer(io, "reports"));
 }
 
 test "the record byte ceiling counts the line actually written" {
@@ -4948,12 +4949,12 @@ test "the record byte ceiling counts the line actually written" {
                 });
                 defer journal.deinit(io);
                 if (limit < cap) {
-                    try testing.expectError(error.RecordTooLarge, journal.append(io, .fromRaw(1), created(1, "n")));
-                    try testing.expectEqual(Seq.fromRaw(0), try journal.lastSeq(io));
+                    try expect.failure(error.RecordTooLarge, journal.append(io, .fromRaw(1), created(1, "n")));
+                    try expect.equal(Seq.fromRaw(0), try journal.lastSeq(io));
                     try testing.expect(!(try journal.status(io)).persistence_failed);
                     try testing.expectEqualStrings(expected.written()[0..header_bytes], try ws.read(try ws.segment(1)));
                 } else {
-                    try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "n")));
+                    try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "n")));
                     try testing.expectEqualStrings(expected.written(), try ws.read(try ws.segment(1)));
                 }
             }
@@ -4962,7 +4963,7 @@ test "the record byte ceiling counts the line actually written" {
                 .max_record_bytes = Bytes.fromRaw(limit),
             });
             defer reader.deinit(io);
-            try testing.expectEqual(Records.fromRaw(if (limit < cap) 0 else 1), try reader.verify(io));
+            try expect.equal(Records.fromRaw(if (limit < cap) 0 else 1), try reader.verify(io));
         }
     }
 }
@@ -4981,10 +4982,10 @@ test "a record longer than a record may be is refused, and so is a segment of on
         defer journal.deinit(io);
 
         const name: [cap]u8 = @splat('n');
-        try testing.expectError(error.RecordTooLarge, journal.append(io, .fromRaw(1), created(1, &name)));
+        try expect.failure(error.RecordTooLarge, journal.append(io, .fromRaw(1), created(1, &name)));
         // Nothing reached the disk, so the log is still one a smaller record
         // goes into.
-        try testing.expectEqual(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "n")));
+        try expect.equal(Seq.fromRaw(1), try journal.append(io, .fromRaw(1), created(1, "n")));
     }
 
     // And on the way back: a line longer than a record may be is not one,
@@ -4997,7 +4998,7 @@ test "a record longer than a record may be is refused, and so is a segment of on
         try long.raw(&@as([cap + 64]u8, @splat('x')));
         try long.raw("\n");
         try other.write(try other.segment(1), long.written());
-        try testing.expectError(
+        try expect.failure(
             error.RecordTooLarge,
             Journal.open(testing.allocator, io, other.path, .{ .max_record_bytes = Bytes.fromRaw(cap) }),
         );
@@ -5017,8 +5018,8 @@ test "a record longer than a record may be is refused, and so is a segment of on
 
     const journal = try Journal.open(testing.allocator, io, torn.path, .{ .max_record_bytes = Bytes.fromRaw(cap) });
     defer journal.deinit(io);
-    try testing.expectEqual(Bytes.fromRaw(cap * 8), (try journal.status(io)).dropped_bytes);
-    try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(cap * 8), (try journal.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
 }
 
 //========================================================================
@@ -5178,11 +5179,11 @@ test "a journal written before reads as written, and its records are written aga
         errdefer journal.deinit(io);
         const read = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer read.deinit();
-        try testing.expectEqual(written_before.events.len, read.records().len);
+        try expect.equal(written_before.events.len, read.records().len);
         for (read.records(), written_before.events, 0..) |record, event, i| {
-            try testing.expectEqual(Seq.fromRaw(i + 1), record.seq);
-            try testing.expectEqual(written_before.first_at + @as(i64, @intCast(i)), record.at.raw());
-            try testing.expectEqualDeep(event, record.event);
+            try expect.equal(Seq.fromRaw(i + 1), record.seq);
+            try expect.equal(written_before.first_at + @as(i64, @intCast(i)), record.at.raw());
+            try expect.equalDeep(event, record.event);
         }
 
         // Cut back to the second record and append the rest again: the
@@ -5190,7 +5191,7 @@ test "a journal written before reads as written, and its records are written aga
         // — the records, and the headers the rotations write — is the same
         // byte as before.
         try journal.truncateAfter(io, Seq.fromRaw(2));
-        try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
+        try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
         try testing.expect(!ws.exists(try ws.segment(4)));
         try testing.expect(!ws.exists(try ws.segment(7)));
         for (written_before.events[2..], 2..) |event, i| {
@@ -5277,9 +5278,9 @@ test "an event holding bytes that are not UTF-8 is refused before anything is wr
     const journal = try ShapeJournal.open(testing.allocator, io, ws.path, .{ .sync = .never });
     defer journal.deinit(io);
     for ([_][]const u8{ "\xff", "a\x80", "\xc3", "\xed\xa0\x80" }) |text| {
-        try testing.expectError(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{ .text = text }));
+        try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{ .text = text }));
     }
-    try testing.expectEqual(chronicle.beginning, try journal.lastSeq(io));
+    try expect.equal(chronicle.beginning, try journal.lastSeq(io));
 }
 
 test "a record's envelope is the digits strand writes, at their edges" {
@@ -5351,13 +5352,13 @@ test "a record holding a number written with a fraction or an exponent is read a
             } else try written.record(1, 1, 1, ev);
             try ws.write(try ws.segment(1), written.written());
             const journal = WideJournal.open(testing.allocator, io, ws.path, .{}) catch |err| {
-                try testing.expectEqual(error.CorruptRecord, err);
+                try expect.equal(error.CorruptRecord, err);
                 continue;
             };
             defer journal.deinit(io);
             const walk = try journal.replay(io, Seq.fromRaw(0));
             defer walk.deinit(io);
-            testing.expectError(error.CorruptRecord, walk.next(io)) catch |err| {
+            expect.failure(error.CorruptRecord, walk.next(io)) catch |err| {
                 std.debug.print("case {d}, by hand {}\n", .{ i, by_hand });
                 return err;
             };
@@ -5389,8 +5390,8 @@ test "a record holding a number written with a fraction or an exponent is read a
             defer journal.deinit(io);
             const walk = try journal.replay(io, Seq.fromRaw(0));
             defer walk.deinit(io);
-            try testing.expectEqual(case.want, (try walk.next(io)).?.event);
-            try testing.expectEqual(null, try walk.next(io));
+            try expect.equal(case.want, (try walk.next(io)).?.event);
+            try expect.equal(null, try walk.next(io));
         }
     }
 }
@@ -5423,7 +5424,7 @@ test "a journal of events gives them back as appended, through the tail and a re
             _ = try journal.append(io, .fromRaw(@intCast(i)), pair);
             const window = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
             defer window.deinit();
-            try testing.expectEqualDeep(pair, window.records()[window.records().len - 1].event);
+            try expect.equalDeep(pair, window.records()[window.records().len - 1].event);
         }
     }
 
@@ -5433,9 +5434,9 @@ test "a journal of events gives them back as appended, through the tail and a re
     defer walk.deinit(io);
     var seen: usize = 0;
     while (try walk.next(io)) |record| : (seen += 1) {
-        try testing.expectEqualDeep(appended.items[seen], record.event);
+        try expect.equalDeep(appended.items[seen], record.event);
     }
-    try testing.expectEqual(appended.items.len, seen);
+    try expect.equal(appended.items.len, seen);
 }
 
 test "an append that keeps no record allocates nothing" {
@@ -5460,12 +5461,12 @@ test "an append that keeps no record allocates nothing" {
 
     for (0..200) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "a name of some length"));
     for (0..20) |_| _ = try journal.appendAll(io, &batch, .group);
-    try testing.expectEqual(settled, grown(&counting));
+    try expect.equal(settled, grown(&counting));
 
     // And what it wrote is what a reader reads.
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
     defer reader.deinit(io);
-    try testing.expectEqual(Records.fromRaw(1 + 10 + 200 + 20 * 10), try reader.verify(io));
+    try expect.equal(Records.fromRaw(1 + 10 + 200 + 20 * 10), try reader.verify(io));
 }
 
 //========================================================================
@@ -5491,7 +5492,7 @@ test "two hundred thousand records open and replay within bounded memory" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
 
-    try testing.expectEqual(Seq.fromRaw(count), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(count), try journal.lastSeq(io));
 
     // Loose on purpose: record-sized working memory is the newest segment and
     // the tail. Fixed-size segment metadata is accounted separately.
@@ -5503,8 +5504,8 @@ test "two hundred thousand records open and replay within bounded memory" {
     // And a fold over the whole of it still holds one record at a time.
     var counted: Registry = .{};
     try journal.subscribe(io, counted.sink());
-    try testing.expectEqual(@as(u64, count), counted.last);
-    try testing.expectEqual(@as(u32, count), counted.events);
+    try expect.equal(@as(u64, count), counted.last);
+    try expect.equal(@as(u32, count), counted.events);
 }
 
 //========================================================================
@@ -5566,7 +5567,7 @@ fn resumeFrom(io: Io, journal: *Journal, position: chronicle.Position, seqs: *st
     const walk = try journal.replayAt(io, position);
     defer walk.deinit(io);
     while (try walk.next(io)) |record| {
-        try testing.expectEqual(try aegis.int.cast(u32, record.seq.raw()), record.event.created.id);
+        try expect.equal(try aegis.int.cast(u32, record.seq.raw()), record.event.created.id);
         try seqs.append(testing.allocator, record.seq.raw());
     }
     return walk.position();
@@ -5575,8 +5576,8 @@ fn resumeFrom(io: Io, journal: *Journal, position: chronicle.Position, seqs: *st
 /// `seqs` is `first` through `last`, in order, and then emptied.
 fn expectRun(seqs: *std.ArrayList(u64), first: u64, last: u64) !void {
     defer seqs.clearRetainingCapacity();
-    try testing.expectEqual(@as(usize, @intCast(last + 1 - first)), seqs.items.len);
-    for (seqs.items, first..) |seq, want| try testing.expectEqual(want, seq);
+    try expect.equal(@as(usize, @intCast(last + 1 - first)), seqs.items.len);
+    for (seqs.items, first..) |seq, want| try expect.equal(want, seq);
 }
 
 test "a replay picks up where the last one stopped, across batches and rotations" {
@@ -5590,16 +5591,16 @@ test "a replay picks up where the last one stopped, across batches and rotations
 
     // An empty log: a walk that read nothing hands back its cursor alone.
     var position = try resumeFrom(io, journal, .after(Seq.fromRaw(0)), &seqs);
-    try testing.expectEqual(chronicle.Position.after(Seq.fromRaw(0)), position);
+    try expect.equal(chronicle.Position.after(Seq.fromRaw(0)), position);
 
     for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "one"));
     position = try resumeFrom(io, journal, position, &seqs);
     try expectRun(&seqs, 1, 10);
-    try testing.expectEqual(Seq.fromRaw(10), position.cursor);
-    try testing.expectEqual(Seq.fromRaw(8), position.last.?.segment);
+    try expect.equal(Seq.fromRaw(10), position.cursor);
+    try expect.equal(Seq.fromRaw(8), position.last.?.segment);
 
     // Nothing new: nothing, and the same place.
-    try testing.expectEqual(position, try resumeFrom(io, journal, position, &seqs));
+    try expect.equal(position, try resumeFrom(io, journal, position, &seqs));
     try expectRun(&seqs, 1, 0);
 
     // One at a time, a batch that crosses three rotations, records whose
@@ -5613,7 +5614,7 @@ test "a replay picks up where the last one stopped, across batches and rotations
     for (41..44) |i| _ = try journal.appendDeferred(io, .fromRaw(@intCast(i)), created(@intCast(i), "later"));
     position = try resumeFrom(io, journal, position, &seqs);
     try expectRun(&seqs, 41, 43);
-    try testing.expectEqual(Seq.fromRaw(43), position.cursor);
+    try expect.equal(Seq.fromRaw(43), position.cursor);
 
     // A walk stopped part of the way hands back where it stopped.
     {
@@ -5622,8 +5623,8 @@ test "a replay picks up where the last one stopped, across batches and rotations
         for (6..9) |_| _ = (try walk.next(io)).?;
         position = walk.position();
     }
-    try testing.expectEqual(Seq.fromRaw(8), position.cursor);
-    try testing.expectEqual(Seq.fromRaw(8), position.last.?.seq);
+    try expect.equal(Seq.fromRaw(8), position.cursor);
+    try expect.equal(Seq.fromRaw(8), position.last.?.seq);
     _ = try resumeFrom(io, journal, position, &seqs);
     try expectRun(&seqs, 9, 43);
 
@@ -5632,10 +5633,10 @@ test "a replay picks up where the last one stopped, across batches and rotations
     {
         const walk = try journal.replay(io, Seq.fromRaw(43));
         defer walk.deinit(io);
-        try testing.expectEqual(null, try walk.next(io));
+        try expect.equal(null, try walk.next(io));
         position = walk.position();
     }
-    try testing.expectEqual(Seq.fromRaw(43), position.last.?.seq);
+    try expect.equal(Seq.fromRaw(43), position.last.?.seq);
 
     // The position is data: another journal on the directory takes it.
     journal.deinit(io);
@@ -5662,26 +5663,26 @@ test "a re-armed replay allocates nothing on follow-up passes" {
     defer reader.deinit(io);
     const walk = try reader.replayAt(io, .after(Seq.fromRaw(0)));
     defer walk.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), (try walk.next(io)).?.seq);
-    try testing.expectEqual(null, try walk.next(io));
+    try expect.equal(Seq.fromRaw(1), (try walk.next(io)).?.seq);
+    try expect.equal(null, try walk.next(io));
 
     // Warm the same path as every later wake, then count from here.
     _ = try writer.append(io, .fromRaw(2), created(2, "a follower record"));
     try walk.rearmAt(io, walk.position());
-    try testing.expectEqual(Seq.fromRaw(2), (try walk.next(io)).?.seq);
-    try testing.expectEqual(null, try walk.next(io));
+    try expect.equal(Seq.fromRaw(2), (try walk.next(io)).?.seq);
+    try expect.equal(null, try walk.next(io));
     const settled = grown(&counting);
 
     for (3..67) |i| {
         _ = try writer.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "a follower record"));
         const at = walk.position();
         try walk.rearmAt(io, at);
-        try testing.expectEqual(Seq.fromRaw(@intCast(i)), (try walk.next(io)).?.seq);
-        try testing.expectEqual(null, try walk.next(io));
+        try expect.equal(Seq.fromRaw(@intCast(i)), (try walk.next(io)).?.seq);
+        try expect.equal(null, try walk.next(io));
         try walk.rearmAt(io, walk.position());
-        try testing.expectEqual(null, try walk.next(io));
+        try expect.equal(null, try walk.next(io));
     }
-    try testing.expectEqual(settled, grown(&counting));
+    try expect.equal(settled, grown(&counting));
 }
 
 test "a replay that stopped at an unfinished record reads it once it is whole" {
@@ -5709,10 +5710,10 @@ test "a replay that stopped at an unfinished record reads it once it is whole" {
     defer seqs.deinit(testing.allocator);
     var position = try resumeFrom(io, reader, .after(Seq.fromRaw(0)), &seqs);
     try expectRun(&seqs, 1, 3);
-    try testing.expectEqual(Bytes.fromRaw(fourth), position.last.?.end);
+    try expect.equal(Bytes.fromRaw(fourth), position.last.?.end);
 
     // Still half: still nothing, and still in front of it.
-    try testing.expectEqual(position, try resumeFrom(io, reader, position, &seqs));
+    try expect.equal(position, try resumeFrom(io, reader, position, &seqs));
     try expectRun(&seqs, 1, 0);
 
     try ws.write(try ws.segment(1), bytes);
@@ -5764,9 +5765,9 @@ test "a position into bytes the log no longer holds is refused, never read" {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(10, 4));
         defer journal.deinit(io);
         const position = try Setup.at35(io, journal);
-        try testing.expectEqual(Seq.fromRaw(31), position.last.?.segment);
+        try expect.equal(Seq.fromRaw(31), position.last.?.segment);
         try journal.compact(io, Seq.fromRaw(45));
-        try testing.expectError(error.StalePosition, journal.replayAt(io, position));
+        try expect.failure(error.StalePosition, journal.replayAt(io, position));
         // What the reader missed, said by the numbers.
         try testing.expect(scalar.below(scalar.following(position.cursor), try journal.oldestSeq(io)));
     }
@@ -5780,7 +5781,7 @@ test "a position into bytes the log no longer holds is refused, never read" {
         defer journal.deinit(io);
         const position = try Setup.at35(io, journal);
         try journal.compact(io, Seq.fromRaw(33));
-        try testing.expectError(error.StalePosition, journal.replayAt(io, position));
+        try expect.failure(error.StalePosition, journal.replayAt(io, position));
         _ = try resumeFrom(io, journal, .after(position.cursor), &seqs);
         try expectRun(&seqs, 36, 60);
     }
@@ -5796,7 +5797,7 @@ test "a position into bytes the log no longer holds is refused, never read" {
         _ = try resumeFrom(io, journal, position, &seqs);
         try expectRun(&seqs, 36, 60);
         _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(40));
-        try testing.expectError(error.StalePosition, journal.replayAt(io, position));
+        try expect.failure(error.StalePosition, journal.replayAt(io, position));
     }
     {
         // The log cut behind the reader and written again: the same
@@ -5809,10 +5810,10 @@ test "a position into bytes the log no longer holds is refused, never read" {
         const position = try Setup.at35(io, journal);
         try journal.truncateAfter(io, Seq.fromRaw(32));
         try fill(io, journal, 33, 50, "m");
-        try testing.expectError(error.StalePosition, journal.replayAt(io, position));
+        try expect.failure(error.StalePosition, journal.replayAt(io, position));
         // Cut to shorter than the position and not written again.
         try journal.truncateAfter(io, Seq.fromRaw(32));
-        try testing.expectError(error.StalePosition, journal.replayAt(io, position));
+        try expect.failure(error.StalePosition, journal.replayAt(io, position));
     }
 }
 
@@ -5828,19 +5829,19 @@ test "a replay can be re-armed across segment rotations" {
     for (1..12) |i| {
         _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "rotating"));
         try walk.rearmAt(io, walk.position());
-        try testing.expectEqual(Seq.fromRaw(@intCast(i)), (try walk.next(io)).?.seq);
-        try testing.expectEqual(null, try walk.next(io));
+        try expect.equal(Seq.fromRaw(@intCast(i)), (try walk.next(io)).?.seq);
+        try expect.equal(null, try walk.next(io));
     }
     try testing.expect((try journal.segmentCount(io)) > 2);
 
     const old = walk.position();
     try journal.truncateAfter(io, Seq.fromRaw(8));
-    try testing.expectError(error.StalePosition, walk.rearmAt(io, old));
+    try expect.failure(error.StalePosition, walk.rearmAt(io, old));
     try walk.rearmAt(io, .after(Seq.fromRaw(8)));
-    try testing.expectEqual(null, try walk.next(io));
+    try expect.equal(null, try walk.next(io));
     _ = try journal.append(io, .fromRaw(9), created(9, "after truncation"));
     try walk.rearmAt(io, walk.position());
-    try testing.expectEqual(Seq.fromRaw(9), (try walk.next(io)).?.seq);
+    try expect.equal(Seq.fromRaw(9), (try walk.next(io)).?.seq);
 }
 
 test "open of arbitrary segment contents, and the repair it promises" {
@@ -5876,7 +5877,7 @@ fn checkOpen(io: std.Io, bytes: []const u8) anyerror!void {
         const after = try ws.read(name);
         try testing.expect(after.len <= whole.len);
         try testing.expectEqualStrings(whole[0..after.len], after);
-        for (whole[after.len..]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+        for (whole[after.len..]) |byte| try expect.equal(@as(u8, 0), byte);
     } else |_| {
         try testing.expectEqualStrings(whole, try ws.read(name));
     }
@@ -5893,7 +5894,7 @@ fn checkOpen(io: std.Io, bytes: []const u8) anyerror!void {
         _ = journal.append(io, .fromRaw(2), created(2, "after the repair")) catch |err| {
             // The one refusal a well-formed journal can still give: the last
             // sequence number a JSON integer can hold is already taken.
-            try testing.expectEqual(error.SequenceExhausted, err);
+            try expect.equal(error.SequenceExhausted, err);
             return;
         };
         held = (try journal.lastSeq(io)).raw();
@@ -5901,8 +5902,8 @@ fn checkOpen(io: std.Io, bytes: []const u8) anyerror!void {
 
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(held), try reopened.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(held), try reopened.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
 }
 
 /// Arbitrary bytes where the line that says what the file is should be.
@@ -5989,16 +5990,16 @@ fn checkIndex(io: std.Io, bytes: []const u8) anyerror!void {
     // Whatever the sidecar says, the records are what the segments hold.
     const journal = try Journal.open(testing.allocator, io, ws.path, small(3, 1));
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(9), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(9), try journal.lastSeq(io));
     for ([_]u64{ 0, 1, 4, 5, 8 }) |cursor| {
         const walk = try journal.replay(io, Seq.fromRaw(cursor));
         defer walk.deinit(io);
         var seen = cursor;
         while (try walk.next(io)) |record| {
             seen += 1;
-            try testing.expectEqual(Seq.fromRaw(seen), record.seq);
+            try expect.equal(Seq.fromRaw(seen), record.seq);
         }
-        try testing.expectEqual(@as(u64, 9), seen);
+        try expect.equal(@as(u64, 9), seen);
     }
 }
 
@@ -6067,23 +6068,23 @@ fn fuzzCrash(_: void, c: *shakedown.Case) anyerror!void {
         held = (try journal.lastSeq(io)).raw();
         const counted = try journal.verify(io);
         const numbers = try journal.stats(io);
-        try testing.expectEqual(counted, numbers.records);
+        try expect.equal(counted, numbers.records);
         if (counted != Records.fromRaw(0)) {
-            try testing.expectEqual(Seq.fromRaw(held), numbers.newest_seq);
-            try testing.expectEqual(counted, scalar.span(numbers.oldest_seq, Seq.fromRaw(held)).?);
+            try expect.equal(Seq.fromRaw(held), numbers.newest_seq);
+            try expect.equal(counted, scalar.span(numbers.oldest_seq, Seq.fromRaw(held)).?);
         }
 
         // And it is a log that goes on: the next record takes the next
         // number.
-        try testing.expectEqual(Seq.fromRaw(held + 1), try journal.append(io, .fromRaw(1), .{ .ping = 1 }));
+        try expect.equal(Seq.fromRaw(held + 1), try journal.append(io, .fromRaw(1), .{ .ping = 1 }));
     }
 
     // Reopening finds it, with nothing left to repair.
     const reopened = try PingJournal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(held + 1), try reopened.lastSeq(io));
-    try testing.expectEqual(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
-    try testing.expectEqual(scalar.span(try reopened.oldestSeq(io), Seq.fromRaw(held + 1)).?, try reopened.verify(io));
+    try expect.equal(Seq.fromRaw(held + 1), try reopened.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(0), (try reopened.status(io)).dropped_bytes);
+    try expect.equal(scalar.span(try reopened.oldestSeq(io), Seq.fromRaw(held + 1)).?, try reopened.verify(io));
 }
 
 /// What a killed writer left behind, printed when the log it left cannot be
@@ -6162,13 +6163,13 @@ fn checkCursor(io: std.Io, bytes: []const u8) anyerror!void {
         try testing.expect(scalar.below(try reader.cursor(io), record.seq));
         seen += 1;
     }
-    try testing.expectEqual(scalar.span(scalar.following(try reader.cursor(io)), Seq.fromRaw(5)) orelse Records.fromRaw(0), Records.fromRaw(seen));
+    try expect.equal(scalar.span(scalar.following(try reader.cursor(io)), Seq.fromRaw(5)) orelse Records.fromRaw(0), Records.fromRaw(seen));
 
     // And committing over it leaves a file the next open reads back.
     try reader.commit(io, Seq.fromRaw(3));
     const again = try journal.tailer(io, "reports");
     defer again.deinit();
-    try testing.expectEqual(Seq.fromRaw(3), (try again.cursor(io)));
+    try expect.equal(Seq.fromRaw(3), (try again.cursor(io)));
 }
 
 const snapshot_examples = [_][]const u8{
@@ -6201,14 +6202,14 @@ fn checkSnapshot(io: std.Io, bytes: []const u8) anyerror!void {
     // A snapshot is an optimisation. A bad one must be an error the caller can
     // name -- never a journal that opens with a wrong starting point.
     const opened = Journal.openWithSnapshot(testing.allocator, io, ws.path, .{}) catch |err| {
-        try testing.expectEqual(error.CorruptSnapshot, err);
+        try expect.equal(error.CorruptSnapshot, err);
         return;
     };
     const journal = opened.journal;
     defer journal.deinit(io);
     const copied_tail_37 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_37.deinit();
-    try testing.expectEqual(@as(usize, 1), copied_tail_37.records().len);
+    try expect.equal(@as(usize, 1), copied_tail_37.records().len);
     if (opened.snapshot) |snapshot| {
         defer snapshot.deinit();
         // Whatever sequence number the file claimed, a cursor is clamped to
@@ -6276,17 +6277,17 @@ const Digest = struct {
 };
 
 fn expectSameEvent(expected: Event, actual: Event) !void {
-    try testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+    try expect.equal(std.meta.activeTag(expected), std.meta.activeTag(actual));
     switch (expected) {
         .created => |e| {
-            try testing.expectEqual(e.id, actual.created.id);
+            try expect.equal(e.id, actual.created.id);
             try testing.expectEqualStrings(e.name, actual.created.name);
         },
         .renamed => |e| {
-            try testing.expectEqual(e.id, actual.renamed.id);
+            try expect.equal(e.id, actual.renamed.id);
             try testing.expectEqualStrings(e.name, actual.renamed.name);
         },
-        .removed => |e| try testing.expectEqual(e.id, actual.removed.id),
+        .removed => |e| try expect.equal(e.id, actual.removed.id),
         .unknown => return error.TestUnexpectedUnknown,
     }
 }
@@ -6301,14 +6302,14 @@ fn expectReplayed(journal: *Journal, cursor: u64, appended: []const Journal.Entr
     var seq = @min(cursor, appended.len);
     while (try walk.next(io)) |record| {
         seq += 1;
-        try testing.expectEqual(Seq.fromRaw(seq), record.seq);
-        try testing.expectEqual(appended[seq - 1].at, record.at);
-        try testing.expectEqual(@as(u32, 1), record.version);
+        try expect.equal(Seq.fromRaw(seq), record.seq);
+        try expect.equal(appended[seq - 1].at, record.at);
+        try expect.equal(@as(u32, 1), record.version);
         try expectSameEvent(appended[seq - 1].event, record.event);
         if (lines.len != 0) try testing.expectEqualStrings(lines[seq - 1], record.bytes);
         fold.apply(record.seq.raw(), record.at.raw(), record.event);
     }
-    try testing.expectEqual(@as(u64, appended.len), seq);
+    try expect.equal(@as(u64, appended.len), seq);
     return fold.final();
 }
 
@@ -6355,7 +6356,7 @@ fn fuzzRoundTrip(_: void, c: *shakedown.Case) anyerror!void {
                 try journal.append(io, batch[0].at, batch[0].event)
             else
                 try journal.appendAll(io, batch[0..n], .group);
-            try testing.expectEqual(try before.advance(.fromRaw(n)), last);
+            try expect.equal(try before.advance(.fromRaw(n)), last);
             for (batch[0..n], (try before.successor()).raw()..) |entry, seq| {
                 try appended.append(a, entry);
                 expected.apply(seq, entry.at.raw(), entry.event);
@@ -6367,22 +6368,22 @@ fn fuzzRoundTrip(_: void, c: *shakedown.Case) anyerror!void {
         const walk = try journal.replay(io, Seq.fromRaw(0));
         defer walk.deinit(io);
         while (try walk.next(io)) |record| try lines.append(a, try a.dupe(u8, record.bytes));
-        try testing.expectEqual(expected.final(), try expectReplayed(journal, 0, appended.items, lines.items));
-        try testing.expectEqual(Records.fromRaw(appended.items.len), try journal.verify(io));
+        try expect.equal(expected.final(), try expectReplayed(journal, 0, appended.items, lines.items));
+        try expect.equal(Records.fromRaw(appended.items.len), try journal.verify(io));
     }
     // The fold that watched the appends is the fold of what was appended.
-    try testing.expectEqual(expected.final(), live.final());
+    try expect.equal(expected.final(), live.final());
 
     // And another process's open reads the same records from the disk, from
     // anywhere in the log.
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .sync = .never });
     defer journal.deinit(io);
-    try testing.expectEqual(expected.final(), try expectReplayed(journal, 0, appended.items, lines.items));
+    try expect.equal(expected.final(), try expectReplayed(journal, 0, appended.items, lines.items));
     const cursor = gen.intRange(s, usize, 0, (appended.items.len + 1) - 1);
     _ = try expectReplayed(journal, cursor, appended.items, lines.items);
     var reopened: Digest = .{};
     try journal.subscribeFrom(io, reopened.sink(), Seq.fromRaw(0));
-    try testing.expectEqual(expected.final(), reopened.final());
+    try expect.equal(expected.final(), reopened.final());
 }
 
 /// What `open` and a walk over the log may answer for bytes that are not the
@@ -6522,13 +6523,13 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
                 break;
             }) orelse break;
             seq += 1;
-            try testing.expectEqual(Seq.fromRaw(seq), record.seq);
+            try expect.equal(Seq.fromRaw(seq), record.seq);
             try testing.expect(scalar.atMost(record.seq, Seq.fromRaw(count)));
             try testing.expectEqualStrings(lines.items[seq - 1], record.bytes);
             read += 1;
         }
         if (read_whole) {
-            try testing.expectEqual(Seq.fromRaw(seq), try journal.lastSeq(io));
+            try expect.equal(Seq.fromRaw(seq), try journal.lastSeq(io));
             // A cut or a change at `offset` leaves every record that ends
             // before it as it was, and a log that reads cleanly reads them.
             if (oldest == Seq.fromRaw(1)) {
@@ -6551,10 +6552,10 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
     {
         const again = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .sync = .never });
         defer again.deinit(io);
-        try testing.expectEqual(Bytes.fromRaw(0), (try again.status(io)).dropped_bytes);
+        try expect.equal(Bytes.fromRaw(0), (try again.status(io)).dropped_bytes);
     }
     const reopened = try journalFiles(&ws, a);
-    try testing.expectEqual(repaired.count(), reopened.count());
+    try expect.equal(repaired.count(), reopened.count());
     for (repaired.keys(), reopened.keys()) |x, y| try testing.expectEqualStrings(x, y);
     for (repaired.values(), reopened.values()) |x, y| try testing.expectEqualStrings(x, y);
 
@@ -6562,12 +6563,12 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
         const again = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .sync = .never });
         defer again.deinit(io);
         const last = try again.lastSeq(io);
-        try testing.expectEqual(scalar.following(last), try again.append(io, .fromRaw(0), created(0, "after")));
+        try expect.equal(scalar.following(last), try again.append(io, .fromRaw(0), created(0, "after")));
         break :blk last;
     };
     const again = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .sync = .never });
     defer again.deinit(io);
-    try testing.expectEqual(scalar.following(last), try again.lastSeq(io));
+    try expect.equal(scalar.following(last), try again.lastSeq(io));
 }
 
 /// Whether `bytes` are one JSON value, as strand reads one.
@@ -6671,9 +6672,9 @@ fn fuzzRecords(_: void, c: *shakedown.Case) anyerror!void {
         while (walk.next(io) catch |err| break :read err) |record| {
             const plan = planned[seen];
             seen += 1;
-            try testing.expectEqual(Seq.fromRaw(plan.seq), record.seq);
-            try testing.expectEqual(plan.at, record.at.raw());
-            try testing.expectEqual(plan.v, record.version);
+            try expect.equal(Seq.fromRaw(plan.seq), record.seq);
+            try expect.equal(plan.at, record.at.raw());
+            try expect.equal(plan.v, record.version);
             switch (plan.v) {
                 // An older record lands in the `unknown` arm, as JSON.
                 0 => try testing.expect(record.event == .unknown),
@@ -6684,7 +6685,7 @@ fn fuzzRecords(_: void, c: *shakedown.Case) anyerror!void {
         break :read {};
     };
     if (outcome) |_| {
-        try testing.expectEqual(n, seen);
+        try expect.equal(n, seen);
         try testing.expect(well_formed or n == 0);
         try testing.expect(!refused);
     } else |err| {
@@ -6753,12 +6754,12 @@ fn fuzzStrayName(_: void, c: *shakedown.Case) anyerror!void {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 4));
         defer journal.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(1), try journal.oldestSeq(io));
-        try testing.expectEqual(Seq.fromRaw(5), try journal.lastSeq(io));
-        try testing.expectEqual(Records.fromRaw(5), try journal.verify(io));
+        try expect.equal(Seq.fromRaw(1), try journal.oldestSeq(io));
+        try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(5), try journal.verify(io));
         try journal.compact(io, Seq.fromRaw(2));
         _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(3));
-        try testing.expectEqual(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "n")));
+        try expect.equal(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "n")));
     }
     try testing.expectEqualStrings(copied, try ws.read(try ws.sub(name)));
 }
@@ -6782,16 +6783,16 @@ test "sealed and active seeks both read an index and skip the segment prefix" {
     });
     defer journal.deinit(io);
     try fill(io, journal, 1, 2 * per_segment - 1, "a name");
-    try testing.expectEqual(@as(usize, 2), try journal.segmentCount(io));
+    try expect.equal(@as(usize, 2), try journal.segmentCount(io));
     for ([_]u64{ per_segment - 2, 2 * per_segment - 3 }, 0..) |cursor, segment| {
         const reads = quiescent(journal).log.index_reads;
         const walk = try journal.replay(io, Seq.fromRaw(cursor));
         defer walk.deinit(io);
         // The larger sequence fields put one more entry range in the live index.
-        try testing.expectEqual(reads + 9 + segment, quiescent(journal).log.index_reads);
+        try expect.equal(reads + 9 + segment, quiescent(journal).log.index_reads);
         const bytes = quiescent(journal).log.segments.items[segment].bytes.raw();
         try testing.expect(scalar.below(Bytes.fromRaw(bytes - bytes / 100), replayState(Event, walk).scan.position));
-        try testing.expectEqual(Seq.fromRaw(cursor + 1), (try walk.next(io)).?.seq);
+        try expect.equal(Seq.fromRaw(cursor + 1), (try walk.next(io)).?.seq);
     }
 }
 
@@ -6812,19 +6813,19 @@ test "opening a log that was closed cleanly costs no scan of it" {
         const journal = try Journal.open(gpa.allocator(), io, ws.path, options);
         defer journal.deinit(io);
         try fill(io, journal, 1, count, "a name");
-        try testing.expectEqual(@as(usize, 1), (try journal.segmentCount(io)));
+        try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
     }
 
     // Counted, not timed: a runner under load made a ratio of two timings
     // fail once. A clean open reads the index and scans nothing.
-    try testing.expectEqual(@as(u64, 0), try openScans(&ws, options));
+    try expect.equal(@as(u64, 0), try openScans(&ws, options));
 
     // With the index gone, the open is the scan the index spares it --
     // one, of the one segment -- and it builds the index again, so the
     // open after it scans nothing either.
     try ws.root.deleteFile(io, try ws.index(1));
-    try testing.expectEqual(@as(u64, 1), try openScans(&ws, options));
-    try testing.expectEqual(@as(u64, 0), try openScans(&ws, options));
+    try expect.equal(@as(u64, 1), try openScans(&ws, options));
+    try expect.equal(@as(u64, 0), try openScans(&ws, options));
 }
 
 /// How many segments one open of the log scanned.
@@ -6878,15 +6879,15 @@ test "five folds over one pass parse each event once" {
     var one: CountedEvent.Fold = .{};
     const before = CountedEvent.parses;
     try journal.subscribe(io, one.sink());
-    try testing.expectEqual(before + count, CountedEvent.parses);
-    try testing.expectEqual(@as(u64, count), one.seen);
+    try expect.equal(before + count, CountedEvent.parses);
+    try expect.equal(@as(u64, count), one.seen);
     var five: [5]CountedEvent.Fold = @splat(.{});
     var sinks: [5]J.Sink = undefined;
     for (&five, &sinks) |*fold, *sink| sink.* = fold.sink();
     const parsed = CountedEvent.parses;
     try journal.subscribeAll(io, &sinks);
-    try testing.expectEqual(parsed + count, CountedEvent.parses);
-    for (five) |fold| try testing.expectEqual(@as(u64, count), fold.seen);
+    try expect.equal(parsed + count, CountedEvent.parses);
+    for (five) |fold| try expect.equal(@as(u64, count), fold.seen);
 }
 
 test "an append nobody keeps encodes once and a replay parses once" {
@@ -6903,12 +6904,12 @@ test "an append nobody keeps encodes once and a replay parses once" {
     const parses = CountedEvent.parses;
     const writes = CountedEvent.writes;
     for (1..count + 1) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .id = @intCast(i), .name = "a name" });
-    try testing.expectEqual(parses, CountedEvent.parses);
-    try testing.expectEqual(writes + count, CountedEvent.writes);
+    try expect.equal(parses, CountedEvent.parses);
+    try expect.equal(writes + count, CountedEvent.writes);
     var counted: CountedEvent.Fold = .{};
     try journal.subscribe(io, counted.sink());
-    try testing.expectEqual(parses + count, CountedEvent.parses);
-    try testing.expectEqual(@as(u64, count), counted.seen);
+    try expect.equal(parses + count, CountedEvent.parses);
+    try expect.equal(@as(u64, count), counted.seen);
 }
 
 test "a batch shares one durable record sync" {
@@ -6923,13 +6924,13 @@ test "a batch shares one durable record sync" {
     const count = 300;
     const before = quiescent(journal).log.record_syncs;
     for (1..count + 1) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "a name"));
-    try testing.expectEqual(before + count, quiescent(journal).log.record_syncs);
+    try expect.equal(before + count, quiescent(journal).log.record_syncs);
     var batch: [100]Journal.Entry = undefined;
     for (&batch, 0..) |*entry, i| entry.* = .{ .at = .fromRaw(@intCast(i)), .event = created(@intCast(i), "a name") };
     const singly = quiescent(journal).log.record_syncs;
     for (0..count / batch.len) |_| _ = try journal.appendAll(io, &batch, .group);
-    try testing.expectEqual(singly + count / batch.len, quiescent(journal).log.record_syncs);
-    try testing.expectEqual(Records.fromRaw(2 * count), try journal.verify(io));
+    try expect.equal(singly + count / batch.len, quiescent(journal).log.record_syncs);
+    try expect.equal(Records.fromRaw(2 * count), try journal.verify(io));
 }
 
 test "waiting and reading keep no storage owned by the journal" {
@@ -6939,7 +6940,7 @@ test "waiting and reading keep no storage owned by the journal" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never, .tail_records = Records.fromRaw(1) });
     defer journal.deinit(io);
     _ = try journal.append(io, .fromRaw(1), created(1, "first"));
-    try testing.expectEqual(Seq.fromRaw(1), try journal.waitPast(io, Seq.fromRaw(0)));
+    try expect.equal(Seq.fromRaw(1), try journal.waitPast(io, Seq.fromRaw(0)));
     const batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer batch.deinit();
     const writer = struct {
@@ -6950,7 +6951,7 @@ test "waiting and reading keep no storage owned by the journal" {
     var future = try io.concurrent(writer, .{ io, journal });
     try future.await(io);
     // A writer has trimmed the tail; the batch still has its own first record.
-    try testing.expectEqual(Seq.fromRaw(1), batch.records()[0].seq);
+    try expect.equal(Seq.fromRaw(1), batch.records()[0].seq);
     try testing.expectEqualStrings("first", batch.records()[0].event.created.name);
 }
 
@@ -6962,7 +6963,7 @@ test "waitPast reports the newest sequence even with no tail" {
     defer journal.deinit(io);
     _ = try journal.append(io, .fromRaw(1), created(1, "on disk"));
     const arrived = try journal.waitPast(io, Seq.fromRaw(0));
-    try testing.expectEqual(Seq.fromRaw(1), arrived);
+    try expect.equal(Seq.fromRaw(1), arrived);
 }
 
 test "copySince owns nested events and bytes after the journal closes" {
@@ -6992,12 +6993,12 @@ test "copySince owns nested events and bytes after the journal closes" {
     defer batch.deinit();
     try testing.expect(batch.complete());
     const record = batch.records()[0];
-    try testing.expectEqual(Seq.fromRaw(1), record.seq);
-    try testing.expectEqual(@as(i64, 12), record.at.raw());
+    try expect.equal(Seq.fromRaw(1), record.seq);
+    try expect.equal(@as(i64, 12), record.at.raw());
     try testing.expectEqualStrings("escaped\nlabel", record.event.label);
-    try testing.expectEqual(@as(u8, 0), record.event.label[record.event.label.len]);
+    try expect.equal(@as(u8, 0), record.event.label[record.event.label.len]);
     try testing.expectEqualStrings("inside", record.event.nested[0].text);
-    try testing.expectEqualSlices(?u32, &.{ 7, null, 9 }, record.event.nested[0].numbers);
+    try expect.equalSlices(?u32, &.{ 7, null, 9 }, record.event.nested[0].numbers);
     try testing.expectEqualStrings("value", record.event.value.array[0].string);
     try testing.expectEqualStrings("{ \"raw\": [1, 2] }", record.event.raw.bytes);
     try testing.expect(std.mem.find(u8, record.bytes, "inside") != null);
@@ -7022,8 +7023,8 @@ test "copySince preserves migrated events without calling the hook again" {
     defer journal.deinit(io);
     const batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer batch.deinit();
-    try testing.expectEqual(@as(usize, 1), Migration.calls);
-    try testing.expectEqual(@as(u32, 1), batch.records()[0].version);
+    try expect.equal(@as(usize, 1), Migration.calls);
+    try expect.equal(@as(u32, 1), batch.records()[0].version);
     try testing.expectEqualStrings("migration 1", batch.records()[0].event.created.name);
     try testing.expect(std.mem.find(u8, batch.records()[0].bytes, "title") != null);
     try journal.compact(io, Seq.fromRaw(1));
@@ -7044,13 +7045,13 @@ test "copySince releases partial copies on every allocation failure" {
         fn f(a: std.mem.Allocator, inner: Io, j: *Journal) !void {
             const batch = try j.copySince(a, inner, Seq.fromRaw(0));
             defer batch.deinit();
-            try testing.expectEqual(@as(usize, 2), batch.records().len);
-            try testing.expectEqual(Seq.fromRaw(2), batch.records()[1].seq);
+            try expect.equal(@as(usize, 2), batch.records().len);
+            try expect.equal(Seq.fromRaw(2), batch.records()[1].seq);
         }
     };
     var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
     try testing.checkAllAllocationFailures(no_resize.allocator(), Copy.f, .{ io, journal });
-    try testing.expectEqual(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "after")));
+    try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "after")));
 }
 
 test "a refresh that runs out of memory leaves every tail record owned and counted" {
@@ -7074,7 +7075,7 @@ test "a refresh that runs out of memory leaves every tail record owned and count
             // dereferencing its event or bytes, which must still be owned.
             var held: usize = 0;
             for (quiescent(reader).tail.entries.items) |owned| held += owned.record.bytes.len;
-            try testing.expectEqual(quiescent(reader).tail.bytes, held);
+            try expect.equal(quiescent(reader).tail.bytes, held);
             const partial = try reader.copySince(testing.allocator, io, Seq.fromRaw(0));
             defer partial.deinit();
             for (partial.records()) |record| {
@@ -7085,7 +7086,7 @@ test "a refresh that runs out of memory leaves every tail record owned and count
             const recovered = try reader.copySince(testing.allocator, io, Seq.fromRaw(0));
             defer recovered.deinit();
             try testing.expect(recovered.complete());
-            try testing.expectEqual(@as(usize, 21), recovered.records().len);
+            try expect.equal(@as(usize, 21), recovered.records().len);
             continue;
         };
         reached_end = true;
@@ -7114,7 +7115,7 @@ test "a failed refresh never calls a partial tail complete" {
             const partial = try reader.copySince(testing.allocator, io, Seq.fromRaw(0));
             defer partial.deinit();
             if (partial.complete()) {
-                try testing.expectEqual(try reader.lastSeq(io), partial.records()[partial.records().len - 1].seq);
+                try expect.equal(try reader.lastSeq(io), partial.records()[partial.records().len - 1].seq);
             }
             continue;
         };
@@ -7136,15 +7137,15 @@ test "a tail too small for one record still reopens and refreshes" {
     for ([_]usize{ 0, 1 }) |limit| {
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read, .tail_bytes = Bytes.fromRaw(limit) });
         defer reader.deinit(io);
-        try testing.expectEqual(Seq.fromRaw(1), try reader.waitPast(io, Seq.fromRaw(0)));
+        try expect.equal(Seq.fromRaw(1), try reader.waitPast(io, Seq.fromRaw(0)));
         const batch = try reader.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer batch.deinit();
-        try testing.expectEqual(@as(usize, 0), batch.records().len);
+        try expect.equal(@as(usize, 0), batch.records().len);
         try testing.expect(!batch.complete());
         const walk = try reader.replay(io, Seq.fromRaw(0));
         defer walk.deinit(io);
         try testing.expectEqualStrings("on disk", (try walk.next(io)).?.event.created.name);
-        try testing.expectEqual(@as(?Journal.Record, null), try walk.next(io));
+        try expect.equal(@as(?Journal.Record, null), try walk.next(io));
         try reader.refresh(io);
     }
 }
@@ -7169,7 +7170,7 @@ test "starting a replay waits for the writer and can be canceled there" {
     };
     var future = try io.concurrent(Reader.f, .{ io, journal, &started });
     while (started.load(.acquire) != .up) std.atomic.spinLoopHint();
-    try testing.expectError(error.Canceled, future.cancel(io));
+    try expect.failure(error.Canceled, future.cancel(io));
 }
 
 test "independent replays read committed records beside a rotating writer" {
@@ -7191,8 +7192,8 @@ test "independent replays read committed records beside a rotating writer" {
                 defer walk.deinit(inner);
                 var expected: u64 = 6;
                 while (try walk.next(inner)) |record| : (expected += 1) {
-                    try testing.expectEqual(Seq.fromRaw(expected), record.seq);
-                    try testing.expectEqual(@as(u32, @intCast(expected)), record.event.created.id);
+                    try expect.equal(Seq.fromRaw(expected), record.seq);
+                    try expect.equal(@as(u32, @intCast(expected)), record.event.created.id);
                     try testing.expectEqualStrings("committed", record.event.created.name);
                 }
                 try testing.expect(expected > 20);
@@ -7239,7 +7240,7 @@ test "replacing a backup releases its inventory on every allocation failure" {
             try root.writeFile(inner, .{ .sub_path = "backup/00000000000000000002.idx", .data = "old" });
             const journal = try Journal.open(a, inner, source, .{ .sync = .never, .tail_records = Records.fromRaw(0) });
             defer journal.deinit(inner);
-            try testing.expectEqual(Seq.fromRaw(1), try journal.backup(inner, target));
+            try expect.equal(Seq.fromRaw(1), try journal.backup(inner, target));
         }
     };
     var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
@@ -7256,8 +7257,8 @@ test "a larger batch nobody keeps needs no larger working memory" {
     var entries: [1024]Journal.Entry = @splat(.{ .at = .fromRaw(0), .event = created(1, "one line") });
     _ = try journal.appendAll(io, entries[0..1], .group);
     const settled = grown(&counting);
-    try testing.expectEqual(Seq.fromRaw(1025), try journal.appendAll(io, &entries, .group));
-    try testing.expectEqual(settled, grown(&counting));
+    try expect.equal(Seq.fromRaw(1025), try journal.appendAll(io, &entries, .group));
+    try expect.equal(settled, grown(&counting));
 }
 
 test "checking a batch nobody keeps holds only one parsed record at a time" {
@@ -7276,10 +7277,10 @@ test "checking a batch nobody keeps holds only one parsed record at a time" {
     const before = counting.live_bytes;
     const name: [2048]u8 = @splat('n');
     const entries: [128]Journal.Entry = @splat(.{ .at = .fromRaw(0), .event = created(1, &name) });
-    try testing.expectEqual(Seq.fromRaw(128), try journal.appendAll(io, &entries, .group));
+    try expect.equal(Seq.fromRaw(128), try journal.appendAll(io, &entries, .group));
     try testing.expect(counting.peak_bytes - before <= 64 * 1024);
     // Replaying has its own read buffer; the allowance above is for writes.
-    try testing.expectEqual(Records.fromRaw(128), try journal.verify(io));
+    try expect.equal(Records.fromRaw(128), try journal.verify(io));
 }
 
 fn canceledInventoryObservation(comptime observation: enum { oldest, segments }) !void {
@@ -7302,7 +7303,7 @@ fn canceledInventoryObservation(comptime observation: enum { oldest, segments })
     };
     var future = try io.concurrent(Reader.read, .{ io, journal, &started });
     while (started.load(.acquire) != .up) std.atomic.spinLoopHint();
-    try testing.expectError(error.Canceled, future.cancel(io));
+    try expect.failure(error.Canceled, future.cancel(io));
 }
 
 test "observing the oldest sequence waits for the inventory lock" {
@@ -7330,7 +7331,7 @@ test "observing persistence status waits for the journal lock" {
     };
     var future = try io.concurrent(Reader.read, .{ io, journal, &started });
     while (started.load(.acquire) != .up) std.atomic.spinLoopHint();
-    try testing.expectError(error.Canceled, future.cancel(io));
+    try expect.failure(error.Canceled, future.cancel(io));
 }
 
 /// Whether a journal's lock was free at the calls a plan runs it at: test
@@ -7437,7 +7438,7 @@ test "replay creation releases its scan and stable arena on every allocation fai
             _ = try walk.next(inner);
             const positioned = try journal.replayAt(inner, walk.position());
             defer positioned.deinit(inner);
-            try testing.expectEqual(@as(?Journal.Record, null), try positioned.next(inner));
+            try expect.equal(@as(?Journal.Record, null), try positioned.next(inner));
         }
     };
     var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
@@ -7451,7 +7452,7 @@ test "observing configuration waits for the journal lock" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never, .tail_records = Records.fromRaw(7) });
     defer journal.deinit(io);
     const observed = try journal.openedWith(io);
-    try testing.expectEqual(Records.fromRaw(7), observed.tail_records);
+    try expect.equal(Records.fromRaw(7), observed.tail_records);
     var held = journalState(journal).state.acquireUncancelable(io);
     defer held.deinit(io);
     var started: aegis.Atomic(Flag) = .init(.down);
@@ -7459,12 +7460,12 @@ test "observing configuration waits for the journal lock" {
         fn read(inner: Io, j: *Journal, ready: *aegis.Atomic(Flag)) !void {
             ready.store(.up, .release);
             const config = try j.openedWith(inner);
-            try testing.expectEqual(Records.fromRaw(7), config.tail_records);
+            try expect.equal(Records.fromRaw(7), config.tail_records);
         }
     };
     var future = try io.concurrent(Reader.read, .{ io, journal, &started });
     while (started.load(.acquire) != .up) std.atomic.spinLoopHint();
-    try testing.expectError(error.Canceled, future.cancel(io));
+    try expect.failure(error.Canceled, future.cancel(io));
 }
 
 test "observing a tailer cursor waits for the journal lock" {
@@ -7477,7 +7478,7 @@ test "observing a tailer cursor waits for the journal lock" {
     defer tailer.deinit();
     try tailer.commit(io, Seq.fromRaw(7));
     const observed = try tailer.cursor(io);
-    try testing.expectEqual(Seq.fromRaw(7), observed);
+    try expect.equal(Seq.fromRaw(7), observed);
     var held = journalState(journal).state.acquireUncancelable(io);
     defer held.deinit(io);
     var started: aegis.Atomic(Flag) = .init(.down);
@@ -7485,12 +7486,12 @@ test "observing a tailer cursor waits for the journal lock" {
         fn read(inner: Io, tail: *Journal.Tailer, ready: *aegis.Atomic(Flag)) !void {
             ready.store(.up, .release);
             const seq = try tail.cursor(inner);
-            try testing.expectEqual(Seq.fromRaw(7), seq);
+            try expect.equal(Seq.fromRaw(7), seq);
         }
     };
     var future = try io.concurrent(Reader.read, .{ io, tailer, &started });
     while (started.load(.acquire) != .up) std.atomic.spinLoopHint();
-    try testing.expectError(error.Canceled, future.cancel(io));
+    try expect.failure(error.Canceled, future.cancel(io));
 }
 
 test "copySince copies hook values without parsing or stringifying again" {
@@ -7522,8 +7523,8 @@ test "copySince copies hook values without parsing or stringifying again" {
         const writes = Hook.writes;
         batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
         errdefer batch.deinit();
-        try testing.expectEqual(parses, Hook.parses);
-        try testing.expectEqual(writes, Hook.writes);
+        try expect.equal(parses, Hook.parses);
+        try expect.equal(writes, Hook.writes);
     }
     defer batch.deinit();
     try testing.expectEqualStrings("hook value", batch.records()[0].event.text);
@@ -7549,7 +7550,7 @@ test "copySince preserves exact migrated Raw bytes" {
     }
     defer batch.deinit();
     try testing.expectEqualStrings(Migration.bytes, batch.records()[0].event.bytes);
-    try testing.expectEqual(@as(u32, 1), batch.records()[0].version);
+    try expect.equal(@as(u32, 1), batch.records()[0].version);
     try testing.expect(std.mem.find(u8, batch.records()[0].bytes, "\"ev\":{}") != null);
 }
 
@@ -7590,7 +7591,7 @@ test "an oversized stored snapshot is reported by its read bound" {
         _ = try journal.append(io, .fromRaw(1), created(1, "one"));
         try journal.snapshot(io, &@as([100]u8, @splat('s')));
     }
-    try testing.expectError(error.SnapshotTooLarge, Journal.openWithSnapshot(testing.allocator, io, ws.path, .{ .max_snapshot_bytes = Bytes.fromRaw(64) }));
+    try expect.failure(error.SnapshotTooLarge, Journal.openWithSnapshot(testing.allocator, io, ws.path, .{ .max_snapshot_bytes = Bytes.fromRaw(64) }));
 }
 
 test "the shared document bound leaves an oversized cursor a corrupt cursor" {
@@ -7600,7 +7601,7 @@ test "the shared document bound leaves an oversized cursor a corrupt cursor" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
     defer journal.deinit(io);
     try ws.write(try ws.sub("reports.cursor"), &@as([4097]u8, @splat(' ')));
-    try testing.expectError(error.CorruptCursor, journal.tailer(io, "reports"));
+    try expect.failure(error.CorruptCursor, journal.tailer(io, "reports"));
 }
 
 test "a failed restart releases each file only once after a torn header" {
@@ -7648,9 +7649,9 @@ test "a failed restart releases each file only once after a torn header" {
     defer fio.deinit();
     var handles: Handles.Layer = .init(fio.io(), .{});
     defer handles.state.live.deinit(testing.allocator);
-    try testing.expectError(error.WriteFailed, Journal.open(testing.allocator, handles.io(), ws.path, .{ .sync = .never }));
-    try testing.expectEqual(@as(usize, 0), handles.state.live.items.len);
-    try testing.expectEqual(@as(usize, 0), handles.state.duplicate);
+    try expect.failure(error.WriteFailed, Journal.open(testing.allocator, handles.io(), ws.path, .{ .sync = .never }));
+    try expect.equal(@as(usize, 0), handles.state.live.items.len);
+    try expect.equal(@as(usize, 0), handles.state.duplicate);
 }
 
 test "reading escaped metadata propagates every allocation failure" {
@@ -7667,8 +7668,8 @@ test "reading escaped metadata propagates every allocation failure" {
         fn read(a: std.mem.Allocator, inner: Io, path: []const u8) !void {
             const journal = try Journal.open(a, inner, path, .{ .access = .read, .tail_records = Records.fromRaw(0) });
             defer journal.deinit(inner);
-            try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(inner));
-            try testing.expectEqual(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(inner, .fromRaw(1)));
+            try expect.equal(Seq.fromRaw(1), try journal.lastSeq(inner));
+            try expect.equal(@as(?Seq, Seq.fromRaw(1)), try journal.seqAtOrAfter(inner, .fromRaw(1)));
             const walk = try journal.replay(inner, Seq.fromRaw(0));
             defer walk.deinit(inner);
             try testing.expectEqualStrings("one", (try walk.next(inner)).?.event.created.name);
@@ -7697,13 +7698,13 @@ test "a rotation reserves its inventory before publishing a new active file" {
     const previous = try journal.lastSeq(io);
     const base = quiescent(journal).log.segments.items[quiescent(journal).log.segments.items.len - 1].base_seq;
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, journal.append(io, .fromRaw(1), created(1, "n")));
+    try expect.failure(error.OutOfMemory, journal.append(io, .fromRaw(1), created(1, "n")));
     failing.fail_index = std.math.maxInt(usize);
     // Even a failed write leaves each live file paired with its inventory.
-    try testing.expectEqual(base, quiescent(journal).log.active.?.builder.base_seq);
-    try testing.expectEqual(previous, try journal.lastSeq(io));
+    try expect.equal(base, quiescent(journal).log.active.?.builder.base_seq);
+    try expect.equal(previous, try journal.lastSeq(io));
     _ = try journal.reconcile(io);
-    try testing.expectEqual(scalar.following(previous), try journal.append(io, .fromRaw(1), created(1, "n")));
+    try expect.equal(scalar.following(previous), try journal.append(io, .fromRaw(1), created(1, "n")));
 }
 
 pub const RefusingEvent = struct {
@@ -7731,15 +7732,15 @@ test "a codec's refusal to write an event is distinct from an encoding allocatio
         defer journal.deinit(io);
         const previous = try journal.lastSeq(io);
         for ([_]bool{ false, true }) |partial| {
-            try testing.expectError(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{
+            try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{
                 .text = &@as([4096]u8, @splat('x')),
                 .refuse = true,
                 .partial = partial,
             }));
-            try testing.expectEqual(previous, try journal.lastSeq(io));
+            try expect.equal(previous, try journal.lastSeq(io));
             try testing.expect(!(try journal.status(io)).persistence_failed);
         }
-        try testing.expectEqual(scalar.following(previous), try journal.append(io, .fromRaw(1), .{ .text = "next" }));
+        try expect.equal(scalar.following(previous), try journal.append(io, .fromRaw(1), .{ .text = "next" }));
     }
 }
 
@@ -7756,7 +7757,7 @@ test "encoding owns the cause of every allocation failure with and without a tai
             });
             defer journal.deinit(io);
             _ = try journal.append(io, .fromRaw(1), .{ .text = &@as([4096]u8, @splat('x')) });
-            try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
+            try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
         }
     };
     for ([_]usize{ 0, 2 }) |tail_records| {
@@ -7821,9 +7822,9 @@ test "managed result readers own their observations after the journal closes" {
     }
     defer list.deinit();
     const observation: *const Journal.Readers = list;
-    try testing.expectEqual(@as(usize, 1), observation.items().len);
+    try expect.equal(@as(usize, 1), observation.items().len);
     try testing.expectEqualStrings("reports", observation.items()[0].name);
-    try testing.expectEqual(Seq.fromRaw(7), observation.items()[0].cursor);
+    try expect.equal(Seq.fromRaw(7), observation.items()[0].cursor);
 }
 
 test "managed result readers release every construction allocation" {
@@ -7836,8 +7837,8 @@ test "managed result readers release every construction allocation" {
             defer journal.deinit(inner);
             const list = try journal.readers(gpa, inner);
             defer list.deinit();
-            try testing.expectEqual(expected, list.items().len);
-            for (list.items()) |reader| try testing.expectEqual(Seq.fromRaw(3), reader.cursor);
+            try expect.equal(expected, list.items().len);
+            for (list.items()) |reader| try expect.equal(Seq.fromRaw(3), reader.cursor);
         }
     };
     {
@@ -7883,15 +7884,15 @@ test "managed owners release every construction allocation" {
             const tail = try journal.tailer(inner, "reports");
             defer tail.deinit();
             try testing.expectEqualStrings("reports", tail.name());
-            try testing.expectEqual(Seq.fromRaw(1), try tail.cursor(inner));
+            try expect.equal(Seq.fromRaw(1), try tail.cursor(inner));
             const walk = try tail.replay(inner);
             defer walk.deinit(inner);
-            try testing.expectEqual(null, try walk.next(inner));
+            try expect.equal(null, try walk.next(inner));
             try walk.rearmAt(inner, .after(Seq.fromRaw(0)));
-            try testing.expectEqual(Seq.fromRaw(1), (try walk.next(inner)).?.seq);
+            try expect.equal(Seq.fromRaw(1), (try walk.next(inner)).?.seq);
             const at = try journal.replayAt(inner, walk.position());
             defer at.deinit(inner);
-            try testing.expectEqual(null, try at.next(inner));
+            try expect.equal(null, try at.next(inner));
         }
     };
     var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
@@ -7914,8 +7915,8 @@ test "a zero read buffer still opens replays and backs up whole records" {
         const journal = try Journal.open(testing.allocator, io, ws.path, options);
         defer journal.deinit(io);
         try fill(io, journal, 1, 5, "one");
-        try testing.expectEqual(Records.fromRaw(5), try journal.verify(io));
-        try testing.expectEqual(Seq.fromRaw(5), try journal.backup(io, copy.path));
+        try expect.equal(Records.fromRaw(5), try journal.verify(io));
+        try expect.equal(Seq.fromRaw(5), try journal.backup(io, copy.path));
     }
     const reopened = try Journal.open(testing.allocator, io, copy.path, options);
     defer reopened.deinit(io);
@@ -7923,10 +7924,10 @@ test "a zero read buffer still opens replays and backs up whole records" {
     defer walk.deinit(io);
     for (1..6) |seq| {
         const record = (try walk.next(io)).?;
-        try testing.expectEqual(Seq.fromRaw(seq), record.seq);
+        try expect.equal(Seq.fromRaw(seq), record.seq);
         try testing.expectEqualStrings("one", record.event.created.name);
     }
-    try testing.expectEqual(null, try walk.next(io));
+    try expect.equal(null, try walk.next(io));
 }
 
 //========================================================================
@@ -7941,12 +7942,12 @@ test "an append that expects the newest record appends only while it is still th
     defer journal.deinit(io);
 
     // An empty journal is one whose newest record is 0.
-    try testing.expectEqual(Seq.fromRaw(1), try journal.appendIf(io, .{ .last = Seq.fromRaw(0) }, .fromRaw(1), created(1, "one")));
+    try expect.equal(Seq.fromRaw(1), try journal.appendIf(io, .{ .last = Seq.fromRaw(0) }, .fromRaw(1), created(1, "one")));
     var found: Seq = Seq.fromRaw(99);
-    try testing.expectError(error.WrongExpectedSeq, journal.appendIf(io, .{ .last = Seq.fromRaw(0), .found = &found }, .fromRaw(2), created(2, "late")));
-    try testing.expectEqual(Seq.fromRaw(1), found);
-    try testing.expectEqual(Seq.fromRaw(1), try journal.lastSeq(io));
-    try testing.expectEqual(Seq.fromRaw(2), try journal.appendIf(io, .{ .last = Seq.fromRaw(1) }, .fromRaw(2), created(2, "two")));
+    try expect.failure(error.WrongExpectedSeq, journal.appendIf(io, .{ .last = Seq.fromRaw(0), .found = &found }, .fromRaw(2), created(2, "late")));
+    try expect.equal(Seq.fromRaw(1), found);
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(2), try journal.appendIf(io, .{ .last = Seq.fromRaw(1) }, .fromRaw(2), created(2, "two")));
 
     // A batch: all of it or none of it goes on the expectation, an empty
     // one included.
@@ -7954,12 +7955,12 @@ test "an append that expects the newest record appends only while it is still th
         .{ .at = .fromRaw(3), .event = created(3, "three") },
         .{ .at = .fromRaw(4), .event = created(4, "four") },
     };
-    try testing.expectError(error.WrongExpectedSeq, journal.appendAllIf(io, .{ .last = Seq.fromRaw(1), .found = &found }, &batch, .group));
-    try testing.expectEqual(Seq.fromRaw(2), found);
-    try testing.expectError(error.WrongExpectedSeq, journal.appendAllIf(io, .{ .last = Seq.fromRaw(1) }, &.{}, .atomic));
-    try testing.expectEqual(Seq.fromRaw(2), try journal.appendAllIf(io, .{ .last = Seq.fromRaw(2) }, &.{}, .atomic));
-    try testing.expectEqual(Seq.fromRaw(4), try journal.appendAllIf(io, .{ .last = Seq.fromRaw(2) }, &batch, .atomic));
-    try testing.expectEqual(Records.fromRaw(4), try journal.verify(io));
+    try expect.failure(error.WrongExpectedSeq, journal.appendAllIf(io, .{ .last = Seq.fromRaw(1), .found = &found }, &batch, .group));
+    try expect.equal(Seq.fromRaw(2), found);
+    try expect.failure(error.WrongExpectedSeq, journal.appendAllIf(io, .{ .last = Seq.fromRaw(1) }, &.{}, .atomic));
+    try expect.equal(Seq.fromRaw(2), try journal.appendAllIf(io, .{ .last = Seq.fromRaw(2) }, &.{}, .atomic));
+    try expect.equal(Seq.fromRaw(4), try journal.appendAllIf(io, .{ .last = Seq.fromRaw(2) }, &batch, .atomic));
+    try expect.equal(Records.fromRaw(4), try journal.verify(io));
 }
 
 test "an expectation is not looked at by a journal that refuses every append" {
@@ -7973,7 +7974,7 @@ test "an expectation is not looked at by a journal that refuses every append" {
     }
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
     defer reader.deinit(io);
-    try testing.expectError(error.ReadOnly, reader.appendIf(io, .{ .last = Seq.fromRaw(7) }, .fromRaw(2), created(2, "no")));
+    try expect.failure(error.ReadOnly, reader.appendIf(io, .{ .last = Seq.fromRaw(7) }, .fromRaw(2), created(2, "no")));
 }
 
 /// One of several writers that fold the journal and append what they
@@ -8040,9 +8041,9 @@ test "of several writers expecting the same record, exactly one appends after it
     for (&racers) |*racer| for (racer.won.items) |seq| {
         winners[seq] += 1;
     };
-    for (winners[1..]) |count| try testing.expectEqual(@as(u8, 1), count);
-    try testing.expectEqual(Seq.fromRaw(rounds), try journal.lastSeq(io));
-    try testing.expectEqual(Records.fromRaw(rounds), try journal.verify(io));
+    for (winners[1..]) |count| try expect.equal(@as(u8, 1), count);
+    try expect.equal(Seq.fromRaw(rounds), try journal.lastSeq(io));
+    try expect.equal(Records.fromRaw(rounds), try journal.verify(io));
     const walk = try journal.replay(io, Seq.fromRaw(0));
     defer walk.deinit(io);
     while (try walk.next(io)) |record| {
@@ -8073,8 +8074,8 @@ test "every record of an atomic batch names the batch, and one written alone doe
         _ = try journal.append(io, .fromRaw(1), created(1, "one"));
         _ = try journal.appendAll(io, &.{.{ .at = .fromRaw(2), .event = created(2, "alone") }}, .atomic);
         const batch = atomicEntries();
-        try testing.expectEqual(Seq.fromRaw(5), try journal.appendAll(io, &batch, .atomic));
-        try testing.expectEqual(Records.fromRaw(5), try journal.verify(io));
+        try expect.equal(Seq.fromRaw(5), try journal.appendAll(io, &batch, .atomic));
+        try expect.equal(Records.fromRaw(5), try journal.verify(io));
     }
     const bytes = try ws.read(try ws.segment(1));
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -8086,7 +8087,7 @@ test "every record of an atomic batch names the batch, and one written alone doe
     // Reopened, the same five records, the batch read whole.
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{});
     defer reopened.deinit(io);
-    try testing.expectEqual(Records.fromRaw(5), try reopened.verify(io));
+    try expect.equal(Records.fromRaw(5), try reopened.verify(io));
 }
 
 /// A journal of records 1 and 2, then an atomic or a group batch of 3 to 5,
@@ -8124,29 +8125,29 @@ test "a log cut anywhere inside an atomic batch opens without any of it" {
         {
             const reader = try Journal.open(testing.allocator, io, each.path, .{ .access = .read });
             defer reader.deinit(io);
-            try testing.expectEqual(Seq.fromRaw(2), try reader.lastSeq(io));
-            try testing.expectEqual(Records.fromRaw(2), try reader.verify(io));
+            try expect.equal(Seq.fromRaw(2), try reader.lastSeq(io));
+            try expect.equal(Records.fromRaw(2), try reader.verify(io));
         }
         // A writer may not drop it when told not to.
-        try testing.expectError(error.TruncatedRecord, Journal.open(testing.allocator, io, each.path, .{ .on_truncated = .fail }));
+        try expect.failure(error.TruncatedRecord, Journal.open(testing.allocator, io, each.path, .{ .on_truncated = .fail }));
         // And drops it whole when it may, then carries on after record 2.
         {
             const journal = try Journal.open(testing.allocator, io, each.path, .{});
             defer journal.deinit(io);
-            try testing.expectEqual(Seq.fromRaw(2), try journal.lastSeq(io));
-            try testing.expectEqual(Bytes.fromRaw(cut - log.from), (try journal.status(io)).dropped_bytes);
-            try testing.expectEqual(Seq.fromRaw(3), try journal.append(io, .fromRaw(9), created(9, "after")));
-            try testing.expectEqual(Records.fromRaw(3), try journal.verify(io));
+            try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+            try expect.equal(Bytes.fromRaw(cut - log.from), (try journal.status(io)).dropped_bytes);
+            try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(9), created(9, "after")));
+            try expect.equal(Records.fromRaw(3), try journal.verify(io));
         }
         const reopened = try Journal.open(testing.allocator, io, each.path, .{});
         defer reopened.deinit(io);
-        try testing.expectEqual(Records.fromRaw(3), try reopened.verify(io));
+        try expect.equal(Records.fromRaw(3), try reopened.verify(io));
     }
 
     // Uncut, the batch is there.
     const whole = try Journal.open(testing.allocator, io, ws.path, .{});
     defer whole.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(5), try whole.lastSeq(io));
+    try expect.equal(Seq.fromRaw(5), try whole.lastSeq(io));
 }
 
 test "a group batch cut inside keeps the prefix that reached the file" {
@@ -8159,7 +8160,7 @@ test "a group batch cut inside keeps the prefix that reached the file" {
     try ws.root.deleteFile(testing.io, try ws.index(1));
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(4), try journal.lastSeq(io));
+    try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
 }
 
 test "a reader beside the writer reads a batch once its last record is there" {
@@ -8176,16 +8177,16 @@ test "a reader beside the writer reads a batch once its last record is there" {
     defer reader.deinit(io);
     const walk = try reader.replay(io, Seq.fromRaw(0));
     defer walk.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(1), (try walk.next(io)).?.seq);
-    try testing.expectEqual(Seq.fromRaw(2), (try walk.next(io)).?.seq);
+    try expect.equal(Seq.fromRaw(1), (try walk.next(io)).?.seq);
+    try expect.equal(Seq.fromRaw(2), (try walk.next(io)).?.seq);
     // Records 3 and 4 are in the file, and their batch is not finished.
-    try testing.expectEqual(@as(?Journal.Record, null), try walk.next(io));
-    try testing.expectEqual(@as(?Journal.Record, null), try walk.next(io));
+    try expect.equal(@as(?Journal.Record, null), try walk.next(io));
+    try expect.equal(@as(?Journal.Record, null), try walk.next(io));
 
     // The writer finishes the batch; the same walk goes on through it.
     try each.write(try each.segment(1), log.bytes);
-    for ([_]u64{ 3, 4, 5 }) |seq| try testing.expectEqual(Seq.fromRaw(seq), (try walk.next(io)).?.seq);
-    try testing.expectEqual(@as(?Journal.Record, null), try walk.next(io));
+    for ([_]u64{ 3, 4, 5 }) |seq| try expect.equal(Seq.fromRaw(seq), (try walk.next(io)).?.seq);
+    try expect.equal(@as(?Journal.Record, null), try walk.next(io));
 }
 
 test "an atomic batch stays in one segment past the segment's limits" {
@@ -8198,15 +8199,15 @@ test "an atomic batch stays in one segment past the segment's limits" {
     _ = try journal.append(io, .fromRaw(2), created(2, "two"));
     var batch: [5]Journal.Entry = undefined;
     for (&batch, 0..) |*entry, i| entry.* = .{ .at = .fromRaw(@intCast(i + 3)), .event = created(@intCast(i + 3), "batched") };
-    try testing.expectEqual(Seq.fromRaw(7), try journal.appendAll(io, &batch, .atomic));
+    try expect.equal(Seq.fromRaw(7), try journal.appendAll(io, &batch, .atomic));
     // The full segment was left for the batch's first record, and the batch
     // kept to the one it began, five records in a segment of two.
-    try testing.expectEqual(@as(usize, 2), try journal.segmentCount(io));
+    try expect.equal(@as(usize, 2), try journal.segmentCount(io));
     try testing.expect(ws.exists(try ws.segment(3)));
-    try testing.expectEqual(Seq.fromRaw(8), try journal.append(io, .fromRaw(8), created(8, "next")));
-    try testing.expectEqual(@as(usize, 3), try journal.segmentCount(io));
+    try expect.equal(Seq.fromRaw(8), try journal.append(io, .fromRaw(8), created(8, "next")));
+    try expect.equal(@as(usize, 3), try journal.segmentCount(io));
     try testing.expect(ws.exists(try ws.segment(8)));
-    try testing.expectEqual(Records.fromRaw(8), try journal.verify(io));
+    try expect.equal(Records.fromRaw(8), try journal.verify(io));
 }
 
 test "a batch that does not run from its first record to its last is refused by a walk" {
@@ -8223,8 +8224,8 @@ test "a batch that does not run from its first record to its last is refused by 
     try ws.write(try ws.segment(1), written.written());
     // The tail an open reads back is walked like any other stretch of the
     // log, by a writer and by a reader.
-    try testing.expectError(error.BrokenBatch, Journal.open(testing.allocator, io, ws.path, .{}));
-    try testing.expectError(error.BrokenBatch, Journal.open(testing.allocator, io, ws.path, .{ .access = .read }));
+    try expect.failure(error.BrokenBatch, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.BrokenBatch, Journal.open(testing.allocator, io, ws.path, .{ .access = .read }));
 }
 
 test "a backup taken beside an unfinished batch ends before it" {
@@ -8239,11 +8240,11 @@ test "a backup taken beside an unfinished batch ends before it" {
     const reader = try Journal.open(testing.allocator, io, each.path, .{ .access = .read });
     defer reader.deinit(io);
     const dest = try each.beside("copy");
-    try testing.expectEqual(Seq.fromRaw(2), try reader.backup(io, dest));
+    try expect.equal(Seq.fromRaw(2), try reader.backup(io, dest));
     // What was copied is whole: it opens with nothing to drop.
     const copy = try Journal.open(testing.allocator, io, dest, .{ .on_truncated = .fail });
     defer copy.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(2), try copy.lastSeq(io));
+    try expect.equal(Seq.fromRaw(2), try copy.lastSeq(io));
 }
 
 test "a compaction that keeps part of a batch keeps a log that reads" {
@@ -8255,11 +8256,11 @@ test "a compaction that keeps part of a batch keeps a log that reads" {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
         try journal.compact(io, Seq.fromRaw(3));
-        try testing.expectEqual(Records.fromRaw(2), try journal.verify(io));
-        try testing.expectEqual(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "after")));
+        try expect.equal(Records.fromRaw(2), try journal.verify(io));
+        try expect.equal(Seq.fromRaw(6), try journal.append(io, .fromRaw(6), created(6, "after")));
     }
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{});
     defer reopened.deinit(io);
-    try testing.expectEqual(Records.fromRaw(3), try reopened.verify(io));
-    try testing.expectEqual(Seq.fromRaw(4), try reopened.oldestSeq(io));
+    try expect.equal(Records.fromRaw(3), try reopened.verify(io));
+    try expect.equal(Seq.fromRaw(4), try reopened.oldestSeq(io));
 }

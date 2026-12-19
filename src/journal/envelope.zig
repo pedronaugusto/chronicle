@@ -262,6 +262,7 @@ fn checkedBatch(seq: Seq, first: i64, last: i64) ?Batch {
 //=========================================================================
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn headOf(line: []const u8) error{ NotRecord, Corrupt }!Head {
     return (try read({}, line)).head();
@@ -270,24 +271,24 @@ fn headOf(line: []const u8) error{ NotRecord, Corrupt }!Head {
 test "a line in any spelling reads as the same envelope" {
     const written = "{\"seq\":7,\"at\":-3,\"v\":2,\"p\":11,\"ev\":{\"x\":1},\"c\":42}";
     const fields = try read({}, written);
-    try testing.expectEqual(@as(u32, 42), fields.trailer.?.c);
+    try expect.equal(@as(u32, 42), fields.trailer.?.c);
     try testing.expectEqualStrings("{\"seq\":7,\"at\":-3,\"v\":2,\"p\":11,\"ev\":{\"x\":1}", fields.trailer.?.covered);
     const head = try fields.head();
-    try testing.expectEqual(Head{ .seq = .fromRaw(7), .at = .fromRaw(-3), .v = 2, .p = 11, .ev = .{ .from = 35, .to = 42 } }, head);
+    try expect.equal(Head{ .seq = .fromRaw(7), .at = .fromRaw(-3), .v = 2, .p = 11, .ev = .{ .from = 35, .to = 42 } }, head);
     try testing.expectEqualStrings("{\"x\":1}", written[head.ev.from..head.ev.to]);
 
     // Reordered, spaced and escaped, the same envelope.
     const by_hand = "{ \"p\" : 11, \"ev\" : {\"x\":1}, \"v\":2, \"\\u0061t\":-3, \"seq\":7 , \"c\" : 42 }\t";
     const other_fields = try read({}, by_hand);
     const other = try other_fields.head();
-    try testing.expectEqual(head.seq, other.seq);
-    try testing.expectEqual(head.at, other.at);
-    try testing.expectEqual(head.v, other.v);
-    try testing.expectEqual(head.p, other.p);
+    try expect.equal(head.seq, other.seq);
+    try expect.equal(head.at, other.at);
+    try expect.equal(head.v, other.v);
+    try expect.equal(head.p, other.p);
     try testing.expectEqualStrings("{\"x\":1}", by_hand[other.ev.from..other.ev.to]);
     try testing.expectEqualStrings("{ \"p\" : 11, \"ev\" : {\"x\":1}, \"v\":2, \"\\u0061t\":-3, \"seq\":7 ", other_fields.trailer.?.covered);
-    try testing.expectEqual(@as(?u32, 11), other_fields.backLink());
-    try testing.expectEqual(Stamp{ .seq = Seq.fromRaw(7), .at = .fromRaw(-3) }, other_fields.stamp().?);
+    try expect.equal(@as(?u32, 11), other_fields.backLink());
+    try expect.equal(Stamp{ .seq = Seq.fromRaw(7), .at = .fromRaw(-3) }, other_fields.stamp().?);
 
     // An integer only when written as one, within an `i64`, and a sequence
     // number from 1.
@@ -300,7 +301,7 @@ test "a line in any spelling reads as the same envelope" {
         "{\"seq\":1,\"at\":1,\"v\":4294967296,\"p\":1,\"ev\":1}",
         "{\"seq\":1,\"at\":1,\"v\":1,\"p\":-1,\"ev\":1}",
         "{\"seq\":1,\"at\":1,\"v\":1,\"ev\":1}",
-    }) |line| try testing.expectError(error.Corrupt, headOf(line));
+    }) |line| try expect.failure(error.Corrupt, headOf(line));
     // Not a record at all: not JSON, not an object, a member given twice.
     for ([_][]const u8{
         "{\"seq\":07,\"at\":1,\"v\":1,\"p\":1,\"ev\":1}",
@@ -310,18 +311,18 @@ test "a line in any spelling reads as the same envelope" {
         "{\"seq\":1,\"at\":1",
         "{\"seq\":1} x",
         "[1]",
-    }) |line| try testing.expectError(error.NotRecord, headOf(line));
+    }) |line| try expect.failure(error.NotRecord, headOf(line));
     // A record whose `p` is inside its event as well as its envelope is read
     // for its envelope's.
     const shadowed = try read({}, "{\"ev\":{\"q\":1,\"p\":99},\"seq\":1,\"at\":1,\"v\":1,\"p\":5,\"c\":3}");
-    try testing.expectEqual(@as(?u32, 5), shadowed.backLink());
+    try expect.equal(@as(?u32, 5), shadowed.backLink());
     // A timestamp that is not an integer is no timestamp, not a bad line.
-    try testing.expectEqual(Stamp{ .seq = Seq.fromRaw(3), .at = null }, (try read({}, "{\"at\":\"x\",\"seq\":3}")).stamp().?);
-    try testing.expectEqual(@as(?Stamp, null), (try read({}, "{\"seq\":0,\"at\":1,\"v\":1}")).stamp());
+    try expect.equal(Stamp{ .seq = Seq.fromRaw(3), .at = null }, (try read({}, "{\"at\":\"x\",\"seq\":3}")).stamp().?);
+    try expect.equal(@as(?Stamp, null), (try read({}, "{\"seq\":0,\"at\":1,\"v\":1}")).stamp());
     // A checksum only as the last member, an integer that fits a `u32`.
-    try testing.expectEqual(@as(?Trailer, null), (try read({}, "{\"c\":1,\"seq\":1}")).trailer);
-    try testing.expectEqual(@as(?Trailer, null), (try read({}, "{\"seq\":1,\"c\":4294967296}")).trailer);
-    try testing.expectEqual(@as(?Trailer, null), (try read({}, "{\"seq\":1,\"c\":-1}")).trailer);
+    try expect.equal(@as(?Trailer, null), (try read({}, "{\"c\":1,\"seq\":1}")).trailer);
+    try expect.equal(@as(?Trailer, null), (try read({}, "{\"seq\":1,\"c\":4294967296}")).trailer);
+    try expect.equal(@as(?Trailer, null), (try read({}, "{\"seq\":1,\"c\":-1}")).trailer);
     // Alone, it covers nothing: there is nothing before the brace.
     try testing.expectEqualStrings("", (try read({}, "{\"c\":0}")).trailer.?.covered);
 }
@@ -329,9 +330,9 @@ test "a line in any spelling reads as the same envelope" {
 test "a record of an atomic batch names a batch it can be in" {
     const line = "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":3,\"bl\":5,\"ev\":{},\"c\":1}";
     const head = try headOf(line);
-    try testing.expectEqual(Batch{ .first = .fromRaw(3), .last = .fromRaw(5) }, head.batch.?);
+    try expect.equal(Batch{ .first = .fromRaw(3), .last = .fromRaw(5) }, head.batch.?);
     try testing.expectEqualStrings("{}", line[head.ev.from..head.ev.to]);
-    try testing.expectEqual(Batch{ .first = Seq.fromRaw(3), .last = Seq.fromRaw(5) }, (try headOf("{\"bl\":5,\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":3,\"ev\":{}}")).batch.?);
+    try expect.equal(Batch{ .first = Seq.fromRaw(3), .last = Seq.fromRaw(5) }, (try headOf("{\"bl\":5,\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":3,\"ev\":{}}")).batch.?);
     for ([_][]const u8{
         "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":5,\"bl\":6,\"ev\":{}}",
         "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":1,\"bl\":3,\"ev\":{}}",
@@ -340,7 +341,7 @@ test "a record of an atomic batch names a batch it can be in" {
         "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bl\":5,\"ev\":{}}",
         "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":5,\"bl\":9,\"ev\":{}}",
     }) |bad| {
-        try testing.expectError(error.Corrupt, headOf(bad));
-        try testing.expectEqual(@as(?Batch, null), (try read({}, bad)).batchOf());
+        try expect.failure(error.Corrupt, headOf(bad));
+        try expect.equal(@as(?Batch, null), (try read({}, bad)).batchOf());
     }
 }

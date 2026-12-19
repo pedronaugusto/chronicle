@@ -374,6 +374,7 @@ pub const FileName = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "what the lists and table hold is charged as they grow, refused past the limit, kept charged when cleared, and given back at deinit" {
     var budget: Budget = .init(testing.allocator, values.furthest);
@@ -381,7 +382,7 @@ test "what the lists and table hold is charged as they grow, refused past the li
     p.clear(.fromRaw(1));
     try p.addExact(&budget, "a", .fromRaw(1), .fromRaw(0));
     try p.addExact(&budget, "a", .fromRaw(2), .fromRaw(10));
-    try testing.expectEqual(1, p.spans.items.len);
+    try expect.equal(1, p.spans.items.len);
     // What is charged is what the containers hold.
     const held = p.exact.capacity * @sizeOf(ExactPosted) + p.spans.capacity * @sizeOf(KeySpan) + p.heap.capacity;
     try testing.expect(values.limit(budget.used) >= held);
@@ -391,8 +392,8 @@ test "what the lists and table hold is charged as they grow, refused past the li
     const refused: ?anyerror = while (record < 10_000) : (record += 1) {
         p.addExact(&budget, "a", .fromRaw(record), .fromRaw(record * 10)) catch |err| break err;
     } else null;
-    try testing.expectEqual(@as(?anyerror, error.IndexMemory), refused);
-    try testing.expectEqual(record - 1, p.len());
+    try expect.equal(@as(?anyerror, error.IndexMemory), refused);
+    try expect.equal(record - 1, p.len());
     try testing.expect(budget.used.compare(budget.limit) != .gt);
     // Cleared, the storage stays and stays charged; the next segment fills it.
     const before = budget.used;
@@ -400,9 +401,9 @@ test "what the lists and table hold is charged as they grow, refused past the li
     try testing.expect(budget.used.eql(before));
     try p.addExact(&budget, "b", .fromRaw(record), .fromRaw(0));
     var long: [format.max_key_bytes + 1]u8 = @splat('k');
-    try testing.expectError(error.KeyTooLong, p.addExact(&budget, &long, .fromRaw(record + 1), .fromRaw(30)));
+    try expect.failure(error.KeyTooLong, p.addExact(&budget, &long, .fromRaw(record + 1), .fromRaw(30)));
     // A record before the segment's first has no place in its index.
-    try testing.expectError(error.IndexMemory, p.addExact(&budget, "b", .fromRaw(record - 1), .fromRaw(30)));
+    try expect.failure(error.IndexMemory, p.addExact(&budget, "b", .fromRaw(record - 1), .fromRaw(30)));
     p.deinit(&budget);
     try testing.expect(budget.used.eql(values.no_bytes));
 }
@@ -417,7 +418,7 @@ test "room made before a record is noted leaves the noting nothing to allocate" 
     try p.addExact(&budget, "abc", .fromRaw(1), .fromRaw(0));
     try p.addExact(&budget, "de", .fromRaw(2), .fromRaw(10));
     try p.addExact(&budget, "abc", .fromRaw(3), .fromRaw(20));
-    try testing.expectEqual(0, p.newKeyBytes("abc"));
+    try expect.equal(0, p.newKeyBytes("abc"));
 }
 
 fn sameHash(_: []const u8) u64 {
@@ -432,20 +433,20 @@ test "keys sharing a hash are kept apart, and each record is filed under its own
     p.clear(.fromRaw(10));
     const keys = [_][]const u8{ "alpha", "beta", "alpha", "a key longer than eight bytes", "beta", "gamma" };
     for (keys, 0..) |k, i| try p.addExact(&budget, k, .fromRaw(10 + i), .fromRaw(i * 8));
-    try testing.expectEqual(4, p.spans.items.len);
+    try expect.equal(4, p.spans.items.len);
     const of: format.Of = .{ .base_seq = .fromRaw(10), .segment_bytes = .fromRaw(100), .name = "kind", .version = 1, .kind = .exact };
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try p.encode(gpa, of, &out);
     const index = try format.Index.parse(.init(out.items), of);
-    try testing.expectEqual(4, index.keys);
+    try expect.equal(4, index.keys);
     for (keys) |k| {
         const run = index.find(k);
         // Each record found under its key is one that was added with it.
         for (run.first..run.end) |i| try testing.expectEqualStrings(k, keys[index.at(i).seq.raw() - 10]);
         var expected: usize = 0;
         for (keys) |other| expected += @intFromBool(std.mem.eql(u8, other, k));
-        try testing.expectEqual(expected, run.end - run.first);
+        try expect.equal(expected, run.end - run.first);
     }
 }
 
@@ -463,7 +464,7 @@ test "an ordered pending index encodes its keys, and its file is named for the s
     try p.encode(gpa, of, &out);
     const index = try format.Index.parse(.init(out.items), of);
     const run = index.range(format.orderedKey(@as(i64, 0)), format.orderedKey(@as(i64, 10)));
-    try testing.expectEqual(1, run.end - run.first);
+    try expect.equal(1, run.end - run.first);
     const name: FileName = .of(.fromRaw(5), "kind");
     try testing.expectEqualStrings("00000000000000000005.kind.cdx", name.slice());
 }
@@ -491,7 +492,7 @@ fn millionKeys(kind: format.Kind, key_len: usize) !void {
         }
     }
     try testing.expect(budget.most.compare(limit) != .gt);
-    try testing.expectEqual(counting.allocated_bytes - counting.freed_bytes, values.limit(budget.used));
+    try expect.equal(counting.allocated_bytes - counting.freed_bytes, values.limit(budget.used));
 }
 
 test "a million distinct u64 keys, a full default segment at a time, stay within the default index memory, every byte counted" {

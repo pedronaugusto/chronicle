@@ -6,6 +6,7 @@
 const std = @import("std");
 const aegis = @import("aegis");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const reactor = @import("reactor");
 const chronicle = @import("../chronicle.zig");
@@ -60,7 +61,7 @@ fn count(io: Io, journal: *Journal) !u32 {
     var n: u32 = 0;
     while (try walk.next(io)) |record| {
         n += 1;
-        try testing.expectEqual(n, record.event.counted);
+        try expect.equal(n, record.event.counted);
     }
     return n;
 }
@@ -90,14 +91,14 @@ test "a journal's life on a runtime: appends, a reader woken and one canceled, r
         // A reader parked past the newest record is woken by the next.
         var woken = try io.concurrent(waitPast, .{ io, journal, Seq.fromRaw(10) });
         _ = try journal.append(io, .fromRaw(11), .{ .counted = 11 });
-        try testing.expectEqual(Seq.fromRaw(11), try woken.await(io));
+        try expect.equal(Seq.fromRaw(11), try woken.await(io));
         // One parked for a record that never comes ends at its cancel.
         var parked = try io.concurrent(waitPast, .{ io, journal, Seq.fromRaw(100) });
-        try testing.expectError(error.Canceled, parked.cancel(io));
+        try expect.failure(error.Canceled, parked.cancel(io));
 
-        try testing.expectEqual(@as(u32, 11), try count(io, journal));
+        try expect.equal(@as(u32, 11), try count(io, journal));
         _ = counted.take();
-        try testing.expectEqual(Seq.fromRaw(11), try journal.backup(io, copy));
+        try expect.equal(Seq.fromRaw(11), try journal.backup(io, copy));
         try testing.expect(counted.take() > 0); // the copies' batch
         try journal.compact(io, .fromRaw(4));
         try testing.expect(counted.take() > 0); // the rewritten segment and the directory
@@ -105,8 +106,8 @@ test "a journal's life on a runtime: appends, a reader woken and one canceled, r
     }
     const reopened = try Journal.open(testing.allocator, io, path, .{ .verify = .full, .blocking = counted.blocking() });
     defer reopened.deinit(io);
-    try testing.expectEqual(Seq.fromRaw(11), try reopened.lastSeq(io));
+    try expect.equal(Seq.fromRaw(11), try reopened.lastSeq(io));
     const backed = try Journal.open(testing.allocator, io, copy, .{ .verify = .full });
     defer backed.deinit(io);
-    try testing.expectEqual(@as(u32, 11), try count(io, backed));
+    try expect.equal(@as(u32, 11), try count(io, backed));
 }

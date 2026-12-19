@@ -75,6 +75,7 @@ pub fn mayHold(filter: []const u8, h: u64) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "every key added is found, and a key not added is found under one time in a hundred" {
     const gpa = testing.allocator;
@@ -102,7 +103,7 @@ test "an empty filter holds nothing, and the blocks a count takes" {
     try testing.expect(!mayHold(&.{}, hash("a")));
     var one: [block_bytes]u8 = @splat(0);
     try testing.expect(!mayHold(&one, hash("a")));
-    try testing.expectEqual(1, blocksFor(0));
-    try testing.expectEqual(1, blocksFor(21));
-    try testing.expectEqual(2, blocksFor(22));
+    try expect.equal(1, blocksFor(0));
+    try expect.equal(1, blocksFor(21));
+    try expect.equal(2, blocksFor(22));
 }

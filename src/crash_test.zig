@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const chronicle = @import("chronicle.zig");
 const shakedown = @import("shakedown");
@@ -153,8 +154,8 @@ pub const Operation = struct {
                 if (!first_ok) return error.HistoryLost;
             }
             // Each record's event and time carry its number (`event`, `.fromRaw(seq)` above).
-            try testing.expectEqual(seq.raw(), record.event.created.id);
-            try testing.expectEqual(@as(?u64, seq.raw()), std.math.cast(u64, record.at.raw()));
+            try expect.equal(seq.raw(), record.event.created.id);
+            try expect.equal(@as(?u64, seq.raw()), std.math.cast(u64, record.at.raw()));
             expected = try seq.successor();
         }
         if (!last.eql(.fromRaw(0))) {
@@ -188,7 +189,7 @@ fn everyCrashIn(kind: Kind, shard: shakedown.EveryCrashOptions.Shard) !void {
         return err;
     };
     // Every state of every point was tried.
-    try testing.expectEqual(@as(u64, 0), done.bounded);
+    try expect.equal(@as(u64, 0), done.bounded);
 }
 
 test "every crash: appends one at a time across segments" {

@@ -241,6 +241,7 @@ fn orderedWord(comptime K: type, k: K) u64 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 const Sample = union(enum) {
     paid: struct { account: u64, amount: i64, note: []const u8 },
@@ -277,17 +278,17 @@ const Sample = union(enum) {
 
 test "an event's declared indexes, in order, and its keys by each" {
     const D = Declared(Sample);
-    try testing.expectEqual(4, D.count);
+    try expect.equal(4, D.count);
     try testing.expectEqualStrings("amount", D.names[1]);
-    try testing.expectEqual(Kind.ordered, D.kind(1));
-    try testing.expectEqual(2, D.version(1));
-    try testing.expectEqual(format.max_key_bytes, D.longestKey(2));
-    try testing.expectEqual(6, D.longestKey(3));
+    try expect.equal(Kind.ordered, D.kind(1));
+    try expect.equal(2, D.version(1));
+    try expect.equal(format.max_key_bytes, D.longestKey(2));
+    try expect.equal(6, D.longestKey(3));
     var keys: D.Keys = .{};
     const paid: Sample = .{ .paid = .{ .account = 7, .amount = -3, .note = "rent" } };
     try D.keysOf(&paid, &keys);
-    try testing.expectEqualSlices(u8, &.{ 7, 0, 0, 0, 0, 0, 0, 0 }, keys.bytes[0]);
-    try testing.expectEqual(format.orderedKey(@as(i64, -3)), keys.words[1]);
+    try expect.equalSlices(u8, &.{ 7, 0, 0, 0, 0, 0, 0, 0 }, keys.bytes[0]);
+    try expect.equal(format.orderedKey(@as(i64, -3)), keys.words[1]);
     try testing.expectEqualStrings("rent", keys.bytes[2]);
     try testing.expectEqualStrings("paid", keys.bytes[3]);
     const closed: Sample = .{ .closed = .{ .account = 9 } };
@@ -295,15 +296,15 @@ test "an event's declared indexes, in order, and its keys by each" {
     try testing.expect(keys.has[0] and !keys.has[1] and !keys.has[2]);
     var long: [format.max_key_bytes + 1]u8 = @splat('x');
     const too_long: Sample = .{ .paid = .{ .account = 1, .amount = 0, .note = &long } };
-    try testing.expectError(error.KeyTooLong, D.keysOf(&too_long, &keys));
+    try expect.failure(error.KeyTooLong, D.keysOf(&too_long, &keys));
     D.keysKept(&too_long, &keys);
     try testing.expect(keys.has[0] and keys.has[1] and !keys.has[2] and keys.has[3]);
 }
 
 test "a read names its index and asks by the index's own key type, and a record is checked by its key" {
     const D = Declared(Sample);
-    try testing.expectEqual(i64, D.KeyOf("amount"));
-    try testing.expectEqual(2, D.indexOf("note"));
+    try expect.equal(i64, D.KeyOf("amount"));
+    try expect.equal(2, D.indexOf("note"));
     const paid: Sample = .{ .paid = .{ .account = 7, .amount = -3, .note = "rent" } };
     const closed: Sample = .{ .closed = .{ .account = 9 } };
     const nine = D.askedFor("account", 9);
@@ -319,6 +320,6 @@ test "a read names its index and asks by the index's own key type, and a record 
 
 test "an event without declarations has no indexes" {
     const Plain = union(enum) { a: u8 };
-    try testing.expectEqual(0, Declared(Plain).count);
-    try testing.expectEqual(0, Declared(u32).count);
+    try expect.equal(0, Declared(Plain).count);
+    try expect.equal(0, Declared(u32).count);
 }
