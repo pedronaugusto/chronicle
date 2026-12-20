@@ -1,4 +1,5 @@
 {
+  "site": {"description": "An append-only event log for Zig: one JSON line per event, numbered, checksummed, replayable", "category": "storage", "license": "MIT"},
   "policy": "family",
   "sources": [
     "src"
