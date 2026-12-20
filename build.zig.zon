@@ -1,6 +1,6 @@
 .{
     .name = .chronicle,
-    .version = "0.11.0",
+    .version = "0.11.1",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xdc91dbecd4617a72,
     .dependencies = .{
@@ -8,14 +8,14 @@
         // Encoding and decoding a line. Pinned to a commit; the hash is what
         // the build checks.
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.0#365a9ad7fcb81ef904dc4be2d8e84e3b69bc6766",
-            .hash = "strand-0.16.0-8LNWVkFxJwAp0syZC7LcgCimDTBisxYJ5K2rTmOe0WQp",
+            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.1#77aa2a51792e651fe74135257894cc9b9f64f65c",
+            .hash = "strand-0.16.1-8LNWVm5zJwD60l37Fxj7RuKwnpMSOsjaAVuI_fLEzUos",
         },
 
         // Durable files: every sync, atomic replace, batch and file identity.
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.1#2d40a1238a7bf3b0d3f79248831407be14c4d55d",
-            .hash = "airlock-0.8.1-rfvu6BF3CQBEYeuUkSX68kuLDljZNXnJB5VTdM_WEmSm",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.2#8d752e311f69d4284e0fd05b4c97cc8604910a66",
+            .hash = "airlock-0.8.2-rfvu6JV4CQDWNbatvWMFVQ_G3llS7a5u0DiR4l_oqLji",
         },
 
         // Test doubles, for the tests alone: no module a consumer builds
@@ -23,13 +23,13 @@
 
         // Record and index CRC-32C, with runtime CPU dispatch.
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.5.1#f1411177677ec7a239fdf75f4047818c47642d8c",
-            .hash = "warp-0.5.1-JASxFfyOMQDJ44tlaSHKGqzZWTvSWSE5o92S8FRsdjG1",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.5.2#76c7f7cd3dfce48b7b79a1df5988e02869b8bf7e",
+            .hash = "warp-0.5.2-JASxFb6WMQAYYeKqbndg4FWu-FBn7U3S6PeXc5d5euXT",
         },
 
         .aegis = .{
-            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.5.0#a5e31b494b9a1eda241e9c9dc2b2920a486fe0fe",
-            .hash = "aegis-0.5.0-rsxourRYDgBBm4yeSU1kWElAmUuEXC6qoeZPs_FVLRUs",
+            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.5.1#1114a8af2ebaa48bee6aa21ba89f077ed6ea65a0",
+            .hash = "aegis-0.5.1-rsxourZqDgA5PtZgqxWGXDk3Pi5lhNR_x5RuATjKxETM",
         },
     },
     .paths = .{
