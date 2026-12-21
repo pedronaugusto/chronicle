@@ -111,6 +111,29 @@ test "each stream numbers its own records, and a record carries its stream insid
     try expect.equal(chronicle.no_version, try journal.streamVersion(io, stream("acct-c")));
 }
 
+test "a copied record's stream is the copy's own, and outlives the journal" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    const batch = batch: {
+        const journal = try Journal.open(testing.allocator, io, place.path, .{});
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(1), deposit(1));
+        _ = try journal.appendTo(io, stream("acct-a"), .any, .fromRaw(2), deposit(2));
+        break :batch try journal.copySince(testing.allocator, io, chronicle.beginning);
+    };
+    defer batch.deinit();
+    const records = batch.records();
+    try expect.equal(2, records.len);
+    try testing.expect(records[0].stream == null);
+    const in = records[1].stream.?;
+    try testing.expectEqualStrings("acct-a", in.id);
+    try expect.equal(StreamVersion.fromRaw(1), in.version);
+    // A slice of the record's own line, as every record's is.
+    const at = std.mem.find(u8, records[1].bytes, "acct-a").?;
+    try testing.expect(in.id.ptr == records[1].bytes.ptr + at);
+}
+
 test "an append that expects what the stream does not hold writes nothing" {
     const io = testing.io;
     var place = try Place.init();

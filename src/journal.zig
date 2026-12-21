@@ -1068,6 +1068,12 @@ pub fn Journal(comptime Event: type) type {
                 const record = owned.record;
                 copy.* = record;
                 copy.bytes = try a.dupe(u8, record.bytes);
+                // The id is a slice of the record's bytes, and the copy's of
+                // the copy's, where it sits at the same place.
+                if (record.stream) |in| {
+                    const from = in.id.ptr - record.bytes.ptr;
+                    copy.stream = .{ .id = copy.bytes[from..][0..in.id.len], .version = in.version };
+                }
                 copy.event = strand.core.cloneLeaky(a, record.event, .sized(record.bytes.len)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => unreachable, // the event was read from these bytes under these bounds, so a copy of it fits them
