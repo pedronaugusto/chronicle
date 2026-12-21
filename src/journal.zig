@@ -15,6 +15,7 @@ const json = strand.json;
 const envelope = @import("journal/envelope.zig");
 const Encoding = @import("journal/Encoding.zig");
 const values = @import("journal/values.zig");
+const owned_copy = @import("journal/copy.zig");
 const streams = @import("journal/streams.zig");
 const field_index = @import("journal/index.zig");
 
@@ -1074,10 +1075,9 @@ pub fn Journal(comptime Event: type) type {
                     const from = in.id.ptr - record.bytes.ptr;
                     copy.stream = .{ .id = copy.bytes[from..][0..in.id.len], .version = in.version };
                 }
-                copy.event = strand.core.cloneLeaky(a, record.event, .sized(record.bytes.len)) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => unreachable, // the event was read from these bytes under these bounds, so a copy of it fits them
-                };
+                // What a codec or a `migrate` hook made of the bytes is the
+                // event's own, and need not be text: copied as it is.
+                copy.event = try owned_copy.deep(a, record.event);
             }
             batch.records = copied;
         }

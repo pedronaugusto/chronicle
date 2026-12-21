@@ -7933,6 +7933,48 @@ test "copySince copies hook values without parsing or stringifying again" {
     try testing.expectEqualStrings("hook value", batch.records()[0].event.text);
 }
 
+test "copySince copies bytes a codec or a migrate hook made that are not text" {
+    // Two bytes, written as numbers and held as bytes.
+    const Blob = struct {
+        pub const Self = @This();
+        bytes: []const u8,
+        const Written = struct { first: u8, second: u8 };
+        pub fn strandDeserialize(access: anytype) @TypeOf(access.*).Error!Self {
+            const written = try access.read(Written);
+            const bytes = try access.alloc(u8, 2);
+            bytes[0] = written.first;
+            bytes[1] = written.second;
+            return .{ .bytes = bytes };
+        }
+        pub fn strandSerialize(value: Self, access: anytype) @TypeOf(access.*).Error!void {
+            try access.write(Written{ .first = value.bytes[0], .second = value.bytes[1] });
+        }
+        // Longer than the line it came from, too.
+        fn migrate(a: std.mem.Allocator, _: u32, _: chronicle.Raw) error{ OutOfMemory, Unmigratable }!Self {
+            const bytes = try a.alloc(u8, 4096);
+            @memset(bytes, 0xfe);
+            return .{ .bytes = bytes };
+        }
+    };
+    const J = chronicle.Journal(Blob);
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        const journal = try J.open(testing.allocator, io, ws.path, .{ .sync = .never });
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(1), .{ .bytes = &.{ 0xff, 0x00 } });
+        const batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
+        defer batch.deinit();
+        try expect.equalSlices(u8, &.{ 0xff, 0x00 }, batch.records()[0].event.bytes);
+    }
+    const journal = try J.open(testing.allocator, io, ws.path, .{ .schema_version = 2, .migrate = Blob.migrate });
+    defer journal.deinit(io);
+    const batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
+    defer batch.deinit();
+    try expect.equalSlices(u8, &@as([4096]u8, @splat(0xfe)), batch.records()[0].event.bytes);
+}
+
 test "copySince preserves exact migrated Raw bytes" {
     const J = chronicle.Journal(chronicle.Raw);
     const Migration = struct {

@@ -861,9 +861,10 @@ pub fn Journal(comptime Event: type) type {
         /// then this call copies what is still held when it takes the lock.
         ///
         /// The batch owns everything it returns through `gpa`; release it
-        /// with `Batch.deinit`. Events and all their storage are copied through
-        /// strand's checked `core.cloneLeaky`, without calling parse, write or
-        /// migration hooks. Events must be finite trees of plain data. The exact
+        /// with `Batch.deinit`. Events and all their storage are copied as they
+        /// are in memory, without calling parse, write or migration hooks and
+        /// whatever a hook made of them: bytes need not be text. Events must be
+        /// finite trees of plain data. The exact
         /// stored bytes and original schema versions are preserved separately.
         /// Safe to call from any task or thread, except from inside a sink.
         pub fn copySince(self: *Self, gpa: Allocator, io: Io, cursor: Seq) CopyError!*Batch {

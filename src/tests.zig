@@ -9,6 +9,7 @@ test {
     _ = @import("crc32c_test.zig");
     _ = @import("crash_test.zig");
     _ = @import("explore_test.zig");
+    _ = @import("journal/copy.zig");
     _ = @import("journal/envelope.zig");
     _ = @import("journal/streams.zig");
     _ = @import("journal/index.zig");
