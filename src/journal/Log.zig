@@ -664,6 +664,9 @@ pub fn settle(log: *Self, io: Io) Self.OpenError!void {
         },
         .drop => |base_seq| try log.dropSegment(io, base_seq),
     };
+    // What goes on from here goes on without a segment an earlier change
+    // unlinked: a power cut must not bring it back beside what is appended.
+    try log.syncUnlinks(io);
     log.rearranging = false;
 }
 

@@ -1109,6 +1109,32 @@ test "a segment dropped whose unlink was not synced is out of the log, and the n
     try expect.equal(Seq.fromRaw(13), try journal.append(hooked.io(), .fromRaw(13), created(13, "after")));
 }
 
+test "a truncation whose unlink was not synced is synced before the journal goes on" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, small(4, 1024));
+    defer journal.deinit(hooked.io());
+    for (1..13) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    hooked.setPlan(&failed);
+    try expect.failure(error.InputOutput, journal.truncateAfter(hooked.io(), Seq.fromRaw(8)));
+    hooked.setPlan(&.{});
+    try testing.expect((try journal.status(hooked.io())).persistence_failed);
+    try testing.expect(!ws.exists(try ws.segment(9)));
+
+    // The file is gone and its going is not durable: brought back by a power
+    // cut, it would stand beside the records appended after it.
+    const before = hooked.count(.sync_dir);
+    try expect.equal(Seq.fromRaw(8), try journal.reconcile(hooked.io()));
+    try expect.equal(before + 1, hooked.count(.sync_dir));
+    try expect.equal(Seq.fromRaw(9), try journal.append(hooked.io(), .fromRaw(9), created(9, "after")));
+    try expect.equal(Records.fromRaw(9), try journal.verify(hooked.io()));
+}
+
 test "reconcile hands a sink the record that survived a failed write" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();
