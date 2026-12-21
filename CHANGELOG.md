@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - An open removes older segments only when the files prove a compaction replaced them: the segment after them holds nothing but its header line, or is a rewrite that ends in the same record, checksum and all. Anything else where two segments meet is damage and is refused, `BrokenChain` for a root that does not link and `ChecksumMismatch` for a last record that does not match its checksum, with every file left as it was.
+- A new segment whose first line did not reach the disk, wholly or at all, is a rotation that did not happen, whether its file is empty, cut inside that line or all zeros: a writer's open drops it and goes on after the last record of the segment before it, a reader's open reads up to there, and `.on_truncated = .fail` answers `TruncatedRecord`, as for a journal's only segment. They were refused with `UnsupportedFormat` when an older segment existed.
 
 ## [0.11.1] - 2026-12-20
 

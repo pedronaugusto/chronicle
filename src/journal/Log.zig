@@ -166,6 +166,8 @@ pub const OnTruncated = enum {
     /// Drop the unfinished bytes and shorten the segment to the last whole
     /// record, so the next append is well formed. Only the final record of
     /// the newest segment is ever dropped; damage anywhere else is refused.
+    /// A newest segment whose own first line was not finished holds no
+    /// record, and goes whole.
     drop,
 };
 
@@ -830,14 +832,20 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
                 measured_later.bytes = try log.fileLength(io, &segmentName(segment_extension, later.base_seq));
                 // Only ever the newest: a segment with others after it was
                 // published, and an empty one there has lost its records.
-                if (measured_later.bytes == values.no_bytes and i + 2 == log.segments.items.len) {
+                if (i + 2 == log.segments.items.len) if (try log.unstarted(io, measured_later)) |written| {
                     // The name was created but its header was not published.
                     // Treat the rotation or empty compaction as not having
                     // happened; the preceding segment is still authoritative.
-                    if (log.options.access == .write) try log.pending.append(log.gpa, .{ .drop = later.base_seq });
+                    if (log.options.access == .write) {
+                        // Bytes of a line nobody finished, as `resumeActive`
+                        // finds them in a journal's only segment.
+                        if (measured_later.bytes != values.no_bytes and log.options.on_truncated == .fail) return error.TruncatedRecord;
+                        if (written != values.no_bytes) log.dropped_bytes = written;
+                        try log.pending.append(log.gpa, .{ .drop = later.base_seq });
+                    }
                     _ = log.segments.orderedRemove(i + 1);
                     continue;
-                }
+                };
                 const later_head = try log.readSegmentHeader(io, measured_later);
                 const earlier_head = try log.readSegmentHeader(io, earlier);
                 const previous = try log.lastChecksum(io, earlier, earlier_head.root);
@@ -870,6 +878,28 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
         while (remove != 0) : (remove -= 1) _ = log.segments.orderedRemove(0);
         i = 0;
     }
+}
+
+/// How many bytes somebody wrote of a segment whose creation did not finish,
+/// or null for one that was started. Its header line is synced before
+/// anything follows it, so a file with no whole one holds no record: it has
+/// no more bytes than a header line can take, or its length reached the disk
+/// and nothing else did, and it is all zeros. A longer file with no newline
+/// where the header ends is something else, and not this question's to judge.
+fn unstarted(log: *Self, io: Io, segment: Segment) OpenError!?Bytes {
+    const file = try log.dir.borrow().openFile(io, &segmentName(segment_extension, segment.base_seq), .{});
+    defer file.close(io);
+    return unstartedFrom(io, file, segment.bytes);
+}
+
+fn unstartedFrom(io: Io, file: Io.File, length: Bytes) OpenError!?Bytes {
+    var head: [96]u8 = undefined;
+    const want = @min(head.len, values.limit(length));
+    const read = try file.readPositionalAll(io, head[0..want], 0);
+    if (std.mem.findScalar(u8, head[0..read], '\n') != null) return null;
+    const written = try writtenBetween(io, file, values.no_bytes, length);
+    if (read == head.len and written != values.no_bytes) return null;
+    return written;
 }
 
 /// Fill in what a sealed segment holds: its last sequence number, from its
@@ -2780,12 +2810,10 @@ fn openActive(log: *Self, io: Io) OpenError!void {
         // a writer reopening the file, so a reader need only recover the
         // framing root and chain tip. A missing or stale index still takes the
         // repair scan below (without changing either file).
-        const first = try log.lineAtFrom(io, file, segment.*, values.no_bytes);
-        defer log.gpa.free(first.bytes);
-        if (!first.terminated and first.bytes.len < 96) {
-            // No whole header line yet, and no more bytes than one: a writer
-            // is creating this segment, and the line that says what it is has
-            // not reached the file. Until it has, the segment holds nothing.
+        if (try unstartedFrom(io, file, segment.bytes) != null) {
+            // No whole header line yet: a writer is creating this segment,
+            // and the line that says what it is has not reached the file.
+            // Until it has, the segment holds nothing.
             segment.bytes = values.no_bytes;
             segment.header_bytes = values.no_bytes;
             segment.last_seq = behind(segment.base_seq);
@@ -2793,7 +2821,7 @@ fn openActive(log: *Self, io: Io) OpenError!void {
             log.chain = 0;
             return;
         }
-        const head = try segmentHeaderFromLine(segment.*, first);
+        const head = try log.readSegmentHeaderFrom(io, file, segment.*);
         segment.header_bytes = head.header_bytes;
         if (try log.readIndex(io, segment.*)) |indexed| {
             segment.last_seq = indexed.last_seq;

@@ -4816,6 +4816,74 @@ test "an empty segment in the middle of the log is damage, not a rotation to und
     }
 }
 
+test "a new segment whose first line did not reach the disk is a rotation undone" {
+    const io = testing.io;
+    const zeros: [8192]u8 = @splat(0);
+    // The line cut short, its length without its bytes, and both at once.
+    const begun = [_]struct { bytes: []const u8, written: u64 }{
+        .{ .bytes = "", .written = 0 },
+        .{ .bytes = "{\"chronicle\":1,\"ba", .written = 18 },
+        .{ .bytes = zeros[0..60], .written = 0 },
+        .{ .bytes = &zeros, .written = 0 },
+        .{ .bytes = "{\"chronicle\":1,\"ba" ++ @as([20]u8, @splat(0)), .written = 18 },
+    };
+    for (begun) |case| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            for (1..5) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+        }
+        try ws.write(try ws.segment(5), case.bytes);
+
+        // A reader reads what is before it, and leaves it.
+        {
+            var options = small(2, 1024);
+            options.access = .read;
+            const reader = try Journal.open(testing.allocator, io, ws.path, options);
+            defer reader.deinit(io);
+            try expect.equal(Seq.fromRaw(4), try reader.lastSeq(io));
+            try expect.equal(Records.fromRaw(4), try reader.verify(io));
+        }
+        // A writer told to drop nothing refuses bytes that are there.
+        if (case.bytes.len != 0) {
+            var options = small(2, 1024);
+            options.on_truncated = .fail;
+            try expect.failure(error.TruncatedRecord, Journal.open(testing.allocator, io, ws.path, options));
+        }
+        try testing.expectEqualSlices(u8, case.bytes, try ws.read(try ws.segment(5)));
+
+        // And one that may starts the segment again.
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
+            try expect.equal(Bytes.fromRaw(case.written), (try journal.status(io)).dropped_bytes);
+            try testing.expect(!ws.exists(try ws.segment(5)));
+            try expect.equal(Seq.fromRaw(5), try journal.append(io, .fromRaw(5), created(5, "n")));
+            try testing.expect(ws.exists(try ws.segment(5)));
+        }
+        const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .verify = .full });
+        defer reopened.deinit(io);
+        try expect.equal(Records.fromRaw(5), try reopened.verify(io));
+    }
+}
+
+test "a newest segment too long to be a header line, with none in it, is refused" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+        defer journal.deinit(io);
+        for (1..5) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+    }
+    const stray: [200]u8 = @splat('x');
+    try ws.write(try ws.segment(5), &stray);
+    try expectRefusedWhole(&ws, &.{ 1, 3, 5 }, 1024, error.UnsupportedFormat);
+}
+
 /// How many descriptors this process has open, for a test that holds an open
 /// which fails to giving back what it took: the entries of `/dev/fd`, which
 /// Linux and Darwin both have. The listing's own descriptor is counted every
