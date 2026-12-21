@@ -1914,6 +1914,9 @@ pub fn Journal(comptime Event: type) type {
         /// record once, and a waiter is woken as soon as the newest record
         /// moves.
         fn readAgain(self: *Self, s: *State, io: Io) OpenError!void {
+            // Before anything can fail: what the book says of the active
+            // segment is of the one before, and `fillTail` may not be reached.
+            s.streams.stale = true;
             try s.log.reload(io);
             s.indexes.reread(self.gpa);
             s.clearTail();
