@@ -3596,15 +3596,16 @@ pub fn syncThrough(log: *Self, io: Io, seq: Seq) Self.SyncRecordsError!void {
     if (log.active == null) return error.Poisoned;
     const segments = log.segments.items;
     const sealed_through = behind(segments[segments.len - 1].base_seq);
-    if (!log.isDurable(sealed_through)) {
-        // Sealed under `Options.sync = .never`, which syncs neither the
-        // segments nor their names. Their handles are closed, so each is
-        // opened again for it.
+    if (values.atMost(log.durable, sealed_through)) {
+        // Nothing in the active segment is known to be durable, so under
+        // `Options.sync = .never`, which syncs neither segments nor their
+        // names, its name may not be, nor what was sealed before it. The
+        // sealed segments' handles are closed, so each is opened again.
         for (segments[0 .. segments.len - 1]) |segment| {
             if (log.isDurable(segment.last_seq)) continue;
             _ = try airlock.syncPath(io, log.dir.borrow().*, &segmentName(segment_extension, segment.base_seq), .{ .level = .full, .blocking = log.options.blocking });
         }
-        try log.syncDir(io);
+        if (log.options.sync == .never) try log.syncDir(io);
         log.durable = sealed_through;
     }
     if (!log.isDurable(seq)) try log.syncActiveFile(io, .full);

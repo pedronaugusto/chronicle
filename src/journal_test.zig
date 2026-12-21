@@ -1525,6 +1525,15 @@ test "a cursor syncs the segments a journal that never syncs has sealed" {
     before = hooked.syncs();
     try journal.snapshot(hooked.io(), "state");
     try expect.equal(before + own, hooked.syncs());
+
+    // Every sealed record durable already, and a segment begun since: its
+    // name is synced with it.
+    _ = try journal.append(hooked.io(), .fromRaw(6), created(6, "n"));
+    try reader.commit(hooked.io(), .fromRaw(6));
+    _ = try journal.append(hooked.io(), .fromRaw(7), created(7, "n"));
+    before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(7));
+    try testing.expect(hooked.syncs() - before >= own + 2);
 }
 
 test "a cache's file is renamed into place whole, with no sync" {
