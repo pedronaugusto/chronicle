@@ -475,13 +475,14 @@ pub fn Journal(comptime Event: type) type {
         /// Nothing was registered.
         pub const SubscribeError = State.SubscribeError;
 
-        /// Errors from `snapshot`.
+        /// Errors from `snapshot`. `WriteFailed` also when a change to the
+        /// files stopped part-way: `reconcile` first.
         pub const SnapshotError = State.SnapshotError;
 
         /// Errors from `finish`: flushing, trimming and syncing the active
         /// segment. `WriteFailed` also when a `compact`, `truncateAfter` or
-        /// `refresh` that failed left no segment open to finish: `reconcile`
-        /// first.
+        /// `refresh` that failed, or an append that failed starting a segment,
+        /// left no segment open to finish: `reconcile` first.
         pub const FinishError = State.FinishError;
 
         /// Errors from `tailer` and from a `Tailer`'s own calls.
@@ -512,6 +513,9 @@ pub fn Journal(comptime Event: type) type {
         /// * `BackupInPlace` — the destination is the journal's own directory,
         ///   by whatever path it was named (a symbolic link to it included),
         ///   which would have meant copying its segments over themselves.
+        /// * `WriteFailed` — a write failed, or an earlier change to the files
+        ///   stopped part-way and the journal's view of them is not theirs:
+        ///   `reconcile` first.
         pub const BackupError = State.BackupError;
 
         /// Errors from `truncateAfter`.
