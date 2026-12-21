@@ -404,6 +404,51 @@ test "a stream whose records are dropped with their segments keeps its version, 
     try expect.equal(StreamVersion.fromRaw(3), try journal.streamVersion(io, stream("both")));
 }
 
+/// Every write to a file fails, until the plan is cleared.
+const writes_fail: shakedown.IoPlan.Entry = .{
+    .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } },
+    .fault = .{ .fail = error.InputOutput },
+    .times = 0,
+};
+
+test "a cut whose truncation points cannot be written removes nothing, and the next one writes them" {
+    for ([_]enum { drop, compact }{ .drop, .compact }) |cut| {
+        const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+        defer fio.deinit();
+        const io = fio.io();
+        var place = try Place.init();
+        defer place.deinit();
+        const options: Journal.Options = .{ .max_segment_records = .fromRaw(2) };
+        {
+            const journal = try Journal.open(testing.allocator, io, place.path, options);
+            defer journal.deinit(io);
+            for (1..5) |i| _ = try journal.appendTo(io, stream("old"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+            _ = try journal.append(io, .fromRaw(5), deposit(5));
+
+            try fio.setPlan(&.{writes_fail});
+            switch (cut) {
+                .drop => try expect.failure(error.InputOutput, journal.dropSegmentsBefore(io, .fromRaw(4))),
+                .compact => try expect.failure(error.InputOutput, journal.compact(io, .fromRaw(4))),
+            }
+            try fio.setPlan(&.{});
+            // The records are there, and are read.
+            try expect.equal(Seq.fromRaw(1), try journal.baseSeq(io));
+            var buf: [8]u32 = undefined;
+            try expect.equalSlices(u32, &.{ 1, 2, 3, 4 }, try amounts(journal, "old", .fromRaw(1), &buf));
+
+            switch (cut) {
+                .drop => _ = try journal.dropSegmentsBefore(io, .fromRaw(4)),
+                .compact => try journal.compact(io, .fromRaw(4)),
+            }
+        }
+        // The stream stands where it stood, in the files too.
+        const journal = try Journal.open(testing.allocator, io, place.path, options);
+        defer journal.deinit(io);
+        try expect.equal(StreamVersion.fromRaw(4), try journal.streamVersion(io, stream("old")));
+        try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("old"), .no_stream, .fromRaw(6), deposit(6)));
+    }
+}
+
 test "a backup carries the streams' truncation points" {
     const io = testing.io;
     var place = try Place.init();

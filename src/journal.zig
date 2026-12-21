@@ -3208,15 +3208,22 @@ pub fn Journal(comptime Event: type) type {
             if (which == .every_record) for (s.streams.placed.items) |p| {
                 if (p.entry.seq.compare(cut) != .gt) try keepNewest(self.gpa, &ids, &newest, p.id, p.entry.version);
             };
-            var changed = false;
+            // Each point moved, and what it was: the points in memory are the
+            // file's, so all of them go back when the file cannot be written.
+            const Moved = struct { id: []const u8, was: StreamVersion };
+            var moved: std.ArrayList(Moved) = try .initCapacity(self.gpa, newest.count());
+            defer moved.deinit(self.gpa);
+            errdefer for (moved.items) |point| s.streams.restoreTruncation(point.id, point.was);
             var it = newest.iterator();
             while (it.next()) |found| {
+                const id = found.key_ptr.*;
                 const past = found.value_ptr.successor() catch aegis.assert.never("a version read is at most `last_version`");
-                if (s.streams.truncation(found.key_ptr.*).compare(past) != .lt) continue;
-                try s.streams.setTruncation(found.key_ptr.*, past);
-                changed = true;
+                const was = s.streams.truncation(id);
+                if (was.compare(past) != .lt) continue;
+                try s.streams.setTruncation(id, past);
+                moved.appendAssumeCapacity(.{ .id = id, .was = was });
             }
-            if (changed) try self.writeTruncations(s, io);
+            if (moved.items.len != 0) try self.writeTruncations(s, io);
         }
 
         fn keepNewest(gpa: Allocator, ids: *std.heap.ArenaAllocator, newest: *std.StringHashMapUnmanaged(StreamVersion), id: []const u8, version: StreamVersion) Allocator.Error!void {

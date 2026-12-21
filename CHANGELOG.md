@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `dropSegmentsBefore` that fails after removing a segment leaves the journal without that segment rather than looking for its file, and the removal is synced before another segment goes. One a failed `truncateAfter` or `compact` left unsynced is synced before `reconcile` lets the journal go on.
 - An `.atomic` batch a power cut left with a hole in it, whole records on both sides, is dropped whole by a writer's open as one cut short is, under the same `Options.on_truncated`. It was refused as damage. With a record after the batch it still is.
 - A log that ends inside an `.atomic` batch, at a line that reads as a record and does not match its checksum, opens without the batch, where the open panicked.
+- `compact` and `dropSegmentsBefore` that cannot write the `truncations` file leave the streams' truncation points as they were, in memory as in the file: the records are still read, and the next cut writes the points before it removes anything, so a stream's version never goes back.
 
 ## [0.11.1] - 2026-12-20
 

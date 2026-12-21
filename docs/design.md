@@ -164,8 +164,9 @@ LRU sized by `Options.stream_heads`; one that could not be kept is looked up aga
 before it returns; a read starts at the point. Should the file not be written,
 the point in memory is put back as it was, which allocates nothing. `compact` and
 `dropSegmentsBefore` raise the point of every stream whose records they drop to
-just past the newest dropped, before dropping them: a stream's version is the
-newest of its records or its point, so it never goes back.
+just past the newest dropped, before dropping them, and put every point back when
+the file cannot be written: a stream's version is the newest of its records or its
+point, so it never goes back.
 
 **Stubs.** `compact` rewrites each sealed segment holding a record below its
 stream's point (the active segment is sealed first) through airlock's
