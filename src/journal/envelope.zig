@@ -178,6 +178,8 @@ pub const Fields = struct {
     /// on its own and for a line that is not a record, which is not this
     /// question's to refuse.
     pub fn batchOf(fields: Fields) ?Batch {
+        // Asked of every line a scan reads, and most records are in none.
+        if (fields.bf == null) return null;
         const found = fields.head() catch return null;
         return found.batch;
     }
