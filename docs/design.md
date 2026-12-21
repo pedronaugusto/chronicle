@@ -110,6 +110,14 @@ reads as a record and does not match its checksum is `ChecksumMismatch`. A final
 line holding zeros (space a writer reserved and never filled) is torn, whatever
 else it holds.
 
+Where two segments meet decides whether older ones go, so nothing is removed on
+a number alone. The last line of a sealed segment is checked against its checksum
+before its `seq` or `c` is taken. A segment whose root does not link to the one
+before it replaces what is before it only when it is the newest and exactly its
+header line, which is what an interrupted `compact` that keeps nothing leaves; one
+that overlaps the segment before it replaces it only when both end in the same
+record. Everything else there is refused, and the files are left.
+
 A header's event span is cut from the line it was read from; handing `eventFrom`
 a pair that do not belong together is refused in every build, not only in Debug.
 

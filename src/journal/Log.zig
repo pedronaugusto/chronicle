@@ -377,7 +377,8 @@ pub const ReadError = Allocator.Error || Io.Cancelable || Io.File.OpenError ||
 
 pub const OpenError = ReadError || Io.File.SetLengthError || Io.File.SyncError ||
     Io.File.WritePositionalError || Io.Dir.OpenError || Io.Dir.CreateDirPathError ||
-    Io.Dir.DeleteFileError || airlock.PruneError || airlock.MakePathError || error{ Locked, DiscontinuousSeq, IndexIntervalTooLarge, ReadOnly };
+    Io.Dir.DeleteFileError || airlock.PruneError || airlock.MakePathError ||
+    error{ Locked, DiscontinuousSeq, BrokenChain, ChecksumMismatch, IndexIntervalTooLarge, ReadOnly };
 
 pub const AppendError = Io.Cancelable || Io.Writer.Error || Io.File.OpenError ||
     Io.File.SyncError || Io.File.WritePositionalError || Io.File.SetLengthError ||
@@ -805,8 +806,10 @@ fn listSegments(log: *Self, io: Io) OpenError!void {
 /// both: the replacement starts later and ends at the same record. That shape
 /// is recognised and the replaced segment removed -- with every segment before
 /// it, because the rename was the compaction's commit and those were next to
-/// go; left standing they would be a hole in front of the rewrite. Every other
-/// disagreement is `error.DiscontinuousSeq`.
+/// go; left standing they would be a hole in front of the rewrite. A rewrite
+/// copies its records, so the two end in the same record, checksum and all;
+/// nothing is removed on their numbers alone. Every other disagreement is
+/// `error.DiscontinuousSeq`.
 fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
     var i: usize = 0;
     while (i + 1 < log.segments.items.len) {
@@ -818,7 +821,10 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
             // root before unlinking the old prefix. A crash in between looks
             // sequence-contiguous, but its root deliberately does not link to
             // the former active segment. That empty marker supersedes every
-            // segment before it.
+            // segment before it. A segment holding anything after its header
+            // is no marker: every compaction removes the prefix before a
+            // record goes into the new segment, so a root that does not link
+            // there is damage.
             if (later.count() == values.no_records) {
                 var measured_later = later;
                 measured_later.bytes = try log.fileLength(io, &segmentName(segment_extension, later.base_seq));
@@ -836,6 +842,8 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
                 const earlier_head = try log.readSegmentHeader(io, earlier);
                 const previous = try log.lastChecksum(io, earlier, earlier_head.root);
                 if (later_head.root != previous) {
+                    const newest = i + 2 == log.segments.items.len;
+                    if (!newest or later_head.header_bytes != measured_later.bytes) return error.BrokenChain;
                     if (log.options.access == .write) {
                         for (log.segments.items[0 .. i + 1]) |segment| try log.pending.append(log.gpa, .{ .drop = segment.base_seq });
                     }
@@ -849,7 +857,12 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
             continue;
         }
         if (earlier.last_seq.compare(later.base_seq) == .lt) return error.DiscontinuousSeq;
-        if (try log.lastSeqOf(io, later) != earlier.last_seq) return error.DiscontinuousSeq;
+        var rewrite = later;
+        try log.describeSealed(io, &rewrite);
+        if (rewrite.last_seq != earlier.last_seq) return error.DiscontinuousSeq;
+        // Neither is empty: they overlap.
+        const replaced_end = try log.lastChecksum(io, earlier, 0);
+        if (try log.lastChecksum(io, rewrite, 0) != replaced_end) return error.DiscontinuousSeq;
         if (log.options.access == .write) {
             for (log.segments.items[0 .. i + 1]) |segment| try log.pending.append(log.gpa, .{ .drop = segment.base_seq });
         }
@@ -857,13 +870,6 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
         while (remove != 0) : (remove -= 1) _ = log.segments.orderedRemove(0);
         i = 0;
     }
-}
-
-/// The last sequence number a segment holds, whether or not it is sealed.
-fn lastSeqOf(log: *Self, io: Io, segment: Segment) OpenError!Seq {
-    var measured = segment;
-    try log.describeSealed(io, &measured);
-    return measured.last_seq;
 }
 
 /// Fill in what a sealed segment holds: its last sequence number, from its
@@ -913,7 +919,7 @@ fn describeSealed(log: *Self, io: Io, segment: *Segment) OpenError!void {
         segment.times = scanned.times;
         return;
     }
-    segment.last_seq = (envelopeOf(line.unparsed()) orelse return error.CorruptRecord).seq;
+    segment.last_seq = (try provenRecord(line.unparsed())).seq;
 }
 
 //========================================================================
@@ -1601,6 +1607,19 @@ fn envelopeOf(text: Unparsed) ?Envelope {
 fn envelopeFrom(fields: envelopes.Fields) ?Envelope {
     const found = fields.stamp() orelse return null;
     return .{ .seq = found.seq, .at = found.at, .c = if (fields.trailer) |t| t.c else null };
+}
+
+/// A record's place and checksum, its line proved to be what was written.
+const Proven = struct { seq: Seq, c: u32 };
+
+/// Read a line whose numbers decide which segments stand: its checksum is
+/// checked before either is taken from it.
+fn provenRecord(text: Unparsed) error{ CorruptRecord, ChecksumMismatch }!Proven {
+    const fields = fieldsOf(text) orelse return error.CorruptRecord;
+    const found = fields.stamp() orelse return error.CorruptRecord;
+    const trailer = fields.trailer orelse return error.CorruptRecord;
+    if (Crc32c.hash(trailer.covered) != trailer.sum) return error.ChecksumMismatch;
+    return .{ .seq = found.seq, .c = trailer.c };
 }
 
 const Scanned = struct {
@@ -2784,8 +2803,7 @@ fn openActive(log: *Self, io: Io) OpenError!void {
                 const line = try log.lastLineFrom(io, file, segment.*);
                 defer log.gpa.free(line.bytes);
                 if (!line.terminated) return error.TruncatedRecord;
-                const envelope = envelopeOf(line.unparsed()) orelse return error.CorruptRecord;
-                break :chain envelope.c orelse return error.CorruptRecord;
+                break :chain (try provenRecord(line.unparsed())).c;
             };
             return;
         }
@@ -2959,15 +2977,14 @@ fn segmentHeaderFromLine(segment: Segment, line: Line) OpenError!SegmentHead {
     return .{ .root = header.root, .header_bytes = .fromRaw(line.bytes.len + 1) };
 }
 
-/// The checksum of a segment's last record, which the next one links back to.
-/// `root` is the answer for a segment holding no records.
+/// The checksum of a segment's last record, which the next one links back to,
+/// from a line that matches it. `root` is the answer for a segment holding no records.
 fn lastChecksum(log: *Self, io: Io, segment: Segment, root: u32) OpenError!u32 {
     if (segment.count() == values.no_records) return root;
     const line = try log.lastLine(io, segment);
     defer log.gpa.free(line.bytes);
     if (!line.terminated) return error.TruncatedRecord;
-    const envelope = envelopeOf(line.unparsed()) orelse return error.CorruptRecord;
-    return envelope.c orelse return error.CorruptRecord;
+    return (try provenRecord(line.unparsed())).c;
 }
 
 /// Keep the active segment zero-filled `Options.preallocate_bytes` ahead of

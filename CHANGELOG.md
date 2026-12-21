@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- An open removes older segments only when the files prove a compaction replaced them: the segment after them holds nothing but its header line, or is a rewrite that ends in the same record, checksum and all. Anything else where two segments meet is damage and is refused, `BrokenChain` for a root that does not link and `ChecksumMismatch` for a last record that does not match its checksum, with every file left as it was.
+
 ## [0.11.1] - 2026-12-20
 
 ### Changed

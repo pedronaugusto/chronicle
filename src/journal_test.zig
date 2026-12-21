@@ -4064,6 +4064,105 @@ test "an interrupted empty compaction drops the old prefix marker" {
     try expect.equal(Records.fromRaw(1), try reopened.verify(io));
 }
 
+/// Change the last digit of the number `bytes` holds at `at` to another: the
+/// same length and the same shape, and another value.
+fn changeNumber(bytes: []u8, at: usize) void {
+    var end = at;
+    while (end < bytes.len and std.ascii.isDigit(bytes[end])) end += 1;
+    const digit = &bytes[end - 1];
+    digit.* = if (digit.* == '0') '1' else digit.* - 1;
+}
+
+/// Every way of opening the journal in `ws` answers `want`, and leaves the
+/// segments `bases` names as they are.
+fn expectRefusedWhole(ws: *Workspace, bases: []const u64, tail_records: usize, want: anyerror) !void {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const before = try arena.allocator().alloc([]const u8, bases.len);
+    for (bases, before) |base, *bytes| bytes.* = try ws.read(try ws.segment(base));
+    for ([_]chronicle.Access{ .read, .write }) |access| for ([_]chronicle.OnTruncated{ .fail, .drop }) |on_truncated| {
+        var options = small(2, tail_records);
+        options.access = access;
+        options.on_truncated = on_truncated;
+        try expect.failure(want, Journal.open(testing.allocator, io, ws.path, options));
+        for (bases, before) |base, bytes| try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(base)));
+    };
+}
+
+test "a changed checksum or root where two segments meet is refused, and no segment goes" {
+    const io = testing.io;
+    const Place = enum { last_checksum, next_root };
+    for ([_]Place{ .last_checksum, .next_root }) |place| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1));
+            defer journal.deinit(io);
+            for (1..7) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+        }
+
+        // One digit, where the segment before the newest ends or where the
+        // newest says what it follows. No length changed, so each index still
+        // describes its segment.
+        const base: u64 = switch (place) {
+            .last_checksum => 3,
+            .next_root => 5,
+        };
+        const bytes = try ws.read(try ws.segment(base));
+        const at = switch (place) {
+            .last_checksum => std.mem.findLast(u8, bytes, ",\"c\":").? + ",\"c\":".len,
+            .next_root => std.mem.find(u8, bytes, "\"root\":").? + "\"root\":".len,
+        };
+        changeNumber(bytes, at);
+        try ws.write(try ws.segment(base), bytes);
+
+        try expectRefusedWhole(&ws, &.{ 1, 3, 5 }, 1, switch (place) {
+            .last_checksum => error.ChecksumMismatch,
+            .next_root => error.BrokenChain,
+        });
+    }
+}
+
+test "a sealed segment's last number is taken only from a line that matches its checksum" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1));
+        defer journal.deinit(io);
+        for (1..7) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+    }
+
+    // Record 2 says it is record 4, which is where the segment after it
+    // ends: the shape of a segment a compaction has replaced, on its numbers.
+    const bytes = try ws.read(try ws.segment(1));
+    bytes[std.mem.find(u8, bytes, "{\"seq\":2,").? + "{\"seq\":".len] = '4';
+    try ws.write(try ws.segment(1), bytes);
+    try ws.root.deleteFile(io, try ws.index(1));
+    try expectRefusedWhole(&ws, &.{ 1, 3, 5 }, 1, error.ChecksumMismatch);
+}
+
+test "a segment is replaced only by one that ends in the same record" {
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+
+    // The second starts inside the first and ends at the same number, as a
+    // compaction's rewrite does, and its records are others.
+    const removed = "{\"removed\":{\"id\":1}}";
+    try ws.writeRecords(1, 7, &.{
+        .{ .seq = 1, .ev = removed },
+        .{ .seq = 2, .ev = removed },
+        .{ .seq = 3, .ev = removed },
+        .{ .seq = 4, .ev = removed },
+    });
+    try ws.writeRecords(3, 8, &.{
+        .{ .seq = 3, .ev = removed },
+        .{ .seq = 4, .ev = removed },
+    });
+    try expectRefusedWhole(&ws, &.{ 1, 3 }, 1, error.DiscontinuousSeq);
+}
+
 test "a temporary file a crash left behind is ignored" {
     const io = testing.io;
     var ws = try Workspace.init("log");
@@ -6530,18 +6629,19 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
         }
         if (read_whole) {
             try expect.equal(Seq.fromRaw(seq), try journal.lastSeq(io));
+            // Nothing was compacted or dropped, so the log still begins at
+            // its first record, whatever the damage made the files look like.
+            try expect.equal(Seq.fromRaw(1), oldest);
             // A cut or a change at `offset` leaves every record that ends
             // before it as it was, and a log that reads cleanly reads them.
-            if (oldest == Seq.fromRaw(1)) {
-                var intact: u64 = damaged_base - 1;
-                var end = std.mem.findScalar(u8, original, '\n').? + 1;
-                while (intact < count and intact - (damaged_base - 1) < per_segment) {
-                    end += lines.items[intact].len + 1;
-                    if (end > offset) break;
-                    intact += 1;
-                }
-                try testing.expect(seq >= intact);
+            var intact: u64 = damaged_base - 1;
+            var end = std.mem.findScalar(u8, original, '\n').? + 1;
+            while (intact < count and intact - (damaged_base - 1) < per_segment) {
+                end += lines.items[intact].len + 1;
+                if (end > offset) break;
+                intact += 1;
             }
+            try testing.expect(seq >= intact);
         }
     }
     if (!read_whole) return;
