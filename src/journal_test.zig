@@ -1165,7 +1165,82 @@ test "reconcile hands a sink the record that survived a failed write" {
     try expect.equal(Records.fromRaw(3), try journal.verify(io));
 }
 
+test "a reconcile that runs out of memory is made again, and each sink has every record once" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var reached_end = false;
+    for (0..200) |offset| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        // No tail: what a sink missed is read from the disk.
+        const journal = try Journal.open(failing.allocator(), io, ws.path, .{ .sync = .never, .tail_records = .fromRaw(0) });
+        defer journal.deinit(io);
+        var fold: Sequenced = .{};
+        try journal.subscribe(io, fold.sink());
+        _ = try journal.append(io, .fromRaw(1), created(1, "one"));
+
+        // The record reaches the file and the answer saying so is lost.
+        try fio.setPlan(&.{.{
+            .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } },
+            .fault = .{ .fail_after = error.InputOutput },
+        }});
+        try expect.failure(error.WriteFailed, journal.append(io, .fromRaw(2), created(2, "two")));
+        try fio.setPlan(&.{});
+
+        failing.fail_index = failing.alloc_index + offset;
+        if (journal.reconcile(io)) |_| {
+            reached_end = true;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            failing.fail_index = std.math.maxInt(usize);
+            // Appends stay refused until the sinks have what was found.
+            try expect.failure(error.PersistenceFailed, journal.append(io, .fromRaw(3), created(3, "three")));
+            try expect.equal(Seq.fromRaw(2), try journal.reconcile(io));
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "three")));
+        try testing.expect(fold.ok);
+        try expect.equal(@as(u64, 3), fold.seen);
+        if (reached_end) break;
+    }
+    try testing.expect(reached_end);
+}
+
+test "a sink a reader subscribes is handed the records the reader knows, and refresh hands on the rest" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const writer = try Journal.open(testing.allocator, io, ws.path, small(100, 1));
+    defer writer.deinit(io);
+    try fill(io, writer, 1, 3, "before");
+    var options = small(100, 1);
+    options.access = .read;
+    const reader = try Journal.open(testing.allocator, io, ws.path, options);
+    defer reader.deinit(io);
+
+    // In the segment the reader has open, and past the newest it knows.
+    try fill(io, writer, 4, 6, "after");
+    var fold: Sequenced = .{};
+    try reader.subscribe(io, fold.sink());
+    try expect.equal(@as(u64, 3), fold.last);
+    try reader.refresh(io);
+    try testing.expect(fold.ok);
+    try expect.equal(@as(u64, 6), fold.seen);
+}
+
 test "refresh wakes a waiter and hands a read journal's sinks what arrived" {
+    try followsWriter(.refresh);
+}
+
+test "a reader's backup wakes a waiter and hands its sinks what arrived" {
+    try followsWriter(.backup);
+}
+
+/// A reader's waiter woken and its sinks handed what a writer appended, by
+/// the call that reads the files again.
+fn followsWriter(comptime by: enum { refresh, backup }) !void {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();
     const io = fio.io();
@@ -1194,8 +1269,11 @@ test "refresh wakes a waiter and hands a read journal's sinks what arrived" {
     try untilParked(io, fio, 1);
 
     _ = try writer.append(io, .fromRaw(1), created(1, "from the writer"));
-    try reader.refresh(io);
-    // Bounded: a waiter refresh did not wake would sleep until a nudge.
+    switch (by) {
+        .refresh => try reader.refresh(io),
+        .backup => _ = try reader.backup(io, try ws.beside("copy")),
+    }
+    // Bounded: a waiter not woken would sleep until a nudge.
     var waited: usize = 0;
     while (returned.load(.acquire) != .up and waited < 5000) : (waited += 1) {
         try io.sleep(.fromMilliseconds(1), .awake);
@@ -7387,6 +7465,8 @@ test "a refresh that runs out of memory leaves every tail record owned and count
         var failing: testing.FailingAllocator = .init(testing.allocator, .{});
         const reader = try Journal.open(failing.allocator(), io, ws.path, .{ .access = .read });
         defer reader.deinit(io);
+        var fold: Sequenced = .{};
+        try reader.subscribe(io, fold.sink());
         try fill(io, writer, 1, 20, "external");
         failing.fail_index = failing.alloc_index + offset;
         reader.refresh(io) catch |err| {
@@ -7407,6 +7487,9 @@ test "a refresh that runs out of memory leaves every tail record owned and count
             defer recovered.deinit();
             try testing.expect(recovered.complete());
             try expect.equal(@as(usize, 21), recovered.records().len);
+            // What the failed refresh found reached the sink with the next.
+            try testing.expect(fold.ok);
+            try expect.equal(@as(u64, 21), fold.seen);
             continue;
         };
         reached_end = true;

@@ -384,7 +384,7 @@ pub const Book = struct {
     heads: Heads,
     /// The version below which each truncated stream's records are not
     /// read. Owns its keys.
-    truncations: std.StringHashMapUnmanaged(StreamVersion) = .empty,
+    truncations: Truncations = .empty,
     /// Where a stream index is built before it is written.
     buf: std.ArrayList(u8) = .empty,
     /// Whether `placed` and `last` may not describe the active segment: a
@@ -401,8 +401,7 @@ pub const Book = struct {
         book.last.deinit(book.gpa);
         book.ids.deinit();
         book.heads.deinit();
-        book.clearTruncations();
-        book.truncations.deinit(book.gpa);
+        freeTruncations(book.gpa, &book.truncations);
         book.buf.deinit(book.gpa);
         book.* = undefined;
     }
@@ -451,14 +450,7 @@ pub const Book = struct {
     }
 
     pub fn setTruncation(book: *Book, id: []const u8, before: StreamVersion) Allocator.Error!void {
-        const slot = try book.truncations.getOrPut(book.gpa, id);
-        if (!slot.found_existing) {
-            slot.key_ptr.* = book.gpa.dupe(u8, id) catch |err| {
-                book.truncations.removeByPtr(slot.key_ptr);
-                return err;
-            };
-        }
-        slot.value_ptr.* = before;
+        return putTruncation(book.gpa, &book.truncations, id, before);
     }
 
     /// Stream `id`'s truncation point put back to `was`, what it was before
@@ -469,13 +461,30 @@ pub const Book = struct {
             book.gpa.free(removed.key);
         } else if (book.truncations.getPtr(id)) |point| point.* = was;
     }
-
-    pub fn clearTruncations(book: *Book) void {
-        var it = book.truncations.keyIterator();
-        while (it.next()) |key| book.gpa.free(key.*);
-        book.truncations.clearRetainingCapacity();
-    }
 };
+
+/// Each truncated stream's point, the version below which its records are
+/// not read, by the stream's id, which the map owns.
+pub const Truncations = std.StringHashMapUnmanaged(StreamVersion);
+
+/// Stream `id`'s point in `points` at `before`, wherever it was.
+pub fn putTruncation(gpa: Allocator, points: *Truncations, id: []const u8, before: StreamVersion) Allocator.Error!void {
+    const slot = try points.getOrPut(gpa, id);
+    if (!slot.found_existing) {
+        slot.key_ptr.* = gpa.dupe(u8, id) catch |err| {
+            points.removeByPtr(slot.key_ptr);
+            return err;
+        };
+    }
+    slot.value_ptr.* = before;
+}
+
+/// The points let go, with the ids they own.
+pub fn freeTruncations(gpa: Allocator, points: *Truncations) void {
+    var it = points.keyIterator();
+    while (it.next()) |key| gpa.free(key.*);
+    points.deinit(gpa);
+}
 
 //=========================================================================
 // Tests.

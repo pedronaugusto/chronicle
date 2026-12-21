@@ -220,6 +220,10 @@ pub fn Journal(comptime Event: type) type {
             /// The sequence number of the newest record, or zero. Read it with
             /// `lastSeq`, which takes the lock.
             seq: Seq,
+            /// The newest record every registered sink has been handed. At
+            /// `seq`, except after a read of the files that failed before it
+            /// had handed on what it found: the next one goes on from here.
+            delivered: Seq,
             /// The streams: the active segment's, the heads looked up, and
             /// where each truncated stream now starts.
             streams: streams.Book,
@@ -721,6 +725,7 @@ pub fn Journal(comptime Event: type) type {
                     .sinks = .empty,
                     .nudges = 0,
                     .seq = values.beginning,
+                    .delivered = values.beginning,
                     .streams = .init(gpa, options.stream_heads),
                     .indexes = .init(gpa, options),
                     .write_failed = false,
@@ -1010,6 +1015,7 @@ pub fn Journal(comptime Event: type) type {
             }
             // A batch of records nothing keeps still moved the sequence.
             s.seq = last;
+            s.delivered = last;
             self.wake(io);
             self.trimTail(s);
             return if (streamed) .{ .seq = last, .version = run.last } else last;
@@ -1028,13 +1034,10 @@ pub fn Journal(comptime Event: type) type {
             if (self.config.access == .read) return error.ReadOnly;
             if (!s.write_failed) return s.seq;
 
-            const previous = s.seq;
-            try s.log.reload(io);
-            s.indexes.reread(self.gpa);
-            s.clearTail();
-            try self.fillTail(s, io);
+            try self.readAgain(s, io);
+            // Last: appends go on only once every sink has the records before
+            // them.
             s.write_failed = false;
-            try self.caughtUp(s, io, previous);
             return s.seq;
         }
 
@@ -1894,14 +1897,26 @@ pub fn Journal(comptime Event: type) type {
             // bytes of a record and its flush.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
-            const previous = s.seq;
             // A reader has nothing to append by a view that did not get read.
             errdefer s.write_failed = s.write_failed or (self.config.access == .write and s.log.rearranging);
+            try self.readAgain(s, io);
+        }
+
+        /// The journal's view of its files taken again from the disk:
+        /// `refresh`, `reconcile` and a reader's `backup`. Whatever part of
+        /// it fails, one made again does the rest: a sink is handed each
+        /// record once, and a waiter is woken as soon as the newest record
+        /// moves.
+        fn readAgain(self: *Self, s: *State, io: Io) OpenError!void {
             try s.log.reload(io);
             s.indexes.reread(self.gpa);
             s.clearTail();
+            // A writer's points are the file's already. A reader's are read
+            // after the segments: a writer moves a point before it cuts what
+            // is below it, so a cut the segments show has its point here.
+            if (self.config.access == .read) try self.loadTruncations(s, io);
             try self.fillTail(s, io);
-            try self.caughtUp(s, io, previous);
+            try self.caughtUp(s, io);
         }
 
         pub fn segmentCount(self: *Self, io: Io) Io.Cancelable!usize {
@@ -2007,6 +2022,9 @@ pub fn Journal(comptime Event: type) type {
             // A fold restored to `cursor` needs the record after it. Zero
             // asks for whatever the log holds, which is no promise to miss.
             if (cursor != values.beginning and values.below(cursor, s.log.baseSeq())) return error.HistoryDropped;
+            // The sinks already here share one place in the sequence with
+            // the new ones from now on, so they are brought to it first.
+            try self.caughtUp(s, io);
             const before = s.sinks.items.len;
             try s.sinks.appendSlice(self.gpa, sinks);
             errdefer s.sinks.shrinkRetainingCapacity(before);
@@ -2015,35 +2033,46 @@ pub fn Journal(comptime Event: type) type {
             // finds, whatever the caller does with its own array.
             const registered = s.sinks.items[before..];
 
-            try self.deliver(s, io, registered, cursor);
+            var delivered = cursor;
+            try self.deliver(s, io, registered, &delivered);
         }
 
-        /// Hand `sinks` every record after `cursor` up to the newest: from
+        /// Hand `sinks` every record after `delivered` up to the newest: from
         /// the tail where it reaches back that far, from the disk where it
-        /// does not.
-        fn deliver(self: *Self, s: *State, io: Io, sinks: []const Sink, cursor: Seq) ReplayError!void {
-            if (sinks.len == 0 or !values.below(cursor, s.seq)) return;
-            var delivered = cursor;
-            if (!s.tailSince(cursor).complete) {
-                var walk: Replay = undefined;
-                try self.replayFrom(s, io, cursor, .{ .may_write = true }, &walk);
-                defer walk.deinit(io);
-                while (try walk.next(io)) |record| {
-                    for (sinks) |sink| sink.f(sink.ctx, record);
-                    delivered = record.seq;
+        /// does not. `delivered` moves with each record handed on, so after a
+        /// failure it says where to go on from. A log that does not hold
+        /// every record up to the newest is `error.DiscontinuousSeq`.
+        fn deliver(self: *Self, s: *State, io: Io, sinks: []const Sink, delivered: *Seq) ReplayError!void {
+            if (!values.below(delivered.*, s.seq)) return;
+            if (sinks.len != 0) {
+                if (!s.tailSince(delivered.*).complete) {
+                    var walk: Replay = undefined;
+                    try self.replayFrom(s, io, delivered.*, .{ .may_write = true }, &walk);
+                    defer walk.deinit(io);
+                    while (try walk.next(io)) |record| {
+                        // A reader's files may already hold records past the
+                        // newest it knows; they arrive with its next refresh.
+                        if (values.below(s.seq, record.seq)) break;
+                        for (sinks) |sink| sink.f(sink.ctx, record);
+                        delivered.* = record.seq;
+                    }
+                    // Past the records that are gone, too: removed ones the
+                    // walk stepped over, and those cut from the log's front.
+                    delivered.* = values.lesser(values.greater(walk.position().cursor, s.log.baseSeq()), s.seq);
+                }
+                const window = s.tailSince(delivered.*);
+                if (!window.complete) return error.DiscontinuousSeq;
+                for (window.records) |owned| {
+                    for (sinks) |sink| sink.f(sink.ctx, owned.record);
                 }
             }
-            for (s.tailSince(delivered).records) |owned| {
-                for (sinks) |sink| sink.f(sink.ctx, owned.record);
-            }
+            delivered.* = s.seq;
         }
 
-        /// After the files were read again: wake every `waitPast` if the
-        /// newest record moved, and hand the sinks the records that arrived
-        /// after `previous`, so a fold misses none of them.
-        fn caughtUp(self: *Self, s: *State, io: Io, previous: Seq) ReplayError!void {
-            if (s.seq != previous) self.wake(io);
-            try self.deliver(s, io, s.sinks.items, previous);
+        /// Hand the registered sinks the records found in the files that they
+        /// have not had, so a fold misses none of them.
+        fn caughtUp(self: *Self, s: *State, io: Io) ReplayError!void {
+            try self.deliver(s, io, s.sinks.items, &s.delivered);
         }
 
         pub fn unsubscribe(self: *Self, io: Io, sink: Sink) Io.Cancelable!bool {
@@ -2424,10 +2453,7 @@ pub fn Journal(comptime Event: type) type {
                 // A reader's segment inventory is a snapshot from its last
                 // open or refresh. Backup begins with a current directory
                 // view so rotations completed before this call are included.
-                try s.log.reload(io);
-                s.indexes.reread(self.gpa);
-                s.clearTail();
-                try self.fillTail(s, io);
+                try self.readAgain(s, io);
             }
             return s.log.backup(io, dest);
         }
@@ -2633,6 +2659,8 @@ pub fn Journal(comptime Event: type) type {
         /// because the disk must never hold a record memory does not.
         fn publish(self: *Self, s: *State, item: Built) bool {
             s.seq = item.seq;
+            // Every sink is handed it below, and nothing there can fail.
+            s.delivered = item.seq;
             if (!self.keepsRecords(s)) return false;
             const record = item.record.?;
             s.tail.appendAssumeCapacity(.{ .record = record, .arena = item.arena.? });
@@ -2643,7 +2671,16 @@ pub fn Journal(comptime Event: type) type {
         /// Read the newest records back into the tail, and check that they say
         /// what the segment names say.
         fn fillTail(self: *Self, s: *State, io: Io) OpenError!void {
-            s.seq = s.log.lastSeq();
+            const newest = s.log.lastSeq();
+            if (newest != s.seq) {
+                s.seq = newest;
+                // The numbers a truncation frees are handed out again, and a
+                // record that takes one is new to every sink.
+                s.delivered = values.lesser(s.delivered, newest);
+                // Here, where the number moves: a waiter is owed the wake
+                // whatever becomes of the tail.
+                self.wake(io);
+            }
             var rebuilt: Tail = .{};
             errdefer rebuilt.deinit(self.gpa);
             const from = values.back(s.seq, self.config.tail_records) orelse s.log.baseSeq();
@@ -3307,13 +3344,16 @@ pub fn Journal(comptime Event: type) type {
             return true;
         }
 
-        /// Each truncated stream's point, from the file that keeps them.
+        /// Each truncated stream's point, from the file that keeps them. The
+        /// book's are replaced once the file has been read whole.
         fn loadTruncations(self: *Self, s: *State, io: Io) OpenError!void {
-            s.streams.clearTruncations();
+            var points: streams.Truncations = .empty;
+            defer streams.freeTruncations(self.gpa, &points);
             // As long as the streams truncated are many: the journal's own
             // file, held whole in memory once read, as the book holds it.
             const bytes = aegis.own.readFile(io, s.log.dir.borrow().*, truncations_name, self.gpa, values.furthest) catch |err| switch (err) {
-                error.FileNotFound => return,
+                // No stream has been truncated.
+                error.FileNotFound => return std.mem.swap(streams.Truncations, &s.streams.truncations, &points),
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => return error.CorruptRecord,
@@ -3323,8 +3363,9 @@ pub fn Journal(comptime Event: type) type {
             while (lines.next()) |line| {
                 if (line.len == 0) continue;
                 const point = parseTruncation(line) orelse return error.CorruptRecord;
-                try s.streams.setTruncation(point.id, point.before);
+                try streams.putTruncation(self.gpa, &points, point.id, point.before);
             }
+            std.mem.swap(streams.Truncations, &s.streams.truncations, &points);
         }
 
         const Truncation = struct { id: []const u8, before: StreamVersion };

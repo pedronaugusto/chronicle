@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A log that ends inside an `.atomic` batch, at a line that reads as a record and does not match its checksum, opens without the batch, where the open panicked.
 - `compact` and `dropSegmentsBefore` that cannot write the `truncations` file leave the streams' truncation points as they were, in memory as in the file: the records are still read, and the next cut writes the points before it removes anything, so a stream's version never goes back.
 - The position of a read by key (`readIndexed`, `readRange`) that failed on a record stays before it, in a segment read whole for want of an index as in one read through it: a read begun again from there gives that record.
+- A `refresh` or `reconcile` that fails part way loses nothing: the journal keeps how far its sinks have been handed records, so the next one hands each sink every record found since, once and in order, and a `waitPast` returns as soon as the newest record moves. A `reconcile` that fails leaves appends refused until one succeeds.
+- A reader's `backup` hands its sinks the records it finds and wakes its waiters, as `refresh` does.
+- `refresh`, and a reader's `backup`, read the streams' truncation points again, so a reader sees what the writer has truncated and a stream cut whole keeps its version there too.
+- A sink subscribed to a reader is handed the records the reader knows; one the writer has appended since arrives with the next `refresh`, once. A subscription the files cannot carry to the newest record is `error.DiscontinuousSeq`, where the sink was registered short of it.
 
 ## [0.11.1] - 2026-12-20
 

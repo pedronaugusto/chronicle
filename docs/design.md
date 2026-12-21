@@ -166,7 +166,8 @@ the point in memory is put back as it was, which allocates nothing. `compact` an
 `dropSegmentsBefore` raise the point of every stream whose records they drop to
 just past the newest dropped, before dropping them, and put every point back when
 the file cannot be written: a stream's version is the newest of its records or its
-point, so it never goes back.
+point, so it never goes back. A reader reads the file again whenever it reads the
+segments again, after them, so a cut its segments show has its point there.
 
 **Stubs.** `compact` rewrites each sealed segment holding a record below its
 stream's point (the active segment is sealed first) through airlock's

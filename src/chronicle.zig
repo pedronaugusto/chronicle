@@ -832,7 +832,8 @@ pub fn Journal(comptime Event: type) type {
         /// its new segment was in place is finished by this; a `truncateAfter`
         /// that stopped is asked for again after it. A record that survived is
         /// handed to every subscribed sink and wakes every `waitPast`, as
-        /// an append would have.
+        /// an append would have. A call that fails leaves the latch, and the
+        /// next goes on from where it stopped.
         pub fn reconcile(self: *Self, io: Io) ReconcileError!Seq {
             return State.reconcile(self.inner(), io);
         }
@@ -1145,7 +1146,8 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// Read the directory again: pick up segments another process has
-        /// added, and rebuild the tail from what is there now.
+        /// added and the streams it has truncated, and rebuild the tail from
+        /// what is there now.
         ///
         /// This is how a `.read` journal tails a writer in another process. A
         /// `Replay` already reads to the end of every segment it knows about,
@@ -1155,7 +1157,8 @@ pub fn Journal(comptime Event: type) type {
         /// Records it finds after the newest one this journal knew are
         /// handed to every subscribed sink, and a `waitPast` they move past
         /// returns: a `.read` journal's folds and waiters follow the writer
-        /// through `refresh` the way a writer's follow its appends.
+        /// through `refresh` the way a writer's follow its appends. After one
+        /// that failed, the next hands on whatever the sinks have not had.
         ///
         /// Safe to call from any task or thread.
         pub fn refresh(self: *Self, io: Io) OpenError!void {
@@ -1423,7 +1426,9 @@ pub fn Journal(comptime Event: type) type {
         /// record boundary however far the writer had got; records appended
         /// while it runs may or may not be in it. What a reader cannot survive
         /// is the writer unlinking a segment mid-copy, which comes back as an
-        /// error rather than as a copy with a hole in it: take it again.
+        /// error rather than as a copy with a hole in it: take it again. A
+        /// reader's backup reads the directory again first, as `refresh`
+        /// does, sinks and waiters with it.
         ///
         /// The lock is not copied, and neither are the cursor files of named
         /// readers: those belong to the readers of *this* directory.

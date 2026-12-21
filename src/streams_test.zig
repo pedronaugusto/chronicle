@@ -449,6 +449,33 @@ test "a cut whose truncation points cannot be written removes nothing, and the n
     }
 }
 
+test "a reader's refresh reads the streams' truncation points again" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    const options: Journal.Options = .{ .max_segment_records = .fromRaw(2) };
+    const writer = try Journal.open(testing.allocator, io, place.path, options);
+    defer writer.deinit(io);
+    for (1..7) |i| _ = try writer.appendTo(io, stream("p"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+    _ = try writer.append(io, .fromRaw(7), deposit(7));
+    var reading = options;
+    reading.access = .read;
+    const reader = try Journal.open(testing.allocator, io, place.path, reading);
+    defer reader.deinit(io);
+
+    try writer.truncateStreamBefore(io, stream("p"), .fromRaw(3));
+    try reader.refresh(io);
+    var buf: [8]u32 = undefined;
+    try expect.failure(error.StreamCompacted, reader.readStream(io, stream("p"), .fromRaw(1)));
+    try expect.equalSlices(u32, &.{ 3, 4, 5, 6 }, try amounts(reader, "p", chronicle.no_version, &buf));
+
+    // Every record of the stream gone: it stands at the version it had.
+    try writer.compact(io, .fromRaw(6));
+    try reader.refresh(io);
+    try expect.equal(StreamVersion.fromRaw(6), try reader.streamVersion(io, stream("p")));
+    try expect.failure(error.StreamCompacted, reader.readStream(io, stream("p"), .fromRaw(1)));
+}
+
 test "a backup carries the streams' truncation points" {
     const io = testing.io;
     var place = try Place.init();
