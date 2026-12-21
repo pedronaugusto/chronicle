@@ -571,7 +571,8 @@ pub fn Journal(comptime Event: type) type {
         /// The sequence number continues from the last record, so a restart
         /// never reuses a number. A final record the previous writer did not
         /// finish -- one with no newline, or one whose newline reached the
-        /// disk without all of its bytes -- is handled per
+        /// disk without all of its bytes, or a final atomic batch with such a
+        /// record in it, which goes whole -- is handled per
         /// `Options.on_truncated`; with the default it is dropped, the
         /// segment is shortened to the last whole record, and
         /// the byte count is reported by `status(io).dropped_bytes`, so the next `append` writes
@@ -702,9 +703,10 @@ pub fn Journal(comptime Event: type) type {
         ///   batch of more than one names the batch's first and last sequence
         ///   numbers (`"bf"` and `"bl"`, before `"ev"`), the batch is kept in
         ///   one segment, past `Options.max_segment_bytes` if it has to be,
-        ///   and an open that finds the log ending inside a batch drops the
-        ///   batch whole, as it drops a torn line: `Options.on_truncated`
-        ///   says whether it may. A reader beside the writer reads a batch
+        ///   and an open that finds the log ending inside a batch, or with one
+        ///   that has a torn line anywhere in it, drops the batch whole, as
+        ///   it drops a torn line: `Options.on_truncated` says whether it
+        ///   may. A reader beside the writer reads a batch
         ///   only once its last record is there, and a replay checks that
         ///   every batch it walks is whole. Old journals, and records written
         ///   by `.group`, have no batch members and read as they always did.

@@ -8444,6 +8444,100 @@ test "a log cut anywhere inside an atomic batch opens without any of it" {
     try expect.equal(Seq.fromRaw(5), try whole.lastSeq(io));
 }
 
+/// A journal of two records and an atomic batch of twelve long ones, record
+/// 15 after it when `followed`, and where in its one segment the batch lies.
+fn longBatchedLog(ws: *Workspace, followed: bool) !struct { bytes: []u8, from: usize, to: usize } {
+    const io = testing.io;
+    const long: [200]u8 = @splat('n');
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(1), created(1, "one"));
+        _ = try journal.append(io, .fromRaw(2), created(2, "two"));
+        var batch: [12]Journal.Entry = undefined;
+        for (&batch, 3..) |*entry, i| entry.* = .{ .at = .fromRaw(@intCast(i)), .event = created(@intCast(i), &long) };
+        _ = try journal.appendAll(io, &batch, .atomic);
+        if (followed) _ = try journal.append(io, .fromRaw(15), created(15, "after"));
+    }
+    const bytes = try ws.read(try ws.segment(1));
+    const from = std.mem.find(u8, bytes, "{\"seq\":3,").?;
+    const to = std.mem.find(u8, bytes, "{\"seq\":15,") orelse bytes.len;
+    return .{ .bytes = bytes, .from = from, .to = to };
+}
+
+test "an atomic batch with any of its sectors missing opens without any of it" {
+    const io = testing.io;
+    const sector = 512;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const log = try longBatchedLog(&ws, false);
+
+    // A power cut before the batch's sync keeps what it keeps: here all of it
+    // but one sector, whole records on both sides of the hole.
+    var at = log.from - log.from % sector;
+    while (at < log.to) : (at += sector) {
+        var each = try Workspace.init("hole");
+        defer each.deinit();
+        const holed = try each.arena.allocator().dupe(u8, log.bytes);
+        const end = @min(at + sector, log.to);
+        @memset(holed[@max(at, log.from)..end], 0);
+        try each.write(try each.segment(1), holed);
+
+        // Told to drop nothing, a writer names what it met and leaves it.
+        try expect.failure(
+            if (end == log.to) error.TruncatedRecord else error.CorruptRecord,
+            Journal.open(testing.allocator, io, each.path, .{ .on_truncated = .fail }),
+        );
+        try testing.expectEqualSlices(u8, holed, try each.read(try each.segment(1)));
+        {
+            const journal = try Journal.open(testing.allocator, io, each.path, .{});
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+            // The zeros of a hole at the end were never written.
+            if (end != log.to) try expect.equal(Bytes.fromRaw(log.to - log.from), (try journal.status(io)).dropped_bytes);
+            try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(9), created(9, "after")));
+        }
+        const reopened = try Journal.open(testing.allocator, io, each.path, .{ .on_truncated = .fail, .verify = .full });
+        defer reopened.deinit(io);
+        try expect.equal(Records.fromRaw(3), try reopened.verify(io));
+    }
+}
+
+test "an atomic batch with a hole in it and a record after it is refused, not dropped" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const log = try longBatchedLog(&ws, true);
+    // The record after the batch says the batch was there: this is damage.
+    const middle = log.from + (log.to - log.from) / 2;
+    @memset(log.bytes[middle..][0..512], 0);
+    try ws.write(try ws.segment(1), log.bytes);
+    for ([_]chronicle.OnTruncated{ .fail, .drop }) |on_truncated| {
+        try ws.root.deleteFile(io, try ws.index(1));
+        try expect.failure(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = on_truncated }));
+        try testing.expectEqualSlices(u8, log.bytes, try ws.read(try ws.segment(1)));
+        try ws.write(try ws.index(1), "");
+    }
+}
+
+test "an atomic batch that ends in a line not whole goes with that line" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const log = try batchedLog(&ws, .atomic);
+    // Record 4 reads as a record and is not the one written, and record 5 is
+    // not there at all.
+    const cut = std.mem.find(u8, log.bytes, "{\"seq\":5,").?;
+    log.bytes[std.mem.find(u8, log.bytes, "four").?] = 'F';
+    try ws.write(try ws.segment(1), log.bytes[0..cut]);
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+    try expect.equal(Bytes.fromRaw(cut - log.from), (try journal.status(io)).dropped_bytes);
+    try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(9), created(9, "after")));
+    try expect.equal(Records.fromRaw(3), try journal.verify(io));
+}
+
 test "a group batch cut inside keeps the prefix that reached the file" {
     const io = testing.io;
     var ws = try Workspace.init("log");

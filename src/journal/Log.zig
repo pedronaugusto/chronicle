@@ -155,7 +155,9 @@ fn parseSegmentHeader(_: void, line: []const u8) error{UnsupportedFormat}!Segmen
 /// a line with no newline, or -- after a power cut, which need not keep a
 /// file's pages in order -- a final line whose newline reached the disk and
 /// whose bytes did not all follow it: it holds the zeros of space never
-/// written, or reads as a record whose checksum does not match.
+/// written, or reads as a record whose checksum does not match. An atomic
+/// batch is committed by one sync, so a line like that anywhere in the batch
+/// the log ends with is the batch not finished, though whole records follow it.
 pub const OnTruncated = enum {
     /// Leave the file exactly as found and refuse it: `error.TruncatedRecord`
     /// for a line with no newline, and the error reading the record gives
@@ -165,7 +167,8 @@ pub const OnTruncated = enum {
     fail,
     /// Drop the unfinished bytes and shorten the segment to the last whole
     /// record, so the next append is well formed. Only the final record of
-    /// the newest segment is ever dropped; damage anywhere else is refused.
+    /// the newest segment is ever dropped, or the final atomic batch, whole;
+    /// damage anywhere else is refused.
     /// A newest segment whose own first line was not finished holds no
     /// record, and goes whole.
     drop,
@@ -1687,10 +1690,37 @@ const Scanned = struct {
     /// Where the last complete line starts, when it is a record that is not
     /// whole (`torn`). The newline after it reached the disk and some of
     /// the bytes before it did not, which a power cut can leave, since the
-    /// pages of a file need not reach the disk in order.
+    /// pages of a file need not reach the disk in order. When the last lines
+    /// are whole and of an atomic batch with such a line in it, where that
+    /// batch starts: its records reached the disk by one sync or not at all.
     torn_final: ?Bytes = null,
 
     const BeforeBatch = struct { lines: Records, complete_bytes: Bytes, chain: u32 };
+
+    /// The atomic batch the whole records seen last are in: where its first
+    /// line starts, and whether a line of it is torn.
+    const Run = struct { batch: envelopes.Batch, start: Bytes, torn: bool };
+
+    /// The first torn line no whole record has followed yet, and the record
+    /// that belongs there. The newlines of the ones after it may be missing
+    /// too, so how many records it stands for is not known.
+    const Gap = struct { seq: Seq, start: Bytes };
+
+    /// The run once the whole record `fields`, whose line starts at `start`,
+    /// is read behind `run` and `gap`. Null for a record in no batch, and for
+    /// one whose batch did not start with the run or the gap: what is torn
+    /// there is not that batch's alone.
+    fn runAt(run: ?Run, gap: ?Gap, fields: envelopes.Fields, start: Bytes) ?Run {
+        const batch = fields.batchOf() orelse return null;
+        const found = fields.stamp() orelse return null;
+        if (run) |r| if (r.batch.first == batch.first and r.batch.last == batch.last) {
+            return .{ .batch = batch, .start = r.start, .torn = r.torn or gap != null };
+        };
+        if (found.seq == batch.first) return .{ .batch = batch, .start = start, .torn = false };
+        const missing = gap orelse return null;
+        if (missing.seq != batch.first) return null;
+        return .{ .batch = batch, .start = missing.start, .torn = true };
+    }
 
     /// The active segment as far as its last whole batch: an open batch is
     /// counted with the torn line after it, in `partial_bytes`, and the
@@ -1703,6 +1733,10 @@ const Scanned = struct {
         cut.complete_bytes = before.complete_bytes;
         cut.chain = before.chain;
         cut.partial_bytes = values.plus(cut.partial_bytes, values.minus(scanned.complete_bytes, before.complete_bytes));
+        // A torn line of the open batch goes with the batch.
+        if (cut.torn_final) |start| if (values.below(before.complete_bytes, start)) {
+            cut.torn_final = before.complete_bytes;
+        };
         return cut;
     }
 };
@@ -1762,6 +1796,8 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, index: ?*IndexSink) OpenErr
     // The atomic batch the records seen last are in, and what the segment
     // was before it: the end of the segment if the batch never closes.
     var batch: ?struct { last: Seq, before: Scanned.BeforeBatch } = null;
+    var run: ?Scanned.Run = null;
+    var gap: ?Scanned.Gap = null;
     while (true) {
         // A segment read through a buffer reads the file once a buffer:
         // a cancel is taken at each line, not only at those reads.
@@ -1820,8 +1856,19 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, index: ?*IndexSink) OpenErr
                 const seq = values.advance(segment.base_seq, scanned.lines) catch return error.CorruptRecord;
                 try sink.record(seq, start, at orelse .fromRaw(0));
             }
+            if (torn(text, fields)) {
+                const seq = values.advance(segment.base_seq, scanned.lines) catch return error.CorruptRecord;
+                if (gap == null) gap = .{ .seq = seq, .start = start };
+                scanned.torn_final = start;
+            } else {
+                run = if (fields) |members| Scanned.runAt(run, gap, members, start) else null;
+                gap = null;
+                scanned.torn_final = null;
+                if (run) |r| if (r.torn) {
+                    scanned.torn_final = r.start;
+                };
+            }
             scanned.lines = values.plus(scanned.lines, .fromRaw(1));
-            scanned.torn_final = if (torn(text, fields)) start else null;
         }
         scanned.complete_bytes = end;
     }
@@ -2936,8 +2983,9 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
 
     if (scanned.torn_final) |start| if (log.options.on_truncated == .drop) {
         // A final record whose newline reached the disk and whose bytes did
-        // not all follow it: torn like one with no newline, and cut the same
-        // way. The segment, as it then is, is read again.
+        // not all follow it, or a final atomic batch with a line like that in
+        // it: torn like one with no newline, and cut the same way. The
+        // segment, as it then is, is read again.
         const dropped = values.plus(values.minus(scanned.complete_bytes, start), scanned.partial_bytes);
         try file.setLength(io, start.raw());
         if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);

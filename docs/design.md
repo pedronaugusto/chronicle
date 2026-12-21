@@ -110,6 +110,13 @@ reads as a record and does not match its checksum is `ChecksumMismatch`. A final
 line holding zeros (space a writer reserved and never filled) is torn, whatever
 else it holds.
 
+Pages written before a sync need not reach the disk in order, so a power cut inside
+an atomic batch can leave a hole with whole records after it. Each of those names the
+batch, the batch has one sync, and nothing after it says that sync returned: a torn
+line in the batch the log ends with makes the whole batch unfinished, and an open
+drops it from its first record. A record after the batch says the sync did return, and
+the hole is damage.
+
 Where two segments meet decides whether older ones go, so nothing is removed on
 a number alone. The last line of a sealed segment is checked against its checksum
 before its `seq` or `c` is taken. A segment whose root does not link to the one

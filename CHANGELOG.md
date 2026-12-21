@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A new segment whose first line did not reach the disk, wholly or at all, is a rotation that did not happen, whether its file is empty, cut inside that line or all zeros: a writer's open drops it and goes on after the last record of the segment before it, a reader's open reads up to there, and `.on_truncated = .fail` answers `TruncatedRecord`, as for a journal's only segment. They were refused with `UnsupportedFormat` when an older segment existed.
 - A `compact`, `truncateAfter` or writer's `refresh` that stops part-way latches the journal as a failed append does: `status` says `persistence_failed`, appends answer `PersistenceFailed`, `dropSegmentsBefore`, `snapshot` and `backup` answer `WriteFailed`, and `reconcile` reads the files again and goes on. `finish` answers `WriteFailed` when there is no segment open to finish, where it reported success.
 - A `dropSegmentsBefore` that fails after removing a segment leaves the journal without that segment rather than looking for its file, and the removal is synced before another segment goes.
+- An `.atomic` batch a power cut left with a hole in it, whole records on both sides, is dropped whole by a writer's open as one cut short is, under the same `Options.on_truncated`. It was refused as damage. With a record after the batch it still is.
+- A log that ends inside an `.atomic` batch, at a line that reads as a record and does not match its checksum, opens without the batch, where the open panicked.
 
 ## [0.11.1] - 2026-12-20
 

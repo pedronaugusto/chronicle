@@ -114,7 +114,8 @@ before renaming each over its name.
 
 Opening repairs an unfinished final record by default: a line with no newline, or one
 whose newline reached the disk without all of its bytes, as a power cut can leave it.
-`.on_truncated = .fail` refuses either. Damage before the final record is always refused.
+A final `.atomic` batch with a line like that anywhere in it is dropped whole.
+`.on_truncated = .fail` refuses either. Damage before that is always refused.
 Quick verification checks the active segment and older segment headers; full
 verification checks the history. Failed persistence blocks later appends until
 `reconcile` determines whether the attempted write survived. Schema versions newer than
