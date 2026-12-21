@@ -380,6 +380,53 @@ const Plain = union(enum) {
     closed: struct { account: u64 },
 };
 
+/// A `migrate` hook that can be made to refuse the next record it is given.
+const Refusing = struct {
+    var next: bool = false;
+
+    fn migrate(arena: std.mem.Allocator, _: u32, event: chronicle.Raw) Journal.MigrateError!Event {
+        if (next) {
+            next = false;
+            return error.Unmigratable;
+        }
+        return event.parse(Event, arena, .{}, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unmigratable,
+        };
+    }
+};
+
+test "a read by key that could not read a record goes on from it, in a segment read whole too" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, .{ .sync = .never });
+        defer journal.deinit(io);
+        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = @intCast(i) } });
+    }
+    // The records were there when the journal opened, so their segment has no
+    // index in memory and is read whole.
+    const journal = try Journal.open(testing.allocator, io, place.path, .{ .sync = .never, .schema_version = 2, .migrate = Refusing.migrate });
+    defer journal.deinit(io);
+    const stopped = stopped: {
+        const walk = try journal.readIndexed(io, "account", 1, .after(.fromRaw(0)));
+        defer walk.deinit(io);
+        for (1..3) |seq| try expect.equal(chronicle.Seq.fromRaw(seq), (try walk.next(io)).?.seq);
+        Refusing.next = true;
+        try expect.failure(error.Unmigratable, walk.next(io));
+        break :stopped walk.position();
+    };
+    try expect.equal(chronicle.Seq.fromRaw(2), stopped.cursor);
+
+    const again = try journal.readIndexed(io, "account", 1, stopped);
+    defer again.deinit(io);
+    var got: std.ArrayList(u64) = .empty;
+    defer got.deinit(testing.allocator);
+    try readSeqs(again, io, .{ .account = 1 }, 10, &got);
+    try expect.equalSlices(u64, &.{ 3, 4 }, got.items);
+}
+
 test "indexes declared on a journal that holds records: reads are right before they are built, and buildIndexes builds them a segment a call" {
     const io = testing.io;
     const gpa = testing.allocator;

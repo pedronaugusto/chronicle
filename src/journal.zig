@@ -1441,11 +1441,18 @@ pub fn Journal(comptime Event: type) type {
                     const header = try line.parse({}, parseHeader);
                     if (values.below(by.through, header.seq)) break;
                     if (!values.below(by.after, header.seq)) continue;
-                    walk.last = walk.lastRead(header);
-                    by.after = header.seq;
-                    if (header.removed) continue;
+                    // Where the read stands moves past a stub, which holds
+                    // no event, and past a record once its event is read: one
+                    // that could not be is the next asked for.
+                    if (header.removed) {
+                        walk.last = walk.lastRead(header);
+                        by.after = header.seq;
+                        continue;
+                    }
                     _ = walk.arena.reset(.retain_capacity);
                     const record = try recordFrom(walk.decoder, walk.arena.allocator(), header, line.readForParse());
+                    walk.last = walk.lastRead(header);
+                    by.after = header.seq;
                     if (declared.holds(&record.event, by.index, &by.asked)) return record;
                 }
                 by.scanning = false;
