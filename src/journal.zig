@@ -2136,6 +2136,8 @@ pub fn Journal(comptime Event: type) type {
 
                 const file = try cursorName(self.gpa, tail.name);
                 defer self.gpa.free(file);
+                // A cursor past the newest record speaks for those there are.
+                try self.makeDurable(s, io, values.lesser(seq, s.seq));
                 try s.log.writeAtomic(io, file, document.written());
                 tail.committed = seq;
             }
@@ -2329,6 +2331,7 @@ pub fn Journal(comptime Event: type) type {
             // bytes of a record and its flush.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
+            if (self.config.access == .write and s.log.rearranging) return error.WriteFailed;
 
             const encoder = std.base64.standard.Encoder;
             const encoded_size = encoder.calcSize(state_bytes.len);
@@ -2353,8 +2356,31 @@ pub fn Journal(comptime Event: type) type {
                 else => unreachable,
             };
 
-            try s.log.syncBeforeSnapshot(io);
+            try self.makeDurable(s, io, s.seq);
             try s.log.writeSnapshot(io, document.written());
+        }
+
+        /// Make the records through `seq` durable, before a document that
+        /// says they have been read: a snapshot or a cursor that outlived
+        /// them would step over the records that take their numbers next. A
+        /// reader has no records of its own to sync, and does nothing.
+        ///
+        /// A sync that fails latches the journal, as an append's does, and
+        /// after a failure what is not known to be durable is
+        /// `error.Poisoned` until `reconcile`: another sync could come back
+        /// clean over a record that was lost.
+        fn makeDurable(self: *Self, s: *State, io: Io, seq: Seq) Log.SyncRecordsError!void {
+            if (self.config.access == .read) return;
+            // The newest record may be one a stopped change has already removed.
+            if (s.log.rearranging) return error.Poisoned;
+            if (s.log.isDurable(seq)) return;
+            if (s.write_failed) return error.Poisoned;
+            // A sync, once begun, runs to its end: a cancel is no failure of
+            // the disk's.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            errdefer s.write_failed = true;
+            try s.log.syncThrough(io, seq);
         }
 
         pub fn dropSegmentsBefore(self: *Self, io: Io, seq: Seq) DropError!u64 {

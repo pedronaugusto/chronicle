@@ -1332,7 +1332,9 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// The replacement is written to a neighbouring temporary file under a
         /// name drawn at random, made durable, and then renamed over the
-        /// destination, so a reader never sees a half-written snapshot. A snapshot is only ever an
+        /// destination, so a reader never sees a half-written snapshot. The
+        /// records it covers are made durable first, whatever `Options.sync`
+        /// asks of appends. A snapshot is only ever an
         /// optimisation: deleting it costs replay time and nothing else.
         ///
         /// Safe to call from any task or thread.
@@ -1469,7 +1471,8 @@ pub fn Journal(comptime Event: type) type {
         /// Nothing advances the cursor for you. `replay` reads from where it
         /// is, and `commit` is what moves it — after the records have been
         /// handled, so that a crash in between replays them again rather than
-        /// losing them. It may move backwards, which is how a reader is asked
+        /// losing them. On a writer it makes them durable first, where an
+        /// append has not. It may move backwards, which is how a reader is asked
         /// to do a stretch of history over.
         pub const Tailer = facade.TailerOwner(State, Replay);
     };

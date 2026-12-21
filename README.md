@@ -102,7 +102,8 @@ on macOS, `fsync` on Linux and `NtFlushBuffersFile` on Windows, with the data-on
 (`fdatasync`, `NtFlushBuffersFileEx(DATA_SYNC_ONLY)` on NTFS) for writes into reserved
 space. A filesystem that declines the call gets the strongest one it takes, and
 `status().flushed` says what the records reached (`chronicle.flush` where nothing
-declined). A new journal's directory, a new segment, a compaction, a snapshot and a
+declined). Before a snapshot or a writer's named cursor is published, the records it
+covers are made durable, under every policy. A new journal's directory, a new segment, a compaction, a snapshot and a
 cursor are each made durable under their name, the directory included, on every
 platform: Windows flushes the directory too. Segments are removed one at a time, each
 removal durable before the next, so a crash never leaves a hole in the log. A snapshot, a cursor and a compacted segment are written under a

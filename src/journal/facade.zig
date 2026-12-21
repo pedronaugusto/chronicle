@@ -121,7 +121,17 @@ pub fn TailerOwner(comptime State: type, comptime ReplayType: type) type {
         ///
         /// The file is written beside the log and renamed into place, so a
         /// crash leaves either the whole old cursor or the whole new one —
-        /// never a number that was never reached.
+        /// never a number that was never reached. A writer first makes the
+        /// records through `seq` durable, whatever `Options.sync` asks of
+        /// appends, with one sync where any of them is not: a cursor on the
+        /// disk never speaks for records a crash can take. A failure of that
+        /// sync latches the journal as an append's does, and until
+        /// `reconcile` a commit past the durable records is `error.Poisoned`.
+        ///
+        /// A `.read` journal cannot vouch for another process's records:
+        /// beside a writer that does not sync each one before it is read
+        /// (`appendDeferred`, `.on_segment`, `.never`), commit there only
+        /// what the writer has made durable.
         ///
         /// Safe to call from any task or thread.
         pub fn commit(tail: *Self, io: Io, seq: Seq) State.TailerError!void {

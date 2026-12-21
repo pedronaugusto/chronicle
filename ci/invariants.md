@@ -41,6 +41,9 @@
 - Snapshot and cursor documents carry `document_format`. Cursor names exclude
   path separators and reserved journal filenames. Snapshots cannot get ahead of
   the journal sequence. Tailer cursor updates are explicit and may move backwards.
+- A writer publishes a snapshot or a cursor only once the records it covers are
+  durable (`Log.syncThrough`), under every sync policy; `Log.durable` is the newest
+  record known to be.
 - The allocating encoding writer installs only its own vtable, and records
   allocation failures without confusing them with a stringify hook's refusal.
 - Best-effort destruction and failed-operation rollback release resources even

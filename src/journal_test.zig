@@ -1445,6 +1445,88 @@ test "a sync that fails on an append latches the journal, and nothing is synced 
     try expect.equal(before + 1, hooked.syncs());
 }
 
+test "a cursor waits for the records it covers to be durable, and for no others" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+    defer journal.deinit(hooked.io());
+    const reader = try journal.tailer(hooked.io(), "reports");
+    defer reader.deinit();
+    _ = try journal.append(hooked.io(), .fromRaw(1), created(1, "durable"));
+
+    // Durable already: the syncs are the cursor file's own.
+    var before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(1));
+    const own = hooked.syncs() - before;
+
+    _ = try journal.appendDeferred(hooked.io(), .fromRaw(2), created(2, "deferred"));
+    before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(1));
+    try expect.equal(before + own, hooked.syncs());
+    before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(2));
+    try expect.equal(before + own + 1, hooked.syncs());
+    before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(2));
+    try expect.equal(before + own, hooked.syncs());
+}
+
+test "a cursor whose records cannot be synced stays where it was, until reconcile" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+    defer journal.deinit(hooked.io());
+    const reader = try journal.tailer(hooked.io(), "reports");
+    defer reader.deinit();
+    _ = try journal.append(hooked.io(), .fromRaw(1), created(1, "durable"));
+    _ = try journal.appendDeferred(hooked.io(), .fromRaw(2), created(2, "deferred"));
+
+    const failed = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
+    hooked.setPlan(&failed);
+    try expect.failure(error.InputOutput, reader.commit(hooked.io(), .fromRaw(2)));
+    hooked.setPlan(&.{});
+    try expect.equal(Seq.fromRaw(0), try reader.cursor(hooked.io()));
+    try testing.expect((try journal.status(hooked.io())).persistence_failed);
+    // A second sync could come back clean over a lost record: there is none.
+    try expect.failure(error.Poisoned, reader.commit(hooked.io(), .fromRaw(2)));
+    try reader.commit(hooked.io(), .fromRaw(1));
+
+    try expect.equal(Seq.fromRaw(2), try journal.reconcile(hooked.io()));
+    try reader.commit(hooked.io(), .fromRaw(2));
+    try expect.equal(Seq.fromRaw(2), try reader.cursor(hooked.io()));
+}
+
+test "a cursor syncs the segments a journal that never syncs has sealed" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, small(2, 1024));
+    defer journal.deinit(hooked.io());
+    const reader = try journal.tailer(hooked.io(), "reports");
+    defer reader.deinit();
+    var before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(0));
+    const own = hooked.syncs() - before;
+
+    for (1..6) |seq| _ = try journal.append(hooked.io(), .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+    before = hooked.syncs();
+    try reader.commit(hooked.io(), .fromRaw(5));
+    // Two sealed segments, their names and the active one.
+    try testing.expect(hooked.syncs() - before >= own + 4);
+    // And a snapshot of the same records syncs none of them again.
+    before = hooked.syncs();
+    try journal.snapshot(hooked.io(), "state");
+    try expect.equal(before + own, hooked.syncs());
+}
+
 test "a cache's file is renamed into place whole, with no sync" {
     const io = testing.io;
     var ws = try Workspace.init("log");

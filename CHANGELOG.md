@@ -23,6 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A reader's `backup` hands its sinks the records it finds and wakes its waiters, as `refresh` does.
 - `refresh`, and a reader's `backup`, read the streams' truncation points again, so a reader sees what the writer has truncated and a stream cut whole keeps its version there too.
 - A sink subscribed to a reader is handed the records the reader knows; one the writer has appended since arrives with the next `refresh`, once. A subscription the files cannot carry to the newest record is `error.DiscontinuousSeq`, where the sink was registered short of it.
+- A named reader's `commit` on a writer makes the records it covers durable before the cursor, under every `Options.sync` and after `appendDeferred`, so a cursor never outlives them; it costs one sync of the journal, and none when they are durable already. A `snapshot` does the same, the segments sealed under `.never` with it. A sync that fails there latches the journal until `reconcile`, as an append's does, and until then a commit or a snapshot over records not known to be durable is `error.Poisoned`.
 
 ## [0.11.1] - 2026-12-20
 

@@ -5,7 +5,8 @@
 //! journal is checked for what it promises: its records are a prefix of
 //! those appended, each whole and in its place; every append that returned
 //! under `Sync.always` is among them; a compaction or a truncation that
-//! returned holds, and one cut short leaves the journal whole either way.
+//! returned holds, and one cut short leaves the journal whole either way; no
+//! named reader's cursor is past them.
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -39,6 +40,9 @@ const Kind = enum {
     compact,
     /// Every record, then a truncation after the third.
     truncate,
+    /// Two records published before they are durable, then a named reader's
+    /// cursor past both.
+    cursor,
 };
 
 /// The simulated disk's names, as this platform's file systems compare them.
@@ -88,6 +92,16 @@ pub const Operation = struct {
         const io = s.h.?.io();
         const journal = try Journal.open(s.arena.allocator(), io, "log", options());
         defer journal.deinit(io);
+        if (s.kind == .cursor) {
+            for (1..3) |seq| _ = try journal.appendDeferred(io, .fromRaw(@intCast(seq)), event(seq));
+            const reader = try journal.tailer(io, "reader");
+            defer reader.deinit();
+            try reader.commit(io, .fromRaw(2));
+            // The cursor speaks for them: they are durable with it.
+            s.acknowledged = 2;
+            s.finished = true;
+            return;
+        }
         var next: u64 = 1;
         if (s.kind == .group) {
             var entries: [3]Journal.Entry = undefined;
@@ -102,6 +116,7 @@ pub const Operation = struct {
         }
         switch (s.kind) {
             .appends, .group => {},
+            .cursor => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
         }
@@ -135,6 +150,12 @@ pub const Operation = struct {
                 if (!last.eql(.fromRaw(3))) return error.TruncationLost;
             } else if (last.compare(.fromRaw(@min(3, s.acknowledged))) == .lt) return error.AcknowledgedLost,
             else => if (last.compare(.fromRaw(s.acknowledged)) == .lt) return error.AcknowledgedLost,
+        }
+        if (s.kind == .cursor) {
+            // A cursor past the records left would step over the next ones.
+            const reader = try journal.tailer(hooked, "reader");
+            defer reader.deinit();
+            if ((try reader.cursor(hooked)).compare(last) == .gt) return error.CursorPastRecords;
         }
         // The records there are are those appended, in order, each whole.
         const walk = try journal.replay(hooked, Seq.fromRaw(0));
@@ -194,6 +215,10 @@ fn everyCrashIn(kind: Kind, shard: shakedown.EveryCrashOptions.Shard) !void {
 
 test "every crash: appends one at a time across segments" {
     try everyCrash(.appends);
+}
+
+test "every crash: a cursor committed over records not yet durable" {
+    try everyCrash(.cursor);
 }
 
 test "every crash: a group commit, then appends" {

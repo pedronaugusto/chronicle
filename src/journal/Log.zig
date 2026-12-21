@@ -218,9 +218,12 @@ fn syncFile(io: Io, blocking: ?*airlock.Blocking, file: Io.File, level: airlock.
     return airlock.syncFile(io, file, .{ .level = level, .blocking = blocking });
 }
 
-/// `syncFile` for the active segment, noting what its records reached.
+/// `syncFile` for the active segment, noting what its records reached. Its
+/// records are in the file: whoever calls this has flushed the writer.
 fn syncActiveFile(log: *Self, io: Io, level: airlock.Level) Io.File.SyncError!void {
     log.flushed = try syncFile(io, log.options.blocking, log.active.?.file.borrow().*, level);
+    const segment = log.segments.items[log.segments.items.len - 1];
+    if (log.isDurable(behind(segment.base_seq))) log.durable = segment.last_seq;
 }
 
 /// Whether this process may write to the log.
@@ -407,6 +410,11 @@ pub const WriteFileError = airlock.WriteFileError;
 
 pub const SnapshotError = WriteFileError || Io.Writer.Error || Io.File.SyncError || error{ReadOnly};
 
+/// What making records durable outside an append can fail with. `Poisoned` is
+/// a log that could not be read back after a change to its files: which
+/// records it holds is not known until it is read again.
+pub const SyncRecordsError = airlock.SyncPathError || SyncDirError || error{Poisoned};
+
 pub const SealError = Io.File.WritePositionalError || Io.File.SyncError;
 
 pub const FinishError = Io.Writer.Error || Io.File.SetLengthError || Io.File.SyncError;
@@ -457,6 +465,9 @@ clones: u64,
 /// The call the active segment's records last got from a sync, or null
 /// before one. See `Journal.Status.flushed`.
 flushed: ?Flush,
+/// The newest record known to be durable, every one before it with it:
+/// records past it are in the files and may be only there (`syncThrough`).
+durable: Seq,
 /// One open handle on a sealed segment's index, kept between seeks. A fold
 /// that seeks repeatedly stays in one segment for as long as it is reading
 /// it, so one handle is the whole of the win and a cache is not needed.
@@ -580,6 +591,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .record_syncs = 0,
         .clones = 0,
         .flushed = null,
+        .durable = values.beginning,
         .held_index = null,
         .pending = .empty,
     };
@@ -685,6 +697,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     log.segments.clearRetainingCapacity();
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
+    log.durable = values.beginning;
     try log.listSegments(io);
 
     if (log.segments.items.len == 0) {
@@ -698,6 +711,10 @@ fn load(log: *Self, io: Io) OpenError!void {
     try log.describeSealedSegments(io, log.segments.items[0 .. log.segments.items.len - 1]);
     try log.resolveOverlaps(io);
     try log.openActive(io);
+    // The active segment's records may be what a process that ended without a
+    // sync left in the file, and under `Options.sync = .never` so may a
+    // sealed one's.
+    log.durable = if (log.options.sync == .never) log.baseSeq() else behind(log.segments.items[log.segments.items.len - 1].base_seq);
 }
 
 /// Prove clean sealed segments in parallel. Each proof touches only its own
@@ -3565,15 +3582,32 @@ pub fn removeSnapshot(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirErro
     try log.syncDir(io);
 }
 
-/// Make every record a snapshot may describe durable before that snapshot is
-/// published, independent of the append sync policy.
-pub fn syncBeforeSnapshot(log: *Self, io: Io) Self.SnapshotError!void {
-    if (log.options.access == .read) return error.ReadOnly;
-    // The newest record may be one a stopped change has already removed.
-    if (log.rearranging) return error.WriteFailed;
-    const active = &log.active.?;
-    try active.writer.interface.flush();
-    try log.syncActiveFile(io, .full);
+/// Whether every record through `seq` is known to be durable.
+pub fn isDurable(log: *const Self, seq: Seq) bool {
+    return !values.below(log.durable, seq);
+}
+
+/// Make every record through `seq`, each one published, durable whatever the
+/// append sync policy: what a document that speaks for those records waits
+/// for. A published record is in its file already, so nothing is flushed, and
+/// nothing is synced for records known to be durable.
+pub fn syncThrough(log: *Self, io: Io, seq: Seq) Self.SyncRecordsError!void {
+    if (log.isDurable(seq)) return;
+    if (log.active == null) return error.Poisoned;
+    const segments = log.segments.items;
+    const sealed_through = behind(segments[segments.len - 1].base_seq);
+    if (!log.isDurable(sealed_through)) {
+        // Sealed under `Options.sync = .never`, which syncs neither the
+        // segments nor their names. Their handles are closed, so each is
+        // opened again for it.
+        for (segments[0 .. segments.len - 1]) |segment| {
+            if (log.isDurable(segment.last_seq)) continue;
+            _ = try airlock.syncPath(io, log.dir.borrow().*, &segmentName(segment_extension, segment.base_seq), .{ .level = .full, .blocking = log.options.blocking });
+        }
+        try log.syncDir(io);
+        log.durable = sealed_through;
+    }
+    if (!log.isDurable(seq)) try log.syncActiveFile(io, .full);
 }
 
 //========================================================================
