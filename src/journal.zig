@@ -2852,7 +2852,7 @@ pub fn Journal(comptime Event: type) type {
             const Place = struct { segment: Seq, offset: Bytes, seq: Seq, version: StreamVersion };
 
             /// A record's line, the journal's allocator's, and its envelope.
-            const Line = struct { bytes: []u8, header: Header };
+            const HeldLine = struct { bytes: []u8, header: Header };
 
             pub fn deinit(walk: *StreamRead) void {
                 walk.places.deinit(walk.journal.gpa);
@@ -2869,7 +2869,7 @@ pub fn Journal(comptime Event: type) type {
             pub fn next(walk: *StreamRead, io: Io) StreamReadError!?Record {
                 const self = walk.journal;
                 while (walk.next_place < walk.places.items.len) {
-                    const line: Line = line: {
+                    const line: HeldLine = line: {
                         var guard = try self.state.acquire(io);
                         defer guard.deinit(io);
                         const s = guard.value();
@@ -2902,7 +2902,7 @@ pub fn Journal(comptime Event: type) type {
 
             /// The line at `place`, or null when it is not that of the record
             /// the place names.
-            fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) OpenError!?Line {
+            fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) OpenError!?HeldLine {
                 const gpa = walk.journal.gpa;
                 const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
                 if (parseHeader({}, bytes)) |header| {

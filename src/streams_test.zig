@@ -576,7 +576,7 @@ test "a cut whose truncation points cannot be written removes nothing, and the n
             }
             try fio.setPlan(&.{});
             // The records are there, and are read.
-            try expect.equal(Seq.fromRaw(1), try journal.baseSeq(io));
+            try expect.equal(Seq.fromRaw(1), try journal.oldestSeq(io));
             var buf: [8]u32 = undefined;
             try expect.equalSlices(u32, &.{ 1, 2, 3, 4 }, try amounts(journal, "old", .fromRaw(1), &buf));
 
