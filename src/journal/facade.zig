@@ -70,8 +70,10 @@ pub fn StreamReadOwner(comptime State: type) type {
         }
 
         /// The stream's next record, or null when the records it held when
-        /// the read began are done. It is valid until the next call to
-        /// `next` or to `deinit`.
+        /// the read began are done: one the journal has dropped since is
+        /// stepped over, one a compaction moved is read where it is now. It
+        /// is valid until the next call to `next` or to `deinit`. After an
+        /// error, `next` reads the same record again.
         pub fn next(walk: *Self, io: Io) State.StreamReadError!?State.Record {
             return State.StreamRead.next(&walk.state, io);
         }

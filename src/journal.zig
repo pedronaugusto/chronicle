@@ -2805,7 +2805,8 @@ pub fn Journal(comptime Event: type) type {
         pub const StreamRead = struct {
             journal: *Self,
             decoder: Decoder,
-            /// Where each record to read is, chosen when the read began.
+            /// Where each record to read is, chosen when the read began, and
+            /// looked up again when the journal has moved them.
             places: std.ArrayList(Place),
             next_place: usize,
             /// Holds the record `next` last returned, and nothing else.
@@ -2814,7 +2815,12 @@ pub fn Journal(comptime Event: type) type {
             id: [streams.max_id_bytes]u8 = undefined,
             id_len: u8 = 0,
 
-            const Place = struct { segment: Seq, offset: Bytes, version: StreamVersion };
+            /// A record of the stream, `seq` and `version` naming it, and the
+            /// segment and offset it was found at.
+            const Place = struct { segment: Seq, offset: Bytes, seq: Seq, version: StreamVersion };
+
+            /// A record's line, the journal's allocator's, and its envelope.
+            const Line = struct { bytes: []u8, header: Header };
 
             pub fn deinit(walk: *StreamRead) void {
                 walk.places.deinit(walk.journal.gpa);
@@ -2824,29 +2830,84 @@ pub fn Journal(comptime Event: type) type {
 
             /// The next record, or null when the records the stream held
             /// when the read began are done. A record the journal no longer
-            /// holds (dropped, compacted, truncated since) is stepped over.
+            /// holds (dropped, compacted, truncated since) is stepped over;
+            /// one it holds elsewhere now is found there. The read moves past
+            /// a record once it is handed on, so a call after one that failed
+            /// reads the same record.
             pub fn next(walk: *StreamRead, io: Io) StreamReadError!?Record {
                 const self = walk.journal;
                 while (walk.next_place < walk.places.items.len) {
-                    const place = walk.places.items[walk.next_place];
-                    walk.next_place += 1;
-                    const line = line: {
+                    const line: Line = line: {
                         var guard = try self.state.acquire(io);
                         defer guard.deinit(io);
                         const s = guard.value();
-                        if (place.version.compare(s.streams.truncation(walk.streamId())) == .lt) continue;
-                        break :line try s.log.lineOf(io, place.segment, place.offset) orelse continue;
+                        const place = walk.places.items[walk.next_place];
+                        if (place.version.compare(s.streams.truncation(walk.streamId())) == .lt) {
+                            walk.next_place += 1;
+                            continue;
+                        }
+                        if (try walk.lineAt(s, io, place)) |found| break :line found;
+                        // The files have changed since the place was found.
+                        try walk.findAgain(s, io);
+                        if (walk.places.items.len == 0) return null;
+                        // Found just now, under the same lock: a place whose
+                        // line is not the record's is damage.
+                        break :line try walk.lineAt(s, io, walk.places.items[0]) orelse return error.CorruptRecord;
                     };
-                    defer self.gpa.free(line);
-                    // A record rewritten or gone since the read began is passed over.
-                    const header = (parseHeader({}, line) catch null) orelse continue;
-                    const in = header.in_stream orelse continue;
-                    if (header.removed or in.version != place.version) continue;
+                    defer self.gpa.free(line.bytes);
+                    if (line.header.removed) {
+                        walk.next_place += 1;
+                        continue;
+                    }
                     _ = walk.arena.reset(.retain_capacity);
-                    const stored = try walk.arena.allocator().dupe(u8, line);
-                    return try recordFrom(walk.decoder, walk.arena.allocator(), header, stored);
+                    const stored = try walk.arena.allocator().dupe(u8, line.bytes);
+                    const record = try recordFrom(walk.decoder, walk.arena.allocator(), line.header, stored);
+                    walk.next_place += 1;
+                    return record;
                 }
                 return null;
+            }
+
+            /// The line at `place`, or null when it is not that of the record
+            /// the place names.
+            fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) OpenError!?Line {
+                const gpa = walk.journal.gpa;
+                const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
+                if (parseHeader({}, bytes)) |header| {
+                    if (header.in_stream) |in| {
+                        if (header.seq == place.seq and in.version == place.version and
+                            std.mem.eql(u8, bytes[in.id.from..in.id.to], walk.streamId())) return .{ .bytes = bytes, .header = header };
+                    }
+                } else |_| {
+                    // Part of a line, or a damaged one: which of the two is
+                    // told by looking the record up again.
+                }
+                gpa.free(bytes);
+                return null;
+            }
+
+            /// The places left to read, looked up again in the segments as
+            /// they are: a record that is gone leaves the read, and one
+            /// appended since it began does not join it.
+            fn findAgain(walk: *StreamRead, s: *State, io: Io) OpenError!void {
+                const self = walk.journal;
+                const left = walk.places.items[walk.next_place..];
+                var found: std.ArrayList(Place) = .empty;
+                errdefer found.deinit(self.gpa);
+                try self.placesOf(s, io, walk.streamId(), left[0].version, left[0].seq, &found);
+                var kept: usize = 0;
+                var i: usize = 0;
+                for (found.items) |place| {
+                    while (i < left.len and values.below(left[i].seq, place.seq)) i += 1;
+                    if (i == left.len) break;
+                    if (left[i].seq != place.seq or left[i].version != place.version) continue;
+                    found.items[kept] = place;
+                    kept += 1;
+                }
+                found.shrinkRetainingCapacity(kept);
+                walk.places.deinit(self.gpa);
+                walk.places = found;
+                walk.next_place = 0;
             }
 
             fn streamId(walk: *const StreamRead) []const u8 {
@@ -2875,31 +2936,39 @@ pub fn Journal(comptime Event: type) type {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
-            try self.freshStreams(s, io);
             const floor = s.streams.truncation(stream.bytes);
             if (from != no_version and (from.compare(floor) == .lt)) return error.StreamCompacted;
             const start = if ((from.compare(floor) == .lt)) floor else from;
 
-            const segments = s.log.segments.items;
-            if (segments.len == 0) return;
-            for (segments[0 .. segments.len - 1]) |segment| {
-                const index = try self.streamIndex(s, io, segment) orelse continue;
-                defer index.deinit(self.gpa);
-                const section = index.find(stream.bytes) orelse continue;
-                for (0..section.len()) |i| {
-                    const entry = section.at(i);
-                    if ((entry.version.compare(start) == .lt)) continue;
-                    try walk.places.append(self.gpa, .{ .segment = segment.base_seq, .offset = entry.offset, .version = entry.version });
-                }
-            }
-            for (s.streams.placed.items) |p| {
-                if (!std.mem.eql(u8, p.id, stream.bytes) or (p.entry.version.compare(start) == .lt)) continue;
-                try walk.places.append(self.gpa, .{ .segment = s.streams.active_base, .offset = p.entry.offset, .version = p.entry.version });
-            }
+            try self.placesOf(s, io, stream.bytes, start, values.beginning, &walk.places);
             // What compaction or a dropped segment took is below the first
             // record found; a `from` there is not readable.
             if (from != no_version and walk.places.items.len > 0 and (from.compare(walk.places.items[0].version) == .lt))
                 return error.StreamCompacted;
+        }
+
+        /// Where the records of stream `id` from version `start` on are,
+        /// oldest first, added to `places`. A segment whose records are all
+        /// before `from` is not looked in.
+        fn placesOf(self: *Self, s: *State, io: Io, id: []const u8, start: StreamVersion, from: Seq, places: *std.ArrayList(StreamRead.Place)) OpenError!void {
+            try self.freshStreams(s, io);
+            const segments = s.log.segments.items;
+            if (segments.len == 0) return;
+            for (segments[0 .. segments.len - 1]) |segment| {
+                if (values.below(segment.last_seq, from)) continue;
+                const index = try self.streamIndex(s, io, segment) orelse continue;
+                defer index.deinit(self.gpa);
+                const section = index.find(id) orelse continue;
+                for (0..section.len()) |i| {
+                    const entry = section.at(i);
+                    if (entry.version.compare(start) == .lt) continue;
+                    try places.append(self.gpa, .{ .segment = segment.base_seq, .offset = entry.offset, .seq = entry.seq, .version = entry.version });
+                }
+            }
+            for (s.streams.placed.items) |p| {
+                if (!std.mem.eql(u8, p.id, id) or p.entry.version.compare(start) == .lt) continue;
+                try places.append(self.gpa, .{ .segment = s.streams.active_base, .offset = p.entry.offset, .seq = p.entry.seq, .version = p.entry.version });
+            }
         }
 
         /// The newest version of stream `id`: the active segment's, else the

@@ -377,6 +377,127 @@ test "compaction takes a truncated stream's events out of the files and leaves e
     try expect.equal(StreamVersion.fromRaw(5), try journal.streamVersion(io, stream("person-7")));
 }
 
+/// The amounts `walk` has still to give, in order.
+fn rest(walk: *Journal.StreamRead, out: []u32) ![]u32 {
+    var n: usize = 0;
+    while (try walk.next(testing.io)) |record| : (n += 1) out[n] = record.event.deposited.amount;
+    return out[0..n];
+}
+
+test "a stream read goes on through a compaction that moves its records" {
+    const io = testing.io;
+    var buf: [8]u32 = undefined;
+    {
+        // The cut falls inside a segment, which is rewritten under the name
+        // of the first record kept.
+        var place = try Place.init();
+        defer place.deinit();
+        const journal = try Journal.open(testing.allocator, io, place.path, .{ .max_segment_records = .fromRaw(4) });
+        defer journal.deinit(io);
+        for (1..9) |i| _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        const walk = try journal.readStream(io, stream("a"), chronicle.no_version);
+        defer walk.deinit();
+        try expect.equal(@as(u32, 1), (try walk.next(io)).?.event.deposited.amount);
+        try journal.compact(io, .fromRaw(2));
+        // One appended since is not among the read's.
+        _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(9), deposit(9));
+        try expect.equalSlices(u32, &.{ 3, 4, 5, 6, 7, 8 }, try rest(walk, &buf));
+    }
+    {
+        // Another stream's stubs are shorter than its records were, and the
+        // lines after them begin elsewhere.
+        var place = try Place.init();
+        defer place.deinit();
+        const journal = try Journal.open(testing.allocator, io, place.path, .{ .max_segment_records = .fromRaw(4) });
+        defer journal.deinit(io);
+        for (1..9) |i| {
+            const id: []const u8 = if (i % 2 == 1) "gone" else "kept";
+            _ = try journal.appendTo(io, stream(id), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        }
+        const walk = try journal.readStream(io, stream("kept"), chronicle.no_version);
+        defer walk.deinit();
+        try journal.truncateStreamBefore(io, stream("gone"), .fromRaw(5));
+        try journal.compact(io, chronicle.beginning);
+        try expect.equalSlices(u32, &.{ 2, 4, 6, 8 }, try rest(walk, &buf));
+    }
+}
+
+test "a stream read never gives another stream's record written where its own was" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try Journal.open(testing.allocator, io, place.path, .{});
+    defer journal.deinit(io);
+    _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(1), deposit(1));
+    _ = try journal.appendTo(io, stream("b"), .any, .fromRaw(2), deposit(2));
+    const walk = try journal.readStream(io, stream("b"), chronicle.no_version);
+    defer walk.deinit();
+    // The same number, the same version, the same place in the file.
+    try journal.truncateAfter(io, .fromRaw(1));
+    _ = try journal.appendTo(io, stream("c"), .any, .fromRaw(2), deposit(3));
+    try testing.expect(try walk.next(io) == null);
+}
+
+/// A `migrate` hook that can be made to refuse the next record it is given.
+const Refusing = struct {
+    var next: bool = false;
+
+    fn migrate(arena: std.mem.Allocator, _: u32, event: chronicle.Raw) Journal.MigrateError!Event {
+        if (next) {
+            next = false;
+            return error.Unmigratable;
+        }
+        return event.parse(Event, arena, .{}, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unmigratable,
+        };
+    }
+};
+
+test "a stream read whose next failed reads the same record when asked again" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, .{});
+        defer journal.deinit(io);
+        for (1..4) |i| _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+    }
+    const journal = try Journal.open(testing.allocator, io, place.path, .{ .schema_version = 2, .migrate = Refusing.migrate });
+    defer journal.deinit(io);
+    const walk = try journal.readStream(io, stream("a"), chronicle.no_version);
+    defer walk.deinit();
+    try expect.equal(@as(u32, 1), (try walk.next(io)).?.event.deposited.amount);
+    Refusing.next = true;
+    try expect.failure(error.Unmigratable, walk.next(io));
+    var buf: [8]u32 = undefined;
+    try expect.equalSlices(u32, &.{ 2, 3 }, try rest(walk, &buf));
+}
+
+test "a stream read says when one of its records is damaged" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try Journal.open(gpa, io, place.path, .{ .max_segment_records = .fromRaw(2) });
+    defer journal.deinit(io);
+    for (1..4) |i| _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(10 + i)));
+    // The second record of the sealed segment, one digit changed.
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    const name = chronicle.segmentName(.fromRaw(1));
+    const bytes = try dir.readFileAlloc(io, &name, gpa, .unlimited);
+    defer gpa.free(bytes);
+    const at = std.mem.find(u8, bytes, "\"amount\":12").?;
+    bytes[at + "\"amount\":".len] = '7';
+    try dir.writeFile(io, .{ .sub_path = &name, .data = bytes });
+
+    const walk = try journal.readStream(io, stream("a"), chronicle.no_version);
+    defer walk.deinit();
+    try expect.equal(@as(u32, 11), (try walk.next(io)).?.event.deposited.amount);
+    try expect.failure(error.CorruptRecord, walk.next(io));
+}
+
 test "a stream whose records are dropped with their segments keeps its version, and reads below what is left are refused" {
     const io = testing.io;
     var place = try Place.init();

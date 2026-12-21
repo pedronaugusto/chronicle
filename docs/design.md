@@ -159,6 +159,12 @@ a segment that cannot give an index `parse` accepts is `CorruptRecord`. An index
 segment whose index holds it, read newest first. The ones found are kept in an
 LRU sized by `Options.stream_heads`; one that could not be kept is looked up again.
 
+**Reading one.** A read finds where the stream's records are when it begins and takes
+each line by its place as it goes, checked against the record's sequence number,
+stream and version. A compaction between two of them can rewrite a segment under the
+place, so a line that is not the record's sends the read back to the indexes for the
+places left: the records that are gone leave it, and none appended since joins it.
+
 **Truncation.** `truncateStreamBefore` records the point in the `truncations` file
 (one `{"s":..,"tb":..}` line each, written through a temporary renamed into place)
 before it returns; a read starts at the point. Should the file not be written,
