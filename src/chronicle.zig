@@ -376,8 +376,10 @@ pub fn Journal(comptime Event: type) type {
         /// Errors from `append`.
         ///
         /// * `PersistenceFailed` — an earlier `append` could not reach the
-        ///   disk. Later appends are latched until `reconcile` establishes
-        ///   whether the attempted record survived and restores the sequence.
+        ///   disk, or a `compact`, `truncateAfter` or `refresh` stopped with
+        ///   the files part-way through it. Later appends are latched until
+        ///   `reconcile` establishes what the files hold and restores the
+        ///   sequence.
         /// * `NotRoundTrippable` — the event was written to JSON but did not
         ///   parse back as `Event` the way every read parses it — one that
         ///   writes a member it does not read back included. Nothing was
@@ -477,7 +479,9 @@ pub fn Journal(comptime Event: type) type {
         pub const SnapshotError = State.SnapshotError;
 
         /// Errors from `finish`: flushing, trimming and syncing the active
-        /// segment.
+        /// segment. `WriteFailed` also when a `compact`, `truncateAfter` or
+        /// `refresh` that failed left no segment open to finish: `reconcile`
+        /// first.
         pub const FinishError = State.FinishError;
 
         /// Errors from `tailer` and from a `Tailer`'s own calls.
@@ -499,7 +503,8 @@ pub fn Journal(comptime Event: type) type {
         /// so every `OpenError` is possible.
         pub const CompactError = State.CompactError;
 
-        /// Errors from `dropSegmentsBefore`.
+        /// Errors from `dropSegmentsBefore`. `WriteFailed` when the files were
+        /// left part-way through another change: `reconcile` first.
         pub const DropError = State.DropError;
 
         /// Errors from `backup`.
@@ -809,15 +814,17 @@ pub fn Journal(comptime Event: type) type {
             return State.appendAllIf(self.inner(), io, expected, entries, commit);
         }
 
-        /// Re-read the journal after an append persistence failure and report
-        /// the newest sequence number that actually survived.
+        /// Re-read the journal after a persistence failure and report the
+        /// newest sequence number that actually survived.
         ///
         /// A failed flush or `fsync` cannot say whether the operating system
         /// accepted the complete line before reporting the error. Until this
         /// call succeeds, appends stay latched with `error.PersistenceFailed`.
         /// On success the tail is rebuilt, the latch is cleared, and the
         /// caller can compare the returned sequence with the attempted one
-        /// before deciding whether to retry it. A record that survived is
+        /// before deciding whether to retry it. A `compact` that stopped once
+        /// its new segment was in place is finished by this; a `truncateAfter`
+        /// that stopped is asked for again after it. A record that survived is
         /// handed to every subscribed sink and wakes every `waitPast`, as
         /// an append would have.
         pub fn reconcile(self: *Self, io: Io) ReconcileError!Seq {

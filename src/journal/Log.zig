@@ -422,7 +422,7 @@ options: Options,
 /// that has none yet.
 segments: std.ArrayList(Segment),
 /// The active segment, open for appending, and its index sidecar. Null under
-/// `.read`, and while `compact` is rearranging the directory.
+/// `.read`, and while the files are being rearranged (`rearranging`).
 active: ?Active,
 write_buf: []u8,
 index_buf: []u8,
@@ -467,6 +467,15 @@ pending: std.ArrayList(Repair),
 /// The next record staged that may start a segment starts one: the active
 /// segment's field indexes would pass their memory with it.
 rotate_requested: bool = false,
+/// The files are being rearranged, or a change to them stopped part-way:
+/// `segments` and `active` may not be what the directory holds. Set before
+/// the first change that `segments` does not follow at once, cleared when the
+/// two agree again, and left standing by a failure in between. Until a
+/// `reload` gets to its end nothing may be appended, dropped or copied by it.
+rearranging: bool = false,
+/// A segment has been unlinked and the directory not synced since. The sync
+/// goes before the next unlink; see `dropSegment`.
+unlink_unsynced: bool = false,
 
 /// A change to the files that `load` decided on, written by `settle`.
 const Repair = union(enum) {
@@ -652,6 +661,7 @@ pub fn settle(log: *Self, io: Io) Self.OpenError!void {
         },
         .drop => |base_seq| try log.dropSegment(io, base_seq),
     };
+    log.rearranging = false;
 }
 
 /// Where the segment named for `base_seq` is in `segments`, if the log holds it.
@@ -2711,6 +2721,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
     // file exists, publishing its inventory must have no failure left.
     try log.segments.ensureUnusedCapacity(log.gpa, 1);
     const segment = log.segments.items[log.segments.items.len - 1];
+    log.rearranging = true;
     {
         const active = &log.active.?;
         try active.writer.interface.flush();
@@ -2741,6 +2752,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
     fresh.header_bytes = started.header_bytes;
     fresh.bytes = started.header_bytes;
     log.segments.appendAssumeCapacity(fresh);
+    log.rearranging = false;
 }
 
 /// A segment file just created, and where its records begin.
@@ -3080,7 +3092,10 @@ fn freshRoot(io: Io) u32 {
     return std.mem.readInt(u32, &bytes, .little);
 }
 
+/// Let go of the active segment, for the files to be rearranged. What is
+/// left has nowhere to append until `rotate` or `load` gives it one.
 fn closeActive(log: *Self, io: Io) void {
+    log.rearranging = true;
     if (log.active) |*active| {
         active.writer.interface.flush() catch |err| {
             // Best-effort resource release cannot return errors; finish reports durability failures.
@@ -3100,7 +3115,8 @@ fn closeActive(log: *Self, io: Io) void {
 /// or removed is still named that way after a power cut: airlock's `syncDir`,
 /// on Windows as everywhere else.
 pub fn syncDir(log: *Self, io: Io) Self.SyncDirError!void {
-    return syncDirHandle(io, log.options.blocking, log.dir.borrow().*);
+    try syncDirHandle(io, log.options.blocking, log.dir.borrow().*);
+    log.unlink_unsynced = false;
 }
 
 fn syncDirHandle(io: Io, blocking: ?*airlock.Blocking, dir: Io.Dir) SyncDirError!void {
@@ -3113,12 +3129,30 @@ fn syncDirHandle(io: Io, blocking: ?*airlock.Blocking, dir: Io.Dir) SyncDirError
 /// crash never keeps a later segment's removal without an earlier one's,
 /// so what the disk holds is always a whole log with no hole in it.
 fn dropSegment(log: *Self, io: Io, base_seq: Seq) (Io.Dir.DeleteFileError || SyncDirError)!void {
+    try log.syncUnlinks(io);
     try log.deleteSegmentFiles(io, base_seq);
-    try log.syncDir(io);
+    try log.syncUnlinks(io);
+}
+
+/// `dropSegment` for the oldest segment, which leaves the inventory with its
+/// file: whatever fails after the unlink, the segments still held are the
+/// ones the directory has.
+fn dropOldest(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirError)!void {
+    try log.syncUnlinks(io);
+    try log.deleteSegmentFiles(io, log.segments.items[0].base_seq);
+    _ = log.segments.orderedRemove(0);
+    try log.syncUnlinks(io);
+}
+
+/// Make an unlink no directory sync has followed durable, one an earlier
+/// call was refused included.
+fn syncUnlinks(log: *Self, io: Io) SyncDirError!void {
+    if (log.unlink_unsynced) try log.syncDir(io);
 }
 
 fn deleteSegmentFiles(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!void {
     try log.dir.borrow().deleteFile(io, &segmentName(segment_extension, base_seq));
+    log.unlink_unsynced = true;
     log.dir.borrow().deleteFile(io, &segmentName(index_extension, base_seq)) catch |err| {
         // The index is a rebuildable cache; record durability is handled separately.
         std.log.debug("optional index maintenance: {t}", .{err});
@@ -3163,10 +3197,10 @@ fn deleteFieldIndexes(log: *Self, io: Io, base_seq: Seq) void {
 /// covers it.
 pub fn dropSegmentsBefore(log: *Self, io: Io, seq: Seq) Self.CompactError!u64 {
     if (log.options.access == .read) return error.ReadOnly;
+    try log.syncUnlinks(io);
     var dropped: u64 = 0;
     while (log.segments.items.len > 1 and log.segments.items[0].last_seq.compare(seq) != .gt) {
-        try log.dropSegment(io, log.segments.items[0].base_seq);
-        _ = log.segments.orderedRemove(0);
+        try log.dropOldest(io);
         dropped += 1;
     }
     return dropped;
@@ -3262,6 +3296,7 @@ fn offsetAfter(log: *Self, io: Io, segment: Segment, seq: Seq) OpenError!Bytes {
 pub fn compact(log: *Self, io: Io, keep_after_seq: Seq) Self.CompactError!void {
     if (log.options.access == .read) return error.ReadOnly;
     if (log.segments.items.len == 0) return;
+    try log.syncUnlinks(io);
     // A log whose sequence is used up has no name left for the record that
     // would come next, which is what an empty one carries.
     const keep_from = try values.successor(values.lesser(keep_after_seq, log.lastSeq()));
@@ -3291,7 +3326,11 @@ pub fn compact(log: *Self, io: Io, keep_after_seq: Seq) Self.CompactError!void {
         log.chain = chain;
     }
 
-    for (log.segments.items) |segment| {
+    if (aligned) {
+        // Nothing was written: the segments left are the log, however many
+        // of the older ones have gone.
+        while (log.segments.items[0].base_seq.compare(keep_from) == .lt) try log.dropOldest(io);
+    } else for (log.segments.items) |segment| {
         if (segment.base_seq.compare(keep_from) != .lt) continue;
         try log.dropSegment(io, segment.base_seq);
     }
@@ -3368,6 +3407,8 @@ pub fn redactSegment(
     }
     log.deleteFieldIndexes(io, base_seq);
     try log.syncDir(io);
+    // The segment's length changes with its records.
+    log.rearranging = true;
     _ = try pending.commit(io, .{ .level = .full, .blocking = log.options.blocking });
     return true;
 }
@@ -3476,7 +3517,9 @@ pub fn removeSnapshot(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirErro
 /// Make every record a snapshot may describe durable before that snapshot is
 /// published, independent of the append sync policy.
 pub fn syncBeforeSnapshot(log: *Self, io: Io) Self.SnapshotError!void {
-    if (log.active == null) return error.ReadOnly;
+    if (log.options.access == .read) return error.ReadOnly;
+    // The newest record may be one a stopped change has already removed.
+    if (log.rearranging) return error.WriteFailed;
     const active = &log.active.?;
     try active.writer.interface.flush();
     try log.syncActiveFile(io, .full);
@@ -3521,6 +3564,7 @@ pub const BackupError = OpenError || airlock.FileId.Error || airlock.Batch.Error
 /// read, which comes back as an error rather than as a copy with a hole in it:
 /// take it again.
 pub fn backup(log: *Self, io: Io, dest_path: []const u8) Self.BackupError!Seq {
+    if (log.rearranging) return error.WriteFailed;
     const cwd: Io.Dir = .cwd();
     // Opened first, so a destination that is a symbolic link to a directory
     // is that directory: creating the path refuses an existing link with
@@ -3750,6 +3794,8 @@ fn sameDirectory(io: Io, here: Io.Dir, there: Io.Dir) airlock.FileId.Error!bool 
 /// whether or not this succeeds: `deinit` is still owed, and an append after
 /// it carries on, reserving again.
 pub fn finish(log: *Self, io: Io) Self.FinishError!void {
+    // A change to the files stopped with no segment to write to.
+    if (log.options.access == .write and log.active == null) return error.WriteFailed;
     if (log.active) |*active| {
         try active.writer.interface.flush();
         try log.trimPreallocation(io);

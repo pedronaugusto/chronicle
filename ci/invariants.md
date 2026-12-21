@@ -17,8 +17,11 @@
 - A segment has a positive base and `last_seq >= base_seq - 1`. Its header lies
   before its records. Known timestamp ranges contain the last timestamp; an
   unknown range is explicitly empty. Segments are ordered by increasing base.
-- A writable log has an active segment and at least one segment. Read-only logs
-  have no active writer. Appending one complete record advances the active
+- A writable log has an active segment and at least one segment, and its inventory
+  names the segments the directory holds, except while the files are being
+  rearranged. A rearrangement that stops part-way leaves the journal latched, and
+  nothing is appended, dropped, snapshotted or copied until it has read the
+  directory again. Read-only logs have no active writer. Appending one complete record advances the active
   segment's sequence, byte count and chain tip together. Index errors cannot
   change the record durability promise: indexes are rebuildable caches.
 - Index headers contain 96 bytes and entries contain 24 bytes, with fixed

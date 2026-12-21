@@ -1888,6 +1888,8 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             const previous = s.seq;
+            // A reader has nothing to append by a view that did not get read.
+            errdefer s.write_failed = s.write_failed or (self.config.access == .write and s.log.rearranging);
             try s.log.reload(io);
             s.indexes.reread(self.gpa);
             s.clearTail();
@@ -2323,12 +2325,16 @@ pub fn Journal(comptime Event: type) type {
             // bytes of a record and its flush.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
+            if (self.config.access == .read) return error.ReadOnly;
+            // By an inventory the files have left behind, every segment that
+            // does hold records could go.
+            if (s.log.rearranging) return error.WriteFailed;
             // The streams whose records go stand past them first, durably, so
             // that none starts again at a version it had.
             try self.raiseFloors(s, io, seq, .whole_segments);
-            const dropped = try s.log.dropSegmentsBefore(io, seq);
-            if (dropped != 0) s.dropTailBefore(values.following(s.log.baseSeq()));
-            return dropped;
+            // However many go before one cannot, their records leave the tail.
+            defer s.dropTailBefore(values.following(s.log.baseSeq()));
+            return s.log.dropSegmentsBefore(io, seq);
         }
 
         pub fn truncateAfter(self: *Self, io: Io, seq: Seq) TruncateError!void {
@@ -2344,6 +2350,7 @@ pub fn Journal(comptime Event: type) type {
             if (self.config.access == .read) return error.ReadOnly;
             if (s.write_failed) return error.PersistenceFailed;
             if (values.below(seq, s.seq)) try self.retireSnapshotAfter(s, io, seq);
+            errdefer s.write_failed = s.log.rearranging;
             try s.log.truncateAfter(io, seq);
             s.indexes.reread(self.gpa);
             s.clearTail();
@@ -2389,6 +2396,10 @@ pub fn Journal(comptime Event: type) type {
             if (self.config.access == .read) return error.ReadOnly;
             if (s.write_failed) return error.PersistenceFailed;
             try self.raiseFloors(s, io, keep_after_seq, .every_record);
+            errdefer {
+                s.write_failed = s.log.rearranging;
+                s.dropTailBefore(values.following(s.log.baseSeq()));
+            }
             try s.log.compact(io, keep_after_seq);
             s.indexes.reread(self.gpa);
             // The streams' records below their truncation points become

@@ -983,6 +983,132 @@ test "a write that does not reach the disk publishes nothing and latches" {
     try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(2), created(2, "retried")));
 }
 
+/// Refuse the first `call` on the file named `name`.
+fn refuses(call: shakedown.IoCall, name: []const u8) shakedown.IoPlan.Entry {
+    return .{ .at = .{ .nth = .{ .call = call, .n = 1, .path = .{ .suffix = name } } }, .fault = .{ .fail = error.AccessDenied } };
+}
+
+/// A journal whose files were left part-way through a change refuses
+/// everything that would go by its view of them.
+fn expectLatched(io: std.Io, ws: *Workspace, journal: *Journal) !void {
+    try testing.expect((try journal.status(io)).persistence_failed);
+    try expect.failure(error.PersistenceFailed, journal.append(io, .fromRaw(90), created(90, "refused")));
+    try expect.failure(error.PersistenceFailed, journal.appendAll(io, &.{.{ .at = .fromRaw(90), .event = created(90, "refused") }}, .group));
+    try expect.failure(error.PersistenceFailed, journal.compact(io, Seq.fromRaw(1)));
+    try expect.failure(error.PersistenceFailed, journal.truncateAfter(io, Seq.fromRaw(1)));
+    try expect.failure(error.WriteFailed, journal.dropSegmentsBefore(io, Seq.fromRaw(8)));
+    try expect.failure(error.WriteFailed, journal.snapshot(io, "state"));
+    try expect.failure(error.WriteFailed, journal.backup(io, try ws.beside("copy")));
+    try expect.failure(error.WriteFailed, journal.finish(io));
+}
+
+test "a compaction that stops part-way latches the journal, and reconcile finishes it" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    // Inside a segment, and past the newest record.
+    for ([_]u64{ 6, 12 }) |keep_after| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
+            defer journal.deinit(io);
+            for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+            const first: []const u8 = &chronicle.segmentName(Seq.fromRaw(1));
+            try fio.setPlan(&.{refuses(.dirDeleteFile, first)});
+            try expect.failure(error.AccessDenied, journal.compact(io, Seq.fromRaw(keep_after)));
+            try fio.setPlan(&.{});
+            try expectLatched(io, &ws, journal);
+
+            // The new segment is in place, so the open's repair is the rest.
+            try expect.equal(Seq.fromRaw(12), try journal.reconcile(io));
+            try testing.expect(!(try journal.status(io)).persistence_failed);
+            try expect.equal(Seq.fromRaw(keep_after + 1), try journal.oldestSeq(io));
+            try testing.expect(!ws.exists(try ws.segment(1)));
+            try expect.equal(Seq.fromRaw(13), try journal.append(io, .fromRaw(13), created(13, "after")));
+            try journal.finish(io);
+        }
+        const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .verify = .full });
+        defer reopened.deinit(io);
+        try expect.equal(Records.fromRaw(13 - keep_after), try reopened.verify(io));
+    }
+}
+
+test "a truncation that stops part-way latches the journal, and is done by asking again" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
+    defer journal.deinit(io);
+    for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+    const second: []const u8 = &chronicle.segmentName(Seq.fromRaw(5));
+    try fio.setPlan(&.{refuses(.dirDeleteFile, second)});
+    try expect.failure(error.AccessDenied, journal.truncateAfter(io, Seq.fromRaw(2)));
+    try fio.setPlan(&.{});
+    try expectLatched(io, &ws, journal);
+    try testing.expect(ws.exists(try ws.segment(1)));
+    try testing.expect(ws.exists(try ws.segment(5)));
+
+    // The newest segment had gone, and the one before it had not.
+    try expect.equal(Seq.fromRaw(8), try journal.reconcile(io));
+    try journal.truncateAfter(io, Seq.fromRaw(2));
+    try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "after")));
+    try expect.equal(Records.fromRaw(3), try journal.verify(io));
+}
+
+test "a writer whose refresh fails is latched until it has read its files" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
+    defer journal.deinit(io);
+    for (1..7) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+    const active: []const u8 = &chronicle.segmentName(Seq.fromRaw(5));
+    try fio.setPlan(&.{refuses(.dirCreateFile, active)});
+    try expect.failure(error.AccessDenied, journal.refresh(io));
+    try fio.setPlan(&.{});
+    try expectLatched(io, &ws, journal);
+
+    try expect.equal(Seq.fromRaw(6), try journal.reconcile(io));
+    try expect.equal(Seq.fromRaw(7), try journal.append(io, .fromRaw(7), created(7, "after")));
+    try expect.equal(Records.fromRaw(7), try journal.verify(io));
+}
+
+test "a segment dropped whose unlink was not synced is out of the log, and the next drop syncs it first" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, small(4, 1024));
+    defer journal.deinit(hooked.io());
+    for (1..13) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    hooked.setPlan(&failed);
+    try expect.failure(error.InputOutput, journal.dropSegmentsBefore(hooked.io(), Seq.fromRaw(8)));
+    hooked.setPlan(&.{});
+
+    // The one that went is not read for, and the one after it is still here.
+    try expect.equal(Seq.fromRaw(5), try journal.oldestSeq(hooked.io()));
+    try expect.equal(Records.fromRaw(8), try journal.verify(hooked.io()));
+    try testing.expect(!ws.exists(try ws.segment(1)));
+    try testing.expect(ws.exists(try ws.segment(5)));
+
+    const before = hooked.count(.sync_dir);
+    try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(hooked.io(), Seq.fromRaw(8)));
+    try expect.equal(before + 2, hooked.count(.sync_dir));
+    try expect.equal(Seq.fromRaw(9), try journal.oldestSeq(hooked.io()));
+    try expect.equal(Seq.fromRaw(13), try journal.append(hooked.io(), .fromRaw(13), created(13, "after")));
+}
+
 test "reconcile hands a sink the record that survived a failed write" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();
