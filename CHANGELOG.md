@@ -17,7 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Pins airlock 0.8.3.
+- Pins strand 0.16.2 and airlock 0.8.3.
 - The index beside a segment (`.idx`) is format 4: its header has a checksum of its own, the checksum of the segment's last record, the newest commit that says what was durable before it, and whether the segment was synced before it was written. One in an older format is built again the first time it is needed, as before; 0.11 does the same with one of these.
 
 - A writer's open reads the whole of the newest segment after a close under `.never`, where it took the segment's index: a power cut may have left a hole that neither the segment's length nor its last record shows. After a close under another policy it takes the index as before.
