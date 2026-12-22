@@ -1764,6 +1764,31 @@ test "a finish refuses while the journal is latched, and one that fails latches 
     }
 }
 
+test "a finish refuses while the journal is latched by a write that failed, and syncs nothing" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const hooked = try Seam.create(testing.allocator, fio.io(), .{});
+    defer hooked.destroy();
+    const io = hooked.io();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    _ = try journal.append(io, .fromRaw(1), created(1, "before"));
+    try fio.setPlan(&.{writes_fail});
+    const refused = journal.append(io, .fromRaw(2), created(2, "refused"));
+    try fio.setPlan(&.{});
+    try expect.failure(error.InputOutput, refused);
+    try testing.expect((try journal.status(io)).persistence_failed);
+
+    // The record refused is in the buffer still, and would go to the disk.
+    const before = hooked.syncs();
+    try expect.failure(error.WriteFailed, journal.finish(io));
+    try expect.equal(before, hooked.syncs());
+    try expect.equal(Seq.fromRaw(1), try journal.reconcile(io));
+    try journal.finish(io);
+}
+
 test "a cursor waits for the records it covers to be durable, and for no others" {
     const io = testing.io;
     var ws = try Workspace.init("log");
@@ -9429,11 +9454,13 @@ test "a hole a later record proves was synced is refused, and the file left" {
 
 test "a changed record before what a power cut left is refused, and the file left" {
     const io = testing.io;
+    // An entry for each record, or the tail of one would read the others.
+    const interval = Bytes.fromRaw(16);
     for ([_]enum { hole, batch, fragment }{ .hole, .batch, .fragment }) |left| {
         var ws = try Workspace.init("log");
         defer ws.deinit();
         {
-            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .on_segment });
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .on_segment, .index_interval_bytes = interval });
             defer journal.deinit(io);
             for (1..5) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
             if (left == .batch) {
@@ -9452,7 +9479,7 @@ test "a changed record before what a power cut left is refused, and the file lef
         try ws.write(try ws.segment(1), bytes);
         // Whether the tail reaches back to the changed record or not.
         for ([_]u64{ 1, 1024 }) |tail_records| {
-            try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{ .tail_records = Records.fromRaw(tail_records) }));
+            try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{ .tail_records = Records.fromRaw(tail_records), .index_interval_bytes = interval }));
             try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
         }
     }
@@ -9984,6 +10011,32 @@ test "a last record that was synced is not dropped by an open with another index
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
     try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+}
+
+test "a hole in what was synced is not cut by an open with another index interval" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        // No record says that the ones before it were synced: the index alone does.
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .on_segment, .index_interval_bytes = Bytes.fromRaw(64) });
+        defer journal.deinit(io);
+        for (1..7) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+    }
+    try testing.expect(try sealedSynced(&ws, 1));
+    const bytes = try ws.read(try ws.segment(1));
+    @memset(bytes[std.mem.find(u8, bytes, "{\"seq\":3,").?..][0..20], 0);
+    try ws.write(try ws.segment(1), bytes);
+    // The last record is whole, and is the one the index names.
+    for (0..2) |_| {
+        try expect.failure(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{}));
+        try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
+    }
+    // With no index the scan decides, and it is what a power cut can leave.
+    try ws.root.deleteFile(io, try ws.index(1));
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
 }
 
 test "an index does not say that a segment whose first line no sync covered was synced" {

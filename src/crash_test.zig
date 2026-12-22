@@ -562,7 +562,9 @@ const Reopened = struct {
 
     /// What a power cut can leave for an open to cut and to trim: zeros after
     /// the older of two segments, space reserved whose trim did not last, and
-    /// an atomic batch in the newest whose last record is not there.
+    /// an atomic batch in the newest whose last record is not there. Whole
+    /// records of it are, one after the other: cut and not synced, the second
+    /// would be back behind what is left of the first, under the next append.
     fn left(base: Io, s: *Reopened) !void {
         const gpa = s.sim.allocator();
         const h = try Seam.create(gpa, base, .{ .trace = .off });
@@ -576,7 +578,7 @@ const Reopened = struct {
         s.acknowledged = 3;
         try journal.finish(io);
         const whole = try segmentLength(io, 3);
-        _ = try journal.appendAll(io, &.{ .{ .at = .fromRaw(4), .event = long(4) }, .{ .at = .fromRaw(5), .event = long(5) } }, .atomic);
+        _ = try journal.appendAll(io, &.{ .{ .at = .fromRaw(4), .event = long(4) }, .{ .at = .fromRaw(5), .event = long(5) }, .{ .at = .fromRaw(6), .event = long(6) } }, .atomic);
         journal.deinit(io);
 
         s.older = try segmentLength(io, 1);
@@ -585,7 +587,7 @@ const Reopened = struct {
         const zeros: [1024]u8 = @splat(0);
         try older.writePositionalAll(io, &zeros, s.older);
         try older.sync(io);
-        // The two are as long as each other: the first, and some of the second.
+        // They are as long as each other: the first two, and some of the third.
         const newest = try openSegment(io, 3);
         defer newest.close(io);
         try newest.setLength(io, whole + (try segmentLength(io, 3) - whole) * 3 / 4);
