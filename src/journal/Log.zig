@@ -525,7 +525,8 @@ sync_failed: bool,
 /// it, so one handle is the whole of the win and a cache is not needed.
 held_index: ?HeldIndex,
 /// What `load` found to repair and has not written yet: the zeros a crash
-/// left in a sealed segment, the segments an interrupted rotation or
+/// left in a sealed segment, the commit it left unfinished in the newest, the
+/// segments an interrupted rotation or
 /// compaction left behind. A refused open must leave the files as it found
 /// them, and what refuses it may come after `load` (a later segment, the
 /// journal's own reading), so the repairs wait for `settle`.
@@ -549,6 +550,8 @@ const Repair = union(enum) {
     trim: struct { base_seq: Seq, bytes: Bytes },
     /// Unlink a segment's files, durably, before the next is removed.
     drop: Seq,
+    /// Cut the newest segment back to its last whole commit.
+    cut: Bytes,
 };
 
 /// The two open files that make up the newest segment.
@@ -740,6 +743,13 @@ pub fn settle(log: *Self, io: Io) Self.OpenError!void {
             if (!named) try log.syncDir(io);
             named = true;
             try log.dropSegment(io, base_seq);
+        },
+        .cut => |bytes| {
+            const file = log.active.?.file.borrow();
+            try file.setLength(io, bytes.raw());
+            // Or a power cut could bring what was cut back under what is
+            // appended in its place.
+            if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file.*, .full);
         },
     };
     // What goes on from here goes on without a segment an earlier change
@@ -1845,6 +1855,9 @@ const Scanned = struct {
     chain: u32,
     /// `IndexHeader.proof`, of the whole records.
     proof: ?Seq = null,
+    /// What is wrong with the first line that is no hole, is not whole, and
+    /// has a whole record after it.
+    damage: ?error{ CorruptRecord, ChecksumMismatch } = null,
     /// Where the records start: the length of the header line.
     header_bytes: Bytes,
     /// How the segment ends, which is asked of the newest one: every other
@@ -1911,6 +1924,8 @@ const Ending = struct {
     /// The lines no whole record has followed yet that are not whole and
     /// hold no zero byte, which no power cut leaves.
     unwhole: ?struct { at: Scanned.At, damage: Damage, alone: bool } = null,
+    /// `Scanned.damage`: the first of those lines, once a whole one followed.
+    damage: ?Damage = null,
     /// `Scanned.proof`. A stub has lost what its record said, and says nothing.
     proof: ?Seq = null,
 
@@ -1936,6 +1951,9 @@ const Ending = struct {
             else
                 .{ .at = from, .damage = damage, .alone = true },
             .whole => |head| {
+                if (ending.unwhole) |u| if (ending.damage == null) {
+                    ending.damage = u.damage;
+                };
                 ending.unwhole = null;
                 const in = head.batch orelse {
                     ending.batch = null;
@@ -2108,6 +2126,7 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, place: enum { sealed, newes
     scanned.partial_bytes = try writtenBetween(io, file, scanned.complete_bytes, segment.bytes);
     scanned.end = ending.end(scanned.partial_bytes);
     scanned.proof = ending.proof;
+    scanned.damage = ending.damage;
     // One record with no readable timestamp and the pair says nothing, because
     // a range that does not cover every record cannot be used to skip one.
     if (!timed) scanned.times = .unknown;
@@ -3261,7 +3280,7 @@ fn openActive(log: *Self, io: Io) OpenError!void {
     // A file with no complete header is a creation that did not finish.
     // The attempt owns and closes its files before a fresh creation begins.
     if (try log.fileLength(io, &name) != values.no_bytes) {
-        if (try log.resumeActive(io, segment)) |active| {
+        if (try log.resumeActive(io, segment, null)) |active| {
             log.active = active;
             return;
         }
@@ -3277,12 +3296,15 @@ fn openActive(log: *Self, io: Io) OpenError!void {
 /// Return a fully opened active segment, or null when its torn header needs
 /// replacing. Until success this scope alone owns both files, so a failed
 /// replacement can never release the files of the previous attempt again.
-fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
+///
+/// What a power cut left is cut by `settle`: here the segment is taken as it
+/// will be then, `kept` bytes of it once a scan has found where it ends.
+fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?Active {
     const name = segmentName(segment_extension, segment.base_seq);
     var transferred = false;
     const file = try log.dir.borrow().createFile(io, &name, .{ .read = true, .truncate = false });
     defer if (!transferred) file.close(io);
-    segment.bytes = .fromRaw(try file.length(io));
+    segment.bytes = kept orelse .fromRaw(try file.length(io));
 
     // A close seals the active segment's index with the exact length it
     // describes, and an index that describes this file at this length was
@@ -3291,7 +3313,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
     // no power cut has taken any, which is what a scan would go and find out.
     // So a clean restart takes it and the scan is skipped altogether, and one
     // that does not say it, as `.never` leaves it, is not looked at.
-    if (try log.resumeIndex(io, segment.*)) |taken| {
+    if (kept == null) if (try log.resumeIndex(io, segment.*)) |taken| {
         var resumed = taken;
         defer if (!transferred) resumed.file.deinit(io);
         // The header line and the chain still have to be read, but that is
@@ -3319,7 +3341,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
                 .found_synced = true,
             };
         }
-    }
+    };
 
     // The index has no durability of its own, so the active segment's is
     // rebuilt here, from the bytes that are actually in the file. It is opened
@@ -3349,6 +3371,9 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
         .unfinished, .holed, .torn => |at| at,
         .damaged => |err| return err,
     };
+    // Damage further back is a read's to refuse, but nothing is cut from a
+    // segment that has it: no power cut left it as it is.
+    if (cut_at != null or scanned.partial_bytes != values.no_bytes) if (scanned.damage) |err| return err;
     if (log.options.on_truncated == .fail) switch (scanned.end) {
         .whole => if (scanned.partial_bytes != values.no_bytes) return error.TruncatedRecord,
         .unfinished => return error.TruncatedRecord,
@@ -3359,15 +3384,13 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
     if (cut_at) |at| {
         // The commit that did not finish goes, whole for an atomic batch and
         // from its first hole for any other. The index just built names what
-        // was dropped, so the segment, as it now is, is read again: it ends in
+        // is dropped, so the segment, as it will be, is read again: it ends in
         // a whole record, and there is nothing more to cut.
-        try file.setLength(io, at.complete_bytes.raw());
-        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);
-        segment.bytes = at.complete_bytes;
+        try log.pending.append(log.gpa, .{ .cut = at.complete_bytes });
         file.close(io);
         index_file.close(io);
         transferred = true;
-        const again = try log.resumeActive(io, segment);
+        const again = try log.resumeActive(io, segment, at.complete_bytes);
         log.dropped_bytes = values.plus(values.minus(scanned.complete_bytes, at.complete_bytes), scanned.partial_bytes);
         return again;
     }
@@ -3377,10 +3400,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
     var preallocated = segment.bytes;
     if (scanned.partial_bytes != values.no_bytes) {
         log.dropped_bytes = scanned.partial_bytes;
-        try file.setLength(io, scanned.complete_bytes.raw());
-        // Or a power cut could bring the fragment back under what is
-        // appended in its place.
-        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);
+        try log.pending.append(log.gpa, .{ .cut = scanned.complete_bytes });
         preallocated = scanned.complete_bytes;
     }
     segment.bytes = scanned.complete_bytes;

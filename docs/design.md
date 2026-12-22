@@ -184,10 +184,16 @@ newest segment, and only once:
 - A cut inside an atomic batch goes back to the batch's first record, so a batch is
   there whole or not at all. A `.group` batch keeps the prefix before the cut.
 - The final line may also be cut short, or not match its checksum with no zero byte in
-  it: it is dropped. Anywhere else a mismatch is no power cut, and is refused.
+  it: it is dropped. Anywhere else a mismatch is no power cut, and is refused: by the read
+  that meets it, or by the open when there is something to cut as well, whichever record
+  it is in.
 
 What is dropped is counted in `dropped_bytes`. Under `.fail`, and by a reader, the same
-log is refused. A refused open leaves every file as it was.
+log is refused. A refused open leaves every segment as it was: what is to be cut or
+removed is written down as the files are read (`Log.pending`) and done last, once nothing
+is left that could refuse (`Log.settle`). Two things are written before that, and neither
+holds a record: a newest segment's first line, where it never reached the disk, and an
+index built again.
 
 One case cannot be told apart: after an unclean stop, a zeroed sector in the last commit
 looks like a power cut inside it, and the commit is cut from there though its sync may

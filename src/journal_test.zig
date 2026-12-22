@@ -9168,6 +9168,106 @@ test "a hole a later record proves was synced is refused, and the file left" {
     }
 }
 
+test "a changed record before what a power cut left is refused, and the file left" {
+    const io = testing.io;
+    for ([_]enum { hole, batch, fragment }{ .hole, .batch, .fragment }) |left| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .on_segment });
+            defer journal.deinit(io);
+            for (1..5) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+            if (left == .batch) {
+                const entries = atomicEntries();
+                _ = try journal.appendAll(io, &entries, .atomic);
+            } else for (5..7) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+        }
+        try ws.root.deleteFile(io, try ws.index(1));
+        var bytes = try ws.read(try ws.segment(1));
+        bytes[std.mem.find(u8, bytes, "{\"seq\":3,").? + std.mem.find(u8, bytes[std.mem.find(u8, bytes, "{\"seq\":3,").?..], "name").?] = 'N';
+        switch (left) {
+            .hole => @memset(bytes[std.mem.find(u8, bytes, "{\"seq\":5,").?..][0..20], 0),
+            .batch => bytes = bytes[0..std.mem.find(u8, bytes, "{\"seq\":7,").?],
+            .fragment => bytes = bytes[0 .. bytes.len - 10],
+        }
+        try ws.write(try ws.segment(1), bytes);
+        // Whether the tail reaches back to the changed record or not.
+        for ([_]u64{ 1, 1024 }) |tail_records| {
+            try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{ .tail_records = Records.fromRaw(tail_records) }));
+            try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
+        }
+    }
+}
+
+test "an open refused after it found what a power cut left cuts nothing, and an accepted one cuts it" {
+    const io = testing.io;
+    for ([_]enum { hole, fragment }{ .hole, .fragment }) |left| for ([_]enum { schema, snapshot, verify }{ .schema, .snapshot, .verify }) |refusal| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            var options = small(4, 1024);
+            options.sync = .on_segment;
+            options.schema_version = if (refusal == .schema) 2 else 1;
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..9) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+        }
+        try ws.root.deleteFile(io, try ws.index(5));
+        var bytes = try ws.read(try ws.segment(5));
+        switch (left) {
+            .hole => @memset(bytes[std.mem.find(u8, bytes, "{\"seq\":7,").?..][0..20], 0),
+            .fragment => bytes = bytes[0 .. bytes.len - 10],
+        }
+        try ws.write(try ws.segment(5), bytes);
+
+        const older = try ws.read(try ws.segment(1));
+        var options: Journal.Options = .{ .tail_records = Records.fromRaw(1) };
+        switch (refusal) {
+            .schema => {
+                try expect.failure(error.NewerSchema, Journal.open(testing.allocator, io, ws.path, options));
+                options.schema_version = 2;
+            },
+            .snapshot => {
+                const snapshot = try std.mem.concat(testing.allocator, u8, &.{ ws.name, "/snapshot" });
+                defer testing.allocator.free(snapshot);
+                try ws.write(snapshot, "not a snapshot");
+                if (Journal.openWithSnapshot(testing.allocator, io, ws.path, options)) |opened| {
+                    opened.journal.deinit(io);
+                    return error.TestExpectedError;
+                } else |_| {}
+                try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(5)));
+                try ws.root.deleteFile(io, snapshot);
+            },
+            .verify => {
+                const changed = try testing.allocator.dupe(u8, older);
+                defer testing.allocator.free(changed);
+                changed[std.mem.find(u8, changed, "name").?] = 'N';
+                try ws.write(try ws.segment(1), changed);
+                options.verify = .full;
+                try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, options));
+                try ws.write(try ws.segment(1), older);
+            },
+        }
+        try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(5)));
+
+        const kept: u64 = if (left == .hole) 6 else 7;
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(kept), try journal.lastSeq(io));
+            try testing.expect((try journal.status(io)).dropped_bytes != Bytes.fromRaw(0));
+            const cut = try ws.read(try ws.segment(5));
+            const next = if (left == .hole) std.mem.findScalar(u8, bytes, 0).? else std.mem.findScalarLast(u8, bytes, '\n').? + 1;
+            try testing.expectEqualStrings(bytes[0..next], cut);
+            _ = try journal.append(io, .fromRaw(9), created(9, "after"));
+        }
+        options.on_truncated = .fail;
+        const again = try Journal.open(testing.allocator, io, ws.path, options);
+        defer again.deinit(io);
+        try expect.equal(Records.fromRaw(kept + 1), try again.verify(io));
+    };
+}
+
 test "one changed record at the end is dropped, and two are refused" {
     const io = testing.io;
     for ([_][]const []const u8{ &.{"five"}, &.{ "four", "five" } }) |changed| {
