@@ -403,7 +403,8 @@ fn denseIndex(segment: []const u8, base_seq: u64, records: u64) ![]u8 {
     std.mem.writeInt(u64, out.items[32..40], base_seq, .little);
     std.mem.writeInt(u64, out.items[40..48], records, .little);
     std.mem.writeInt(u32, out.items[48..52], 0, .little);
-    std.mem.writeInt(u32, out.items[52..56], 1, .little);
+    // The timestamps rise, and the segment was synced.
+    std.mem.writeInt(u32, out.items[52..56], 3, .little);
 
     var offset = std.mem.findScalar(u8, segment, '\n').? + 1;
     for (0..records) |ordinal| {
@@ -3335,7 +3336,7 @@ test "a clean close leaves an index the next open takes rather than rebuilds" {
     defer ws.deinit();
 
     {
-        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .on_segment });
         defer journal.deinit(io);
         for (1..2_001) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
         try expect.equal(@as(usize, 1), (try journal.segmentCount(io)));
@@ -3354,7 +3355,7 @@ test "a clean close leaves an index the next open takes rather than rebuilds" {
     try ws.write(try ws.index(1), marked);
 
     {
-        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .on_segment });
         defer journal.deinit(io);
         try expect.equal(Seq.fromRaw(2_000), try journal.lastSeq(io));
         _ = try journal.append(io, .fromRaw(2_001), created(2_001, "n"));
@@ -7497,14 +7498,14 @@ test "sealed and active seeks both read an index and skip the segment prefix" {
     }
 }
 
-test "opening a log that was closed cleanly costs no scan of it" {
+test "opening a log that was synced and closed costs no scan of it, and one closed under .never costs one" {
     const io = testing.io;
     var ws = try Workspace.init("log");
     defer ws.deinit();
 
     const count = 2_000;
-    const options: Journal.Options = .{
-        .sync = .never,
+    var options: Journal.Options = .{
+        .sync = .on_segment,
         .tail_records = Records.fromRaw(8),
         .max_segment_bytes = Bytes.fromRaw(1 << 30),
     };
@@ -7525,6 +7526,21 @@ test "opening a log that was closed cleanly costs no scan of it" {
     // one, of the one segment -- and it builds the index again, so the
     // open after it scans nothing either.
     try ws.root.deleteFile(io, try ws.index(1));
+    try expect.equal(@as(u64, 1), try openScans(&ws, options));
+    try expect.equal(@as(u64, 0), try openScans(&ws, options));
+
+    // `.never` takes that index too, and leaves one that does not say the
+    // segment was synced once it has appended: a power cut may have taken a
+    // part of it, and the next open looks, whatever its policy.
+    options.sync = .never;
+    try expect.equal(@as(u64, 0), try openScans(&ws, options));
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(count + 1), created(count + 1, "a name"));
+    }
+    try expect.equal(@as(u64, 1), try openScans(&ws, options));
+    options.sync = .on_segment;
     try expect.equal(@as(u64, 1), try openScans(&ws, options));
     try expect.equal(@as(u64, 0), try openScans(&ws, options));
 }
@@ -9023,16 +9039,35 @@ test "a record says when a record before its commit was not durable yet" {
         try testing.expectEqualStrings(".u", try unsyncedMarks(try ws.read(try ws.segment(4)), &marks));
     }
     {
-        // What another process left may be in the file and nowhere else.
-        var ws = try Workspace.init("reopened");
+        // What another process left may be in the file and nowhere else,
+        // unless its close says that it was synced. A record that is to be
+        // durable waits for a sync of it, and one deferred says so.
+        for ([_]bool{ true, false }, [_][]const u8{ ".........", "...u..u.." }) |closed, want| {
+            var ws = try Workspace.init("reopened");
+            defer ws.deinit();
+            for (0..3) |i| {
+                if (i != 0 and !closed) try ws.root.deleteFile(io, try ws.index(1));
+                const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .always });
+                defer journal.deinit(io);
+                _ = try journal.appendDeferred(io, .fromRaw(1), created(1, "n"));
+                // The deferred record is synced by this, and says nothing yet.
+                try journal.finish(io);
+                _ = try journal.append(io, .fromRaw(2), created(2, "n"));
+                _ = try journal.append(io, .fromRaw(3), created(3, "n"));
+            }
+            try testing.expectEqualStrings(want, try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+        }
+        // With no `finish` between, the first durable one still says nothing.
+        var ws = try Workspace.init("killed");
         defer ws.deinit();
-        for (1..4) |i| {
+        for (0..3) |i| {
+            if (i != 0) try ws.root.deleteFile(io, try ws.index(1));
             const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .always });
             defer journal.deinit(io);
-            _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
-            _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+            for (0..i) |_| _ = try journal.appendDeferred(io, .fromRaw(1), created(1, "n"));
+            _ = try journal.append(io, .fromRaw(2), created(2, "n"));
         }
-        try testing.expectEqualStrings("..u.u.", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+        try testing.expectEqualStrings(".u.uu.", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
     }
 }
 
@@ -9309,12 +9344,13 @@ fn durableAt(io: Io, ws: *Workspace) !Seq {
     return quiescent(journal).log.durable;
 }
 
-/// `durableAt`, the same from the indexes there are and with none.
-fn expectDurable(ws: *Workspace, bases: []const u64, durable: u64) !void {
+/// `durableAt` with the indexes the journal was closed with, which may say
+/// that all of it was synced, and with none, from the records alone.
+fn expectDurable(ws: *Workspace, bases: []const u64, closed: u64, records: u64) !void {
     const io = testing.io;
-    try expect.equal(Seq.fromRaw(durable), try durableAt(io, ws));
+    try expect.equal(Seq.fromRaw(closed), try durableAt(io, ws));
     for (bases) |base| try ws.root.deleteFile(io, try ws.index(base));
-    try expect.equal(Seq.fromRaw(durable), try durableAt(io, ws));
+    try expect.equal(Seq.fromRaw(records), try durableAt(io, ws));
 }
 
 test "an open takes for durable what is before the newest commit without u, wherever it is" {
@@ -9330,7 +9366,7 @@ test "an open takes for durable what is before the newest commit without u, wher
             defer journal.deinit(io);
             for (1..5) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
         }
-        try expectDurable(&ws, &.{ 1, 3 }, 3);
+        try expectDurable(&ws, &.{ 1, 3 }, 4, 3);
     }
     {
         // An atomic batch proves what is before its first record.
@@ -9343,7 +9379,7 @@ test "an open takes for durable what is before the newest commit without u, wher
             const entries = [_]Journal.Entry{ .{ .at = .fromRaw(2), .event = created(2, "n") }, .{ .at = .fromRaw(3), .event = created(3, "n") }, .{ .at = .fromRaw(4), .event = created(4, "n") } };
             _ = try journal.appendAll(io, &entries, .atomic);
         }
-        try expectDurable(&ws, &.{1}, 1);
+        try expectDurable(&ws, &.{1}, 4, 1);
     }
     {
         // Three segments under `.never`: there is none.
@@ -9354,7 +9390,7 @@ test "an open takes for durable what is before the newest commit without u, wher
             defer journal.deinit(io);
             for (1..6) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
         }
-        try expectDurable(&ws, &.{ 1, 3, 5 }, 0);
+        try expectDurable(&ws, &.{ 1, 3, 5 }, 0, 0);
     }
     {
         // Synced for a cursor half-way, in a segment that has been left since.
@@ -9369,7 +9405,7 @@ test "an open takes for durable what is before the newest commit without u, wher
             try reader.commit(io, .fromRaw(3));
             for (4..8) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
         }
-        try expectDurable(&ws, &.{ 1, 3, 5, 7 }, 3);
+        try expectDurable(&ws, &.{ 1, 3, 5, 7 }, 3, 3);
     }
 }
 
@@ -9386,7 +9422,7 @@ test "a stub proves nothing of what is before it" {
         try journal.compact(io, Seq.fromRaw(0));
     }
     try testing.expect(std.mem.find(u8, try ws.read(try ws.segment(3)), "\"sc\":") != null);
-    try expectDurable(&ws, &.{ 1, 3, 5 }, 0);
+    try expectDurable(&ws, &.{ 1, 3, 5 }, 0, 0);
 }
 
 test "an index of other records as many and as long is not believed" {
@@ -9436,9 +9472,9 @@ fn appendAlone(hooked: *Seam, ws: *Workspace, id: u32) ![2]u32 {
     return .{ hooked.syncs() - before[0], hooked.count(.sync_dir) - before[1] };
 }
 
-test "one append in each open costs one sync, and one of what is before it once in a segment that proves nothing" {
+test "one append in each open costs one sync, and one more where nothing says that what is before it was synced" {
     const Before = enum { nothing, never, header };
-    for ([_]Before{ .nothing, .never, .header }) |before| {
+    for ([_]Before{ .nothing, .never, .header }) |before| for ([_]bool{ true, false }) |closed| {
         var ws = try Workspace.init("log");
         defer ws.deinit();
         const hooked = try Seam.create(testing.allocator, testing.io, .{});
@@ -9450,16 +9486,150 @@ test "one append in each open costs one sync, and one of what is before it once 
             for (1..3) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "n"));
             if (before == .header) try journal.compact(io, Seq.fromRaw(2));
         }
+        const base: u64 = if (before == .header) 3 else 1;
         for (3..8) |id| {
-            // The segment and its name, before the first record goes in.
-            const first = before != .nothing and id == 3;
+            // What a process that was killed leaves: no index that says what
+            // is in the segment.
+            const first = id == 3;
+            if (!closed and !(first and before == .nothing)) try ws.root.deleteFile(io, try ws.index(base));
+            const new = first and before == .nothing;
+            const told = new or (closed and !(first and before == .never));
+            // The name too, where no record in the segment says it is durable.
+            const named = told or !(first and before != .nothing);
             const cost = try appendAlone(hooked, &ws, @intCast(id));
-            try expect.equal(@as(u32, if (first) 3 else 1), cost[0]);
-            try expect.equal(@as(u32, if (first) 1 else 0), cost[1]);
+            try expect.equal(@as(u32, 1) + @intFromBool(!told) + @intFromBool(!named), cost[0]);
+            try expect.equal(@as(u32, @intFromBool(!named)), cost[1]);
         }
+        // Each open's record proves what the one before it left.
+        var marks: [8]u8 = undefined;
+        const written = try unsyncedMarks(try ws.read(try ws.segment(base)), &marks);
+        try testing.expectEqualStrings(".....", written[written.len - 5 ..]);
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
         _ = try journal.verify(io);
+    };
+}
+
+test "damage to a record a process that has ended had synced is refused, one append in each open" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    // Each process killed once its append had returned.
+    for (1..7) |id| {
+        if (id != 1) try ws.root.deleteFile(io, try ws.index(1));
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+    }
+    try ws.root.deleteFile(io, try ws.index(1));
+    const bytes = try ws.read(try ws.segment(1));
+    const at = std.mem.find(u8, bytes, "{\"seq\":3,").?;
+    @memset(bytes[at..][0..40], 0);
+    try ws.write(try ws.segment(1), bytes);
+    try expectRefusedWhole(&ws, &.{1}, 0, error.CorruptRecord);
+}
+
+test "a hole in a segment closed under .never is found by the next open, wherever it is" {
+    const io = testing.io;
+    const count = 400;
+    for ([_]enum { middle, last }{ .middle, .last }) |where| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
+            defer journal.deinit(io);
+            for (1..count + 1) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+        }
+        // The power goes: the file keeps its length and its index, and not
+        // one of its sectors.
+        const bytes = try ws.read(try ws.segment(1));
+        const at = if (where == .middle) bytes.len / 2 else bytes.len - 512;
+        @memset(bytes[at..][0..512], 0);
+        try ws.write(try ws.segment(1), bytes);
+        const kept = std.mem.count(u8, bytes[0..at], "\n") - 1;
+
+        const options: Journal.Options = .{ .tail_records = Records.fromRaw(8) };
+        for (1..3) |added| {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(kept + added - 1), try journal.lastSeq(io));
+            try expect.equal(added == 1, (try journal.status(io)).dropped_bytes != Bytes.fromRaw(0));
+            _ = try journal.append(io, .fromRaw(1), created(1, "after"));
+        }
+        // As a kill leaves it: there is no hole before the proof.
+        try ws.root.deleteFile(io, try ws.index(1));
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        try expect.equal(Records.fromRaw(kept + 2), try journal.verify(io));
+    }
+}
+
+test "a last record that was synced and does not read back is refused, never dropped" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        for (1..4) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+    }
+    const bytes = try ws.read(try ws.segment(1));
+    bytes[std.mem.findLast(u8, bytes, "name").?] = 'N';
+    try ws.write(try ws.segment(1), bytes);
+    // Refused, it is refused again: the index that says it was synced stays.
+    for (0..2) |_| {
+        try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{}));
+        try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
+    }
+}
+
+/// Whether the index of the segment `base` says the segment was synced.
+fn sealedSynced(ws: *Workspace, base: u64) !bool {
+    return std.mem.readInt(u32, (try ws.read(try ws.index(base)))[52..56], .little) & 2 != 0;
+}
+
+test "an index says its segment was synced after a sync that came back clean, and only then" {
+    const io = testing.io;
+    const failed = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
+    for ([_]enum { closed, finished, never, cursor, lost }{ .closed, .finished, .never, .cursor, .lost }) |how| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const hooked = try Seam.create(testing.allocator, io, .{});
+        defer hooked.destroy();
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{ .sync = switch (how) {
+            .closed, .finished => .on_segment,
+            .never, .cursor => .never,
+            .lost => .always,
+        } });
+        {
+            defer journal.deinit(hooked.io());
+            _ = try journal.appendDeferred(hooked.io(), .fromRaw(1), created(1, "n"));
+            switch (how) {
+                .closed, .never => {},
+                .finished => {
+                    try journal.finish(hooked.io());
+                    try testing.expect(try sealedSynced(&ws, 1));
+                },
+                .cursor => {
+                    const reader = try journal.tailer(hooked.io(), "reports");
+                    defer reader.deinit();
+                    try reader.commit(hooked.io(), .fromRaw(1));
+                },
+                // Closed with no `reconcile`: the close's own sync says nothing.
+                .lost => {
+                    hooked.setPlan(&failed);
+                    try expect.failure(error.InputOutput, journal.finish(hooked.io()));
+                    hooked.setPlan(&.{});
+                },
+            }
+        }
+        const synced = how != .never and how != .lost;
+        try expect.equal(synced, try sealedSynced(&ws, 1));
+        // An open that appends nothing takes nothing back.
+        const before = try ws.read(try ws.index(1));
+        const again = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer again.deinit(io);
+        if (synced) try testing.expectEqualSlices(u8, before, try ws.read(try ws.index(1)));
     }
 }
 

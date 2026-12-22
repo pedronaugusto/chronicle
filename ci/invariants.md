@@ -46,7 +46,8 @@
   the journal sequence. Tailer cursor updates are explicit and may move backwards.
 - A writer publishes a snapshot or a cursor only once the records it covers are
   durable (`Log.syncThrough`), under every sync policy; `Log.durable` is the newest
-  record known to be. Only an open sets it, from the newest commit without `"u":1`, and
+  record known to be. Only an open sets it, from an index that says its segment was synced or
+  from the newest commit without `"u":1`, and
   only `Log.syncRecords` moves it, once everything before is durable, names included.
 - The allocating encoding writer installs only its own vtable, and records
   allocation failures without confusing them with a stringify hook's refusal.

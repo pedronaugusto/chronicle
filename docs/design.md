@@ -151,16 +151,18 @@ durable, the newest segment's name, and the newest segment, in that order.
 
 **An open derives it from the records.** The newest whole record without `u` says that
 everything before its commit is durable, under whatever policy it was written, so the log
-starts there. What comes after may be what a process that has ended never synced; the
-first commit syncs it, sealed segments included. That newest record can be in an older
-segment only when the newest holds nothing but its header, or nothing but records with
-`u`. Into such a segment the first record that is to be durable goes after a sync of what
-is before it, under every policy but `.never`, and carries none: one sync in the segment's
-life, where each later open would have to ask again.
+starts there, unless the newest segment's index says that all of it was synced (below).
+What comes after may be what a process that has ended never synced, and the first record
+that is to be durable goes after a sync of it, sealed segments included, under every
+policy but `.never`. So that record never carries `u`, and proves what it found. If it
+did carry one, a program that appends one record in each run would write a segment of
+them, and damage in the middle of it would pass for a power cut. The price is one more
+sync after a kill, once in an open, and only in one that appends. The same goes for the
+first record into a segment that holds nothing but its header, or nothing but records
+with `u`.
 
-In any other segment the first record an open appends carries `u`, since nothing says
-whether the one before it was synced, and costs no sync but its own. A stub says nothing:
-its record's `u` went with its event.
+A record appended by `appendDeferred` as the first of such an open carries `u`: it waits
+for no sync. A stub says nothing: its record's `u` went with its event.
 
 Not covered, since the files cannot say it, and each taken for durable:
 
@@ -221,8 +223,22 @@ newest commit without `u` in its segment, so an open that has to look at an olde
 reads no records. It holds the checksum of the segment's last record too, which must be
 the root of the segment after it: after a power cut an older index can come back that is
 of other records, as many and as long. A CRC covers the header, and its spare bytes must
-be zero. An index that is lost, or not of these records, is built again from them, which
-gives the same answer for one read of the segment.
+be zero. An index that is lost, or not of these records, is built again from them, for one
+read of the segment.
+
+**An index also says that its segment was synced.** One bit in the header, set by a
+rotation, `finish` or a close once a sync of the segment has come back clean, and by
+nothing else: not under `.never`, unless a cursor or a snapshot had it synced, not after a
+sync that failed, and not in an index built again. A writer's open takes the newest
+segment's index only with that bit, and then takes every record for durable, reads none of
+them but the last, and carries on with no sync of its own. A last record that does not
+read back is damage there, and refused: no power cut takes a record that was synced.
+Without the bit the segment is read once, because a power cut may have left a hole in it
+that its length and its last record do not show. The header stays as it is until a record
+is appended, so an open that is refused, or killed before it appends, loses nothing.
+
+`truncateAfter` is the one change that can bring a segment back to a length it had, with
+other records. It removes the index, durably, before it lets a record be appended.
 
 ## Streams
 

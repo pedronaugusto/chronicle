@@ -192,8 +192,12 @@ pub const Sync = enum {
     /// loses nothing by it; after a power cut the journal may not open, since
     /// a sealed segment, or the first line of the newest, may not have reached
     /// the disk. `.on_segment` is the cheap policy whose journal always opens.
-    /// One sync is made all the same, of the directory's name when the journal
-    /// is created.
+    /// When the journal is created its directory's name is synced all the
+    /// same, and so is the first segment's.
+    ///
+    /// A writer's open reads the whole of the newest segment after a close
+    /// under this policy, where one after a synced close takes the segment's
+    /// index: nothing says that a power cut since has not taken a part of it.
     ///
     /// Opened later under another policy, the journal finds what was never
     /// synced from what its records say, and the first commit syncs it. Records
@@ -261,6 +265,7 @@ fn syncWritten(log: *Self, io: Io, which: Which, level: airlock.Level) (airlock.
     if (which == .sealed) return;
     log.flushed = try syncFile(io, log.options.blocking, log.active.?.file.borrow().*, level);
     log.durable = newest.last_seq;
+    log.vouched = true;
 }
 
 /// Whether this process may write to the log.
@@ -508,6 +513,10 @@ durable: Seq,
 /// Whether the newest segment's name may be only in memory: made under
 /// `Options.sync = .never`, or found by an open, which cannot tell.
 name_unsynced: bool,
+/// Whether everything the last open found is known to have been synced: the
+/// index said so, or a sync of it has returned since. Until then the first
+/// record that is to be durable waits for one (`admit`).
+vouched: bool,
 /// Whether a sync of the records has failed and they have not been written
 /// again since (`writeAgain`).
 sync_failed: bool,
@@ -554,6 +563,8 @@ const Active = struct {
     preallocated: Bytes,
     /// The index being filled beside the records.
     builder: Builder,
+    /// Whether the log found it as a sync left it: its index said so.
+    found_synced: bool = false,
 };
 
 //========================================================================
@@ -636,6 +647,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .flushed = null,
         .durable = values.beginning,
         .name_unsynced = true,
+        .vouched = false,
         .sync_failed = false,
         .held_index = null,
         .pending = .empty,
@@ -753,6 +765,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     log.pending.clearRetainingCapacity();
     log.durable = values.beginning;
     log.name_unsynced = true;
+    log.vouched = false;
     try log.listSegments(io);
 
     if (log.segments.items.len == 0) {
@@ -766,6 +779,12 @@ fn load(log: *Self, io: Io) OpenError!void {
     try log.describeSealedSegments(io, log.segments.items[0 .. log.segments.items.len - 1]);
     try log.resolveOverlaps(io);
     try log.openActive(io);
+    if (log.active) |active| if (active.found_synced) {
+        log.durable = log.lastSeq();
+        log.name_unsynced = false;
+        log.vouched = true;
+        return;
+    };
     // Under `Options.sync = .never` nothing asks, until a cursor or a snapshot
     // does and all of it is synced.
     log.durable = if (log.options.sync == .never or log.active == null) log.baseSeq() else try log.provenDurable(io);
@@ -773,6 +792,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     if (log.active) |active| if (active.builder.proof != null) {
         log.name_unsynced = false;
     };
+    log.vouched = !log.unsyncedBefore();
 }
 
 /// The newest record the files say was durable: the one before the newest
@@ -1099,6 +1119,9 @@ const index_entry_len = 24;
 /// so the timestamps can be bisected.
 const index_rising: u32 = 1;
 
+/// Bit 1: `IndexHeader.synced`.
+const index_synced: u32 = 2;
+
 /// What a header says, and what `sealIndex` writes.
 const IndexHeader = struct {
     /// The segment length these offsets were built from, zero while it is
@@ -1115,6 +1138,10 @@ const IndexHeader = struct {
     /// written. Null when every
     /// commit has one, or the segment holds none but stubs.
     proof: ?Seq,
+    /// Every record of the segment, and its name, was durable before this was
+    /// written, by a sync that came back clean. False when nobody can say: an
+    /// index built again from the records, or sealed under `.never`.
+    synced: bool,
     /// The checksum of the segment's last record, its root when it has none:
     /// two segments as long as each other, with as many records, differ in it.
     last_checksum: u32,
@@ -1132,7 +1159,7 @@ const IndexHeader = struct {
         std.mem.writeInt(u64, out[32..40], header.base_seq.raw(), .little);
         std.mem.writeInt(u64, out[40..48], header.records.raw(), .little);
         std.mem.writeInt(u32, out[48..52], wireInterval(header.interval), .little);
-        std.mem.writeInt(u32, out[52..56], if (header.times.rising) index_rising else 0, .little);
+        std.mem.writeInt(u32, out[52..56], (if (header.times.rising) index_rising else 0) | (if (header.synced) index_synced else 0), .little);
         std.mem.writeInt(u64, out[56..64], (header.proof orelse values.beginning).raw(), .little);
         std.mem.writeInt(u32, out[64..68], header.last_checksum, .little);
         // 68..88 is spare, and is zero: a header with anything there is from
@@ -1155,7 +1182,7 @@ const IndexHeader = struct {
         if (std.mem.readInt(u32, raw[88..92], .little) != checksumOf(raw)) return null;
         if (!std.mem.allEqual(u8, raw[68..88], 0)) return null;
         const flags = std.mem.readInt(u32, raw[52..56], .little);
-        if (flags & ~index_rising != 0) return null;
+        if (flags & ~(index_rising | index_synced) != 0) return null;
         const proof: Seq = .fromRaw(std.mem.readInt(u64, raw[56..64], .little));
         const highest: Time = .fromRaw(std.mem.readInt(i64, raw[24..32], .little));
         return .{
@@ -1170,6 +1197,7 @@ const IndexHeader = struct {
             },
             .interval = .fromRaw(std.mem.readInt(u32, raw[48..52], .little)),
             .proof = if (proof == values.beginning) null else proof,
+            .synced = flags & index_synced != 0,
             .last_checksum = std.mem.readInt(u32, raw[64..68], .little),
             .entries_checksum = std.mem.readInt(u32, raw[92..96], .little),
         };
@@ -1285,8 +1313,10 @@ const Indexed = struct {
     /// The timestamps in it, or `Times.unknown` when the segment held a record
     /// whose `at` could not be read and there is therefore nothing to skip by.
     times: Times,
-    /// `IndexHeader.proof` and `IndexHeader.last_checksum`.
+    /// `IndexHeader.proof`, `IndexHeader.synced` and
+    /// `IndexHeader.last_checksum`.
     proof: ?Seq,
+    synced: bool,
     last_checksum: u32,
 };
 
@@ -1367,6 +1397,7 @@ fn proveIndexFrom(io: Io, file: Io.File) Io.Cancelable!?IndexProof {
             .interval = header.interval,
             .times = header.times,
             .proof = header.proof,
+            .synced = header.synced,
             .last_checksum = header.last_checksum,
         },
     };
@@ -1539,6 +1570,7 @@ fn rebuildIndex(log: *Self, io: Io, segment: Segment) OpenError!void {
         .times = scanned.times,
         .interval = builder.interval,
         .proof = scanned.proof,
+        .synced = false,
         .last_checksum = scanned.chain,
         .entries_checksum = builder.checksum.final(),
     }, log.options.sync, log.options.blocking);
@@ -1555,6 +1587,7 @@ fn placeholderHeader(base_seq: Seq, interval: Bytes) [index_header_len]u8 {
         .times = .unknown,
         .interval = interval,
         .proof = null,
+        .synced = false,
         .last_checksum = 0,
         .entries_checksum = 0,
     };
@@ -1596,6 +1629,7 @@ fn indexFileLength(entries: Records) ?Bytes {
 fn resumeIndex(log: *Self, io: Io, segment: Segment) OpenError!?Resumed {
     if (segment.bytes == values.no_bytes) return null;
     const indexed = (try log.readIndex(io, segment)) orelse return null;
+    if (!indexed.synced) return null;
     if (indexed.interval != log.options.index_interval_bytes) return null;
 
     // The running checksum has to carry on from the entries already there,
@@ -1642,19 +1676,9 @@ fn resumeIndex(log: *Self, io: Io, segment: Segment) OpenError!?Resumed {
     };
     var returned = false;
     defer if (!returned) file.close(io);
-    file.setLength(io, length.raw()) catch |e| {
-        try cancelOf(e);
-        return null;
-    };
-    file.writePositionalAll(
-        io,
-        &placeholderHeader(segment.base_seq, indexed.interval),
-        0,
-    ) catch |e| {
-        try cancelOf(e);
-        return null;
-    };
-
+    // The header stays: it says that the segment was synced at this length,
+    // which an open that is refused, or a process killed before it appends,
+    // must not lose. The first record appended makes it stale.
     var writer = file.writer(io, log.index_buf);
     writer.pos = length.raw();
     returned = true;
@@ -2907,14 +2931,16 @@ pub const Admitted = struct { rotation: Rotation, unsynced: bool };
 /// stages it as told: a line's length changes with what it says.
 ///
 /// `sync_first` is for a record on its own or the first of its batch, one that
-/// is to be durable: into a segment where every commit says `u`, or that has
-/// none, it goes after a sync of what is before it, so that it does not. The
-/// segment then says so for good, and later opens need not ask again. Nothing
-/// staged may be waiting.
+/// is to be durable. The first after an open that could not tell whether what it
+/// found was ever synced goes after a sync of that, and so does the first into
+/// a segment where every commit says `u`, or that has none: it says no `u`
+/// then, and so proves what is before it. Were it to say `u`, a journal opened
+/// for one record at a time would never prove any, and damage to them would
+/// pass for a power cut. Nothing staged may be waiting.
 pub fn admit(log: *Self, io: Io, line_bytes: usize, unsynced: bool, sync_first: bool) Self.AppendError!Admitted {
     if (log.active == null) return error.ReadOnly;
     if (log.startsSegment(line_bytes)) return .{ .rotation = .rotate, .unsynced = log.options.sync == .never };
-    if (!unsynced or !sync_first or log.options.sync == .never or log.active.?.builder.proof != null) {
+    if (!unsynced or !sync_first or log.options.sync == .never or (log.vouched and log.active.?.builder.proof != null)) {
         return .{ .rotation = .stay, .unsynced = unsynced };
     }
     try log.syncRecords(io, .all, .full);
@@ -3108,6 +3134,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
             .times = segment.times,
             .interval = active.builder.interval,
             .proof = active.builder.proof,
+            .synced = log.isDurable(segment.last_seq) and !log.name_unsynced,
             .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking);
@@ -3260,8 +3287,10 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
     // A close seals the active segment's index with the exact length it
     // describes, and an index that describes this file at this length was
     // built from these bytes: the offsets are right, and the last record it
-    // names ends the file, which is the same proof a repair pass would go and
-    // get. So a clean restart takes it and the scan is skipped altogether.
+    // names ends the file. One that says those bytes were synced says too that
+    // no power cut has taken any, which is what a scan would go and find out.
+    // So a clean restart takes it and the scan is skipped altogether, and one
+    // that does not say it, as `.never` leaves it, is not looked at.
     if (try log.resumeIndex(io, segment.*)) |taken| {
         var resumed = taken;
         defer if (!transferred) resumed.file.deinit(io);
@@ -3271,6 +3300,8 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
         segment.header_bytes = head.header_bytes;
         segment.last_seq = resumed.indexed.last_seq;
         segment.times = resumed.indexed.times;
+        // What was synced and does not read back is damage, not a record cut
+        // short: the open is refused, and no scan gets to drop it.
         log.chain = try log.lastChecksum(io, segment.*, head.root);
         // One of other records as many and as long is a cache a power cut
         // brought back, and the segment is read as if there were none.
@@ -3285,6 +3316,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
                 .index_writer = resumed.writer,
                 .preallocated = segment.bytes,
                 .builder = resumed.builder,
+                .found_synced = true,
             };
         }
     }
@@ -4208,6 +4240,7 @@ pub fn finish(log: *Self, io: Io) Self.FinishError!void {
             .times = segment.times,
             .interval = active.builder.interval,
             .proof = active.builder.proof,
+            .synced = log.isDurable(segment.last_seq) and !log.name_unsynced,
             .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking) catch |err| {
@@ -4248,6 +4281,7 @@ pub fn deinit(log: *Self, io: Io) void {
             .times = segment.times,
             .interval = active.builder.interval,
             .proof = active.builder.proof,
+            .synced = log.isDurable(segment.last_seq) and !log.name_unsynced,
             .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking) catch |err| {

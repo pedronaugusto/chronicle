@@ -59,6 +59,8 @@ const Kind = enum {
     policies,
     /// The same with the indexes gone before every open.
     policies_unindexed,
+    /// Each record in an open of its own, as a command-line program appends.
+    one_each,
     /// Two segments under `.never`, then a truncation inside the second under
     /// `.always`, and one record more.
     cut_back,
@@ -70,6 +72,7 @@ const Kind = enum {
         return switch (kind) {
             .renamed => &.{ .{ .sync = .always, .through = 3 }, .{ .sync = .never, .through = 4 }, .{ .sync = .always, .through = 5 } },
             .policies, .policies_unindexed => &.{ .{ .sync = .always, .through = 1 }, .{ .sync = .never, .through = 3 }, .{ .sync = .always, .through = 4 }, .{ .sync = .never, .through = 5 }, .{ .sync = .always, .through = 6 } },
+            .one_each => &.{ .{ .sync = .always, .through = 1 }, .{ .sync = .always, .through = 2 }, .{ .sync = .always, .through = 3 }, .{ .sync = .always, .through = 4 }, .{ .sync = .always, .through = 5 } },
             .cut_back => &.{ .{ .sync = .never, .through = 4 }, .{ .sync = .always, .through = 4 } },
             else => null,
         };
@@ -219,7 +222,7 @@ pub const Operation = struct {
         }
         switch (s.kind) {
             .appends, .group, .atomic, .deferred, .on_segment => {},
-            .cursor, .renamed, .policies, .policies_unindexed, .cut_back => unreachable, // unreachable: returned above
+            .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
@@ -346,6 +349,10 @@ test "every crash: records under .always, .never and .always in turn, with no in
 
 test "every crash: a truncation under .always of records written under .never" {
     try everyCrash(.cut_back);
+}
+
+test "every crash: one record in each open" {
+    try everyCrash(.one_each);
 }
 
 test "every crash: a group commit, then appends" {

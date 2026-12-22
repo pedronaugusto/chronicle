@@ -13,11 +13,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit, or the name of its segment, was not known to be durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, most of those of `.on_segment` and `.never`, and usually the first appended after an open. 0.11 reads a journal that has them. A segment where every record has one, as `.never` leaves it, is synced once before the first record another policy makes durable in it.
+- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit, or the name of its segment, was not known to be durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, most of those of `.on_segment` and `.never`. 0.11 reads a journal that has them. The first record made durable after an open has none: where nothing says that what the open found was synced, as after a kill or `.never`, it is synced first, once.
 
 ### Changed
 
-- The index beside a segment (`.idx`) is format 4: its header has a checksum of its own, the checksum of the segment's last record, and the newest commit that says what was durable before it. One in an older format is built again the first time it is needed, as before; 0.11 does the same with one of these.
+- The index beside a segment (`.idx`) is format 4: its header has a checksum of its own, the checksum of the segment's last record, the newest commit that says what was durable before it, and whether the segment was synced before it was written. One in an older format is built again the first time it is needed, as before; 0.11 does the same with one of these.
+
+- A writer's open reads the whole of the newest segment after a close under `.never`, where it took the segment's index: a power cut may have left a hole that neither the segment's length nor its last record shows. After a close under another policy it takes the index as before.
 
 ### Fixed
 
