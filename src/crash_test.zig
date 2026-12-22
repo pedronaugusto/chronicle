@@ -52,6 +52,9 @@ const Kind = enum {
     /// Two records published before they are durable, then a named reader's
     /// cursor past both.
     cursor,
+    /// Three records, one more under `.never`, which starts a segment, and
+    /// one more once the policy is `.always` again.
+    renamed,
 };
 
 /// The simulated disk's names, as this platform's file systems compare them.
@@ -106,6 +109,23 @@ pub const Operation = struct {
     pub fn run(s: *Operation, base: Io) !void {
         _ = base;
         const io = s.h.?.io();
+        if (s.kind == .renamed) {
+            // Under `.always` the segment's name is made durable with the
+            // first record put in it, whoever made the file.
+            var seq: u64 = 1;
+            for ([_]chronicle.Sync{ .always, .never, .always }, [_]u64{ 3, 4, 5 }) |sync, through| {
+                var policy = options();
+                policy.sync = sync;
+                const journal = try Journal.open(s.arena.allocator(), io, "log", policy);
+                defer journal.deinit(io);
+                while (seq <= through) : (seq += 1) {
+                    _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+                    if (sync == .always) s.acknowledged = seq;
+                }
+            }
+            s.finished = true;
+            return;
+        }
         var opened = options();
         if (s.kind == .on_segment) opened.sync = .on_segment;
         const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
@@ -151,7 +171,7 @@ pub const Operation = struct {
         }
         switch (s.kind) {
             .appends, .group, .atomic, .deferred, .on_segment => {},
-            .cursor => unreachable, // unreachable: returned above
+            .cursor, .renamed => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
@@ -263,6 +283,10 @@ test "every crash: appends one at a time across segments" {
 
 test "every crash: a cursor committed over records not yet durable" {
     try everyCrash(.cursor);
+}
+
+test "every crash: a segment begun under .never and carried on under .always" {
+    try everyCrash(.renamed);
 }
 
 test "every crash: a group commit, then appends" {

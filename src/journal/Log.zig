@@ -220,12 +220,26 @@ fn syncFile(io: Io, blocking: ?*airlock.Blocking, file: Io.File, level: airlock.
     return airlock.syncFile(io, file, .{ .level = level, .blocking = blocking });
 }
 
-/// `syncFile` for the active segment, noting what its records reached. Its
-/// records are in the file: whoever calls this has flushed the writer.
-fn syncActiveFile(log: *Self, io: Io, level: airlock.Level) Io.File.SyncError!void {
+/// Make the records in the files durable, oldest first: the sealed segments
+/// not known to be, the newest segment's name, and, for `.all`, the newest
+/// segment at `level`. Its records are in the file: whoever calls this has
+/// flushed the writer.
+///
+/// `durable` moves forward here and nowhere else, so it never passes a record
+/// with one before it that no sync has covered. `load` alone sets it.
+fn syncRecords(log: *Self, io: Io, which: enum { sealed, all }, level: airlock.Level) (airlock.SyncPathError || SyncDirError)!void {
+    const segments = log.segments.items;
+    const newest = segments[segments.len - 1];
+    // Sealed segments' handles are closed, so each is opened again.
+    for (segments[0 .. segments.len - 1]) |segment| {
+        if (log.isDurable(segment.last_seq)) continue;
+        _ = try airlock.syncPath(io, log.dir.borrow().*, &segmentName(segment_extension, segment.base_seq), .{ .level = .full, .blocking = log.options.blocking });
+    }
+    if (log.name_unsynced) try log.syncDir(io);
+    if (!log.isDurable(behind(newest.base_seq))) log.durable = behind(newest.base_seq);
+    if (which == .sealed) return;
     log.flushed = try syncFile(io, log.options.blocking, log.active.?.file.borrow().*, level);
-    const segment = log.segments.items[log.segments.items.len - 1];
-    if (log.isDurable(behind(segment.base_seq))) log.durable = segment.last_seq;
+    log.durable = newest.last_seq;
 }
 
 /// Whether this process may write to the log.
@@ -391,7 +405,7 @@ pub const OpenError = ReadError || Io.File.SetLengthError || Io.File.SyncError |
     error{ Locked, DiscontinuousSeq, BrokenChain, ChecksumMismatch, IndexIntervalTooLarge, ReadOnly };
 
 pub const AppendError = Io.Cancelable || Io.Writer.Error || Io.File.OpenError ||
-    Io.File.SyncError || Io.File.WritePositionalError || Io.File.SetLengthError ||
+    airlock.SyncPathError || SyncDirError || Io.File.WritePositionalError || Io.File.SetLengthError ||
     Allocator.Error || error{ReadOnly};
 
 /// What numbering and staging a record can fail with: `AppendError`, and the
@@ -470,6 +484,9 @@ flushed: ?Flush,
 /// The newest record known to be durable, every one before it with it:
 /// records past it are in the files and may be only there (`syncThrough`).
 durable: Seq,
+/// Whether the newest segment's name may be only in memory: made under
+/// `Options.sync = .never`, or found by an open, which cannot tell.
+name_unsynced: bool,
 /// One open handle on a sealed segment's index, kept between seeks. A fold
 /// that seeks repeatedly stays in one segment for as long as it is reading
 /// it, so one handle is the whole of the win and a cache is not needed.
@@ -594,6 +611,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .clones = 0,
         .flushed = null,
         .durable = values.beginning,
+        .name_unsynced = true,
         .held_index = null,
         .pending = .empty,
     };
@@ -700,6 +718,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
     log.durable = values.beginning;
+    log.name_unsynced = true;
     try log.listSegments(io);
 
     if (log.segments.items.len == 0) {
@@ -2837,11 +2856,11 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
 /// Make the active segment's bytes durable at the level the file's own shape
 /// allows:the contents alone when the write went into space the file already
 /// had, and the whole file when it grew.
-fn syncActive(log: *Self, io: Io) Io.File.SyncError!void {
+fn syncActive(log: *Self, io: Io) (airlock.SyncPathError || SyncDirError)!void {
     const active = &log.active.?;
     const segment = log.segments.items[log.segments.items.len - 1];
     const level: airlock.Level = if (values.atMost(segment.bytes, active.preallocated)) .data else .full;
-    return log.syncActiveFile(io, level);
+    return log.syncRecords(io, .all, level);
 }
 
 /// Seal the active segment and start a new one named after the record that
@@ -2856,7 +2875,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
         const active = &log.active.?;
         try active.writer.interface.flush();
         try log.trimPreallocation(io);
-        if (log.options.sync != .never) try log.syncActiveFile(io, .full);
+        if (log.options.sync != .never) try log.syncRecords(io, .all, .full);
         try active.index_writer.interface.flush();
         // A seal that cannot be written leaves an index the next open reads
         // as stale and rebuilds, which is a cost and not a wrong answer -- but
@@ -2906,6 +2925,7 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Starte
     try writer.interface.writeAll(header.line(&buffer));
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
+    log.name_unsynced = true;
     if (log.options.sync != .never) {
         _ = try syncFile(io, log.options.blocking, file, .full);
         try log.syncDir(io);
@@ -3246,6 +3266,7 @@ fn closeActive(log: *Self, io: Io) void {
 pub fn syncDir(log: *Self, io: Io) Self.SyncDirError!void {
     try syncDirHandle(io, log.options.blocking, log.dir.borrow().*);
     log.unlink_unsynced = false;
+    log.name_unsynced = false;
 }
 
 fn syncDirHandle(io: Io, blocking: ?*airlock.Blocking, dir: Io.Dir) SyncDirError!void {
@@ -3384,7 +3405,6 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, holder.base_seq), .{ .truncate = false });
         defer file.close(io);
         try file.setLength(io, offset.raw());
-        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);
         // The index describes bytes that are no longer there. Removing it is
         // cheaper than leaving one the next open has to reject and rebuild.
         log.dir.borrow().deleteFile(io, &segmentName(index_extension, holder.base_seq)) catch |err| {
@@ -3394,9 +3414,10 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         try log.syncDir(io);
     }
     try log.load(io);
+    // What is left is durable before the cut returns. The sync is one of the
+    // segment cut and of any before it no sync has covered.
+    if (cuts and log.options.sync != .never) try log.syncRecords(io, .all, .full);
     try log.settle(io);
-    // The segment cut was synced whole, and is the newest there is.
-    if (cuts and log.options.sync != .never) log.durable = log.lastSeq();
 }
 
 /// The byte offset inside `segment` at which the record after `seq` begins,
@@ -3452,7 +3473,7 @@ pub fn compact(log: *Self, io: Io, keep_after_seq: Seq) Self.CompactError!void {
         const chain = log.chain;
         log.rearranging = true;
         try log.trimPreallocation(io);
-        if (log.options.sync != .never) try log.syncActiveFile(io, .full);
+        if (log.options.sync != .never) try log.syncRecords(io, .all, .full);
         log.closeActive(io);
         const started = try log.startSegment(io, keep_from, chain);
         var active = started.active;
@@ -3661,21 +3682,8 @@ pub fn isDurable(log: *const Self, seq: Seq) bool {
 pub fn syncThrough(log: *Self, io: Io, seq: Seq) Self.SyncRecordsError!void {
     if (log.isDurable(seq)) return;
     if (log.active == null) return error.Poisoned;
-    const segments = log.segments.items;
-    const sealed_through = behind(segments[segments.len - 1].base_seq);
-    if (values.atMost(log.durable, sealed_through)) {
-        // Nothing in the active segment is known to be durable, so under
-        // `Options.sync = .never`, which syncs neither segments nor their
-        // names, its name may not be, nor what was sealed before it. The
-        // sealed segments' handles are closed, so each is opened again.
-        for (segments[0 .. segments.len - 1]) |segment| {
-            if (log.isDurable(segment.last_seq)) continue;
-            _ = try airlock.syncPath(io, log.dir.borrow().*, &segmentName(segment_extension, segment.base_seq), .{ .level = .full, .blocking = log.options.blocking });
-        }
-        if (log.options.sync == .never) try log.syncDir(io);
-        log.durable = sealed_through;
-    }
-    if (!log.isDurable(seq)) try log.syncActiveFile(io, .full);
+    try log.syncRecords(io, .sealed, .full);
+    if (!log.isDurable(seq)) try log.syncRecords(io, .all, .full);
 }
 
 //========================================================================
