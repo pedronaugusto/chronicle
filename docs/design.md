@@ -169,6 +169,11 @@ Not covered, since the files cannot say it, and each taken for durable:
 - Records written by 0.11, which carry no `u` whatever was before them, and the name of a
   segment 0.11 began.
 - A journal copied by another program and not synced.
+- The directory of a journal 0.11 or earlier made, where the process that made it died before
+  syncing its name, or never synced it (0.7.2 and earlier, and `.never`): its lock file is
+  there, which now says that the path was synced first.
+- The name of a directory on the journal's path that this process may not open or sync, and
+  what a symbolic link on that path points at: whoever made those syncs them.
 - A sync that failed in a process that ended without `reconcile`.
 - The name of a segment after a sync of the directory failed. A file's bytes can be written
   again; a name cannot. After such a failure the journal cannot prove that a segment's name

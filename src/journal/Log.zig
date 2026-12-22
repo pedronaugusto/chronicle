@@ -702,19 +702,36 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
 /// opens a journal that is not there. Each new directory's name is made as
 /// durable as the records will be (airlock's `makePath`): a segment synced
 /// into a directory whose own creation a power cut forgets is lost with it.
+///
+/// A directory that is there and has no lock file in it is made durable the
+/// same way: a writer that died as it created the journal may have made it and
+/// not synced its name. Every writer makes the lock file after this, so where
+/// there is one, a writer got past it. Two writers that both find none both
+/// sync, and one of them then gets the lock.
 fn openDir(io: Io, path: []const u8, options: Options) OpenError!OwnedDir {
     const cwd: Io.Dir = .cwd();
-    const dir = cwd.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => made: {
-            if (options.access == .read) return error.FileNotFound;
-            // Under every policy: a record made durable in a directory that is
-            // not is lost with it, and this is once in a journal's life.
-            _ = try airlock.makePath(io, cwd, path, .{ .sync = .{ .level = .full, .blocking = options.blocking } });
-            break :made try cwd.openDir(io, path, .{ .iterate = true });
-        },
+    if (options.access == .read) return .init(try cwd.openDir(io, path, .{ .iterate = true }));
+    if (cwd.openDir(io, path, .{ .iterate = true })) |found| {
+        var dir: OwnedDir = .init(found);
+        errdefer dir.deinit(io);
+        if (try hasLockFile(io, dir.borrow().*)) return dir.move();
+        dir.deinit(io);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    }
+    // Under every policy: a record made durable in a directory that is not is
+    // lost with it, and this is once in a journal's life.
+    _ = try airlock.makePath(io, cwd, path, .{ .sync = .{ .level = .full, .blocking = options.blocking }, .sync_existing = true });
+    return .init(try cwd.openDir(io, path, .{ .iterate = true }));
+}
+
+fn hasLockFile(io: Io, dir: Io.Dir) OpenError!bool {
+    dir.access(io, lock_name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
         else => |e| return e,
     };
-    return .init(dir);
+    return true;
 }
 
 /// `load`, as a caller may ask for it: read the directory again, keeping the
@@ -4097,17 +4114,11 @@ pub const BackupError = OpenError || airlock.FileId.Error || airlock.Batch.Error
 pub fn backup(log: *Self, io: Io, dest_path: []const u8) Self.BackupError!Seq {
     if (log.rearranging) return error.WriteFailed;
     const cwd: Io.Dir = .cwd();
-    // Opened first, so a destination that is a symbolic link to a directory
-    // is that directory: creating the path refuses an existing link with
-    // `NotDir` where `mkdir -p` would follow it. A new destination's
-    // directories are made durable, as the copy in them will be.
-    var dest: OwnedDir = .init(cwd.openDir(io, dest_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => created: {
-            _ = try airlock.makePath(io, cwd, dest_path, .{ .sync = .{ .level = .full, .blocking = log.options.blocking } });
-            break :created try cwd.openDir(io, dest_path, .{ .iterate = true });
-        },
-        else => |e| return e,
-    });
+    // Made durable as the copy in it will be, a destination that is there too:
+    // a copy that died may have made it and not synced its name. One that is a
+    // symbolic link to a directory is that directory.
+    _ = try airlock.makePath(io, cwd, dest_path, .{ .sync = .{ .level = .full, .blocking = log.options.blocking }, .sync_existing = true });
+    var dest: OwnedDir = .init(try cwd.openDir(io, dest_path, .{ .iterate = true }));
     defer dest.deinit(io);
     // Copying a directory over itself would truncate the segments it was
     // reading. Nothing else here can tell the two apart.

@@ -10194,12 +10194,66 @@ test "a new journal's directory is synced into the one it is in, under .never to
     defer ws.deinit();
     const hooked = try Seam.create(testing.allocator, io, .{});
     defer hooked.destroy();
-    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{ .sync = .never });
+    const path, const names = try relativePath(&ws);
+    const journal = try Journal.open(testing.allocator, hooked.io(), path, .{ .sync = .never });
     journal.deinit(hooked.io());
-    // The directory's name, and the first segment's in it.
-    try expect.equal(@as(u32, 2), hooked.count(.sync_dir));
+    // Each name of its path, and the first segment's in it.
+    try expect.equal(names + 1, hooked.count(.sync_dir));
     const before = hooked.count(.sync_dir);
-    const again = try Journal.open(testing.allocator, hooked.io(), ws.path, .{ .sync = .never });
+    const again = try Journal.open(testing.allocator, hooked.io(), path, .{ .sync = .never });
     again.deinit(hooked.io());
     try expect.equal(before, hooked.count(.sync_dir));
+}
+
+/// The journal's path from the current directory, so every directory on it is
+/// this test's to sync, and how many names it has.
+fn relativePath(ws: *Workspace) !struct { []const u8, u32 } {
+    const path = try std.Io.Dir.path.join(ws.arena.allocator(), &.{ ws.root_path, ws.name });
+    var names: u32 = 0;
+    var each = std.Io.Dir.path.componentIterator(path);
+    while (each.next()) |_| names += 1;
+    return .{ path, names };
+}
+
+test "a directory a writer made and died before syncing is made durable by the next one" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const path, const names = try relativePath(&ws);
+    try ws.root.createDirPath(io, "log");
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), path, .{});
+    defer journal.deinit(hooked.io());
+    // Each name of its path, then the first segment's as it is made and again
+    // with its header.
+    try expect.equal(names + 2, hooked.count(.sync_dir));
+
+    // A sync that fails makes no lock file, so the open after it syncs again.
+    try ws.root.createDirPath(io, "other");
+    const other = try std.Io.Dir.path.join(ws.arena.allocator(), &.{ ws.root_path, "other" });
+    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    const failing = try Seam.create(testing.allocator, io, .{ .plan = &failed });
+    defer failing.destroy();
+    try expect.failure(error.InputOutput, Journal.open(testing.allocator, failing.io(), other, .{}));
+    try testing.expect(!ws.exists("other/lock"));
+}
+
+test "a copy makes the name of its destination durable, one that was there too" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+    defer journal.deinit(hooked.io());
+    _ = try journal.append(hooked.io(), .fromRaw(1), created(1, "n"));
+    const copy = try std.Io.Dir.path.join(ws.arena.allocator(), &.{ ws.root_path, "copy" });
+    var counts: [2]u32 = undefined;
+    for (&counts) |*count| {
+        const before = hooked.count(.sync_dir);
+        try expect.equal(Seq.fromRaw(1), try journal.backup(hooked.io(), copy));
+        count.* = hooked.count(.sync_dir) - before;
+    }
+    try expect.equal(counts[0], counts[1]);
 }
