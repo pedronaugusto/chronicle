@@ -206,7 +206,8 @@ pages it could not write for written, and the next sync then answers for bytes t
 never had. So `reconcile` reads back every segment not known to be durable, writes the same
 bytes over it and syncs that, before a sink or a waiter is told of a record it found. What
 it reads comes from the same cache, so it checks each record before writing it, and leaves
-alone a segment with one that does not hold. A process that ends after the failure and
+alone a segment with one that does not hold. Until it has, no sync of the records is made at
+all (`syncRecords`), whoever asks: `finish` is refused, as an append is. A process that ends after the failure and
 before that leaves nothing for the next open to know it by.
 
 **A compaction leaves no mark.** `compact` that keeps nothing starts its new segment with

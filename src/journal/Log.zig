@@ -234,7 +234,20 @@ fn syncFile(io: Io, blocking: ?*airlock.Blocking, file: Io.File, level: airlock.
 ///
 /// `durable` moves forward here and nowhere else, so it never passes a record
 /// with one before it that no sync has covered. `load` alone sets it.
-fn syncRecords(log: *Self, io: Io, which: enum { sealed, all }, level: airlock.Level) (airlock.SyncPathError || SyncDirError)!void {
+///
+/// After a sync that failed it is `error.WriteFailed` until `writeAgain`: one
+/// made again could come back clean over records the disk never had.
+fn syncRecords(log: *Self, io: Io, which: Which, level: airlock.Level) (error{WriteFailed} || airlock.SyncPathError || SyncDirError)!void {
+    if (log.sync_failed) return error.WriteFailed;
+    return log.syncWritten(io, which, level);
+}
+
+/// The segments a sync of the records covers.
+const Which = enum { sealed, all };
+
+/// `syncRecords`, whatever came of the sync before it: for records written
+/// since that one failed.
+fn syncWritten(log: *Self, io: Io, which: Which, level: airlock.Level) (airlock.SyncPathError || SyncDirError)!void {
     errdefer log.sync_failed = true;
     const segments = log.segments.items;
     const newest = segments[segments.len - 1];
@@ -2977,7 +2990,11 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
         }
         // Or a power cut could bring back a line of the batch refused in the
         // place of one of the records written next.
-        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, active.file.borrow().*, .full);
+        if (log.options.sync != .never) _ = syncFile(io, log.options.blocking, active.file.borrow().*, .full) catch |err| {
+            // It is of the records before the batch too.
+            log.sync_failed = true;
+            return err;
+        };
     }
     active.writer.pos = at.segment.bytes.raw();
     if (values.below(at.index_length, .fromRaw(active.index_writer.pos))) {
@@ -2993,7 +3010,7 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
 /// Make the active segment's bytes durable at the level the file's own shape
 /// allows:the contents alone when the write went into space the file already
 /// had, and the whole file when it grew.
-fn syncActive(log: *Self, io: Io) (airlock.SyncPathError || SyncDirError)!void {
+fn syncActive(log: *Self, io: Io) (error{WriteFailed} || airlock.SyncPathError || SyncDirError)!void {
     const active = &log.active.?;
     const segment = log.segments.items[log.segments.items.len - 1];
     const level: airlock.Level = if (values.atMost(segment.bytes, active.preallocated)) .data else .full;
@@ -3026,7 +3043,7 @@ pub fn writeAgain(log: *Self, io: Io) Self.OpenError!void {
             return err;
         };
     }
-    try log.syncRecords(io, .all, .full);
+    try log.syncWritten(io, .all, .full);
     log.sync_failed = false;
 }
 
@@ -3884,8 +3901,13 @@ pub fn isDurable(log: *const Self, seq: Seq) bool {
 pub fn syncThrough(log: *Self, io: Io, seq: Seq) Self.SyncRecordsError!void {
     if (log.isDurable(seq)) return;
     if (log.active == null) return error.Poisoned;
-    try log.syncRecords(io, .sealed, .full);
-    if (!log.isDurable(seq)) try log.syncRecords(io, .all, .full);
+    for ([_]Which{ .sealed, .all }) |which| {
+        if (log.isDurable(seq)) return;
+        log.syncRecords(io, which, .full) catch |err| switch (err) {
+            error.WriteFailed => return error.Poisoned,
+            else => |e| return e,
+        };
+    }
 }
 
 //========================================================================
@@ -4189,20 +4211,21 @@ pub fn finish(log: *Self, io: Io) Self.FinishError!void {
 
 pub fn deinit(log: *Self, io: Io) void {
     if (log.active) |*active| {
+        // A record that is not in the file is none a sync can answer for.
+        var written = true;
         active.writer.interface.flush() catch |err| {
             // Best-effort resource release cannot return errors; finish reports durability failures.
             std.log.debug("best-effort log release: {t}", .{err});
+            written = false;
         };
         log.trimPreallocation(io) catch |err| {
             // Best-effort resource release cannot return errors; finish reports durability failures.
             std.log.debug("best-effort log release: {t}", .{err});
         };
-        if (log.options.sync != .never) {
-            if (syncFile(io, log.options.blocking, active.file.borrow().*, .full)) |_| {} else |err| {
-                // Best-effort resource release cannot return errors; finish reports durability failures.
-                std.log.debug("best-effort log release: {t}", .{err});
-            }
-        }
+        if (written and log.options.sync != .never) log.syncRecords(io, .all, .full) catch |err| {
+            // Best-effort resource release cannot return errors; finish reports durability failures.
+            std.log.debug("best-effort log release: {t}", .{err});
+        };
         active.index_writer.interface.flush() catch |err| {
             // The index is a rebuildable cache; record durability is handled separately.
             std.log.debug("optional index maintenance: {t}", .{err});

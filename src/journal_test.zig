@@ -1464,6 +1464,43 @@ test "a sync that fails on an append latches the journal, and nothing is synced 
     try expect.equal(before + 1, hooked.syncs());
 }
 
+test "a finish refuses while the journal is latched, and one that fails latches it" {
+    const io = testing.io;
+    const failed = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
+    for ([_]enum { append, finish }{ .append, .finish }) |first| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const hooked = try Seam.create(testing.allocator, io, .{});
+        defer hooked.destroy();
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+        defer journal.deinit(hooked.io());
+        const reader = try journal.tailer(hooked.io(), "reports");
+        defer reader.deinit();
+        _ = try journal.appendDeferred(hooked.io(), .fromRaw(1), created(1, "deferred"));
+
+        hooked.setPlan(&failed);
+        switch (first) {
+            .append => try expect.failure(error.InputOutput, journal.append(hooked.io(), .fromRaw(2), created(2, "lost"))),
+            .finish => try expect.failure(error.InputOutput, journal.finish(hooked.io())),
+        }
+        hooked.setPlan(&.{});
+        try testing.expect((try journal.status(hooked.io())).persistence_failed);
+
+        // Another sync would come back clean, and nobody is to be told so.
+        const before = hooked.syncs();
+        try expect.failure(error.WriteFailed, journal.finish(hooked.io()));
+        try expect.failure(error.PersistenceFailed, journal.append(hooked.io(), .fromRaw(3), created(3, "refused")));
+        try expect.failure(error.Poisoned, reader.commit(hooked.io(), .fromRaw(1)));
+        try expect.equal(before, hooked.syncs());
+
+        const last: u64 = if (first == .append) 2 else 1;
+        try expect.equal(Seq.fromRaw(last), try journal.reconcile(hooked.io()));
+        try journal.finish(hooked.io());
+        try reader.commit(hooked.io(), .fromRaw(1));
+        try expect.equal(Seq.fromRaw(last + 1), try journal.append(hooked.io(), .fromRaw(3), created(3, "after")));
+    }
+}
+
 test "a cursor waits for the records it covers to be durable, and for no others" {
     const io = testing.io;
     var ws = try Workspace.init("log");

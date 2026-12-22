@@ -440,3 +440,87 @@ test "every crash: a compaction, points 16 of 16" {
 test "every crash: a truncation" {
     try everyCrash(.truncate);
 }
+
+/// A sync that fails and takes with it what it was to make durable: the
+/// writes before it stay in the cache, where every read finds them, and
+/// reach the disk by no later sync, only by being written again.
+const Lost = struct {
+    sim: *shakedown.Sim,
+    by: By,
+
+    const By = enum { append, finish, finish_on_segment, cursor };
+
+    fn run(base: Io, lost: *Lost) !void {
+        const gpa = lost.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        var opened = options();
+        if (lost.by == .finish_on_segment) opened.sync = .on_segment;
+        const journal = try Journal.open(gpa, io, "log", opened);
+        defer journal.deinit(io);
+        const reader = try journal.tailer(io, "reader");
+        defer reader.deinit();
+
+        const faults = &lost.sim.fs().model.options.faults;
+        faults.lost_write_per_million = 1_000_000;
+        // Longer than a sector, so that what is lost is a hole.
+        const name = comptime &@as([1500]u8, @splat('n'));
+        _ = try journal.appendDeferred(io, .fromRaw(1), .{ .created = .{ .id = 1, .name = name } });
+        h.setPlan(&.{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) });
+        try expect.failure(error.InputOutput, switch (lost.by) {
+            .append => if (journal.append(io, .fromRaw(2), event(2))) |_| {} else |err| @as(anyerror!void, err),
+            .finish, .finish_on_segment => @as(anyerror!void, journal.finish(io)),
+            .cursor => @as(anyerror!void, reader.commit(io, .fromRaw(1))),
+        });
+        h.setPlan(&.{});
+        faults.lost_write_per_million = 0;
+
+        // As a program does that is told to reconcile, and asks again.
+        const last = try journal.reconcile(io);
+        try journal.finish(io);
+        try reader.commit(io, .fromRaw(1));
+        _ = try journal.append(io, .fromRaw(@intCast(last.raw() + 1)), event(last.raw() + 1));
+        try journal.finish(io);
+    }
+
+    fn check(base: Io, lost: *Lost) !void {
+        const gpa = lost.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", options());
+        defer journal.deinit(io);
+        const last: u64 = if (lost.by == .append) 3 else 2;
+        try expect.equal(Seq.fromRaw(last), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(last), try journal.verify(io));
+        try expect.equal(Bytes.fromRaw(0), (try journal.status(io)).dropped_bytes);
+    }
+};
+
+/// Run `f` in `sim` to its end.
+fn finished(sim: *shakedown.Sim, comptime f: anytype, args: anytype) !void {
+    switch (sim.run(f, args)) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.CheckFailed,
+    }
+}
+
+test "records whose pages a failed sync lost are on the disk once reconcile has returned" {
+    for (std.enums.values(Lost.By)) |by| {
+        const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+        defer sim.deinit();
+        var lost: Lost = .{ .sim = sim, .by = by };
+        try finished(sim, Lost.run, .{ sim.io(), &lost });
+        try sim.fs().crash(.lose_all);
+        const disk = try sim.fs().snapshot();
+        defer disk.deinit();
+
+        const after = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+        defer after.deinit();
+        after.fs().restore(disk);
+        lost.sim = after;
+        try finished(after, Lost.check, .{ after.io(), &lost });
+    }
+}

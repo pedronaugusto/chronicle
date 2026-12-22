@@ -804,6 +804,11 @@ pub fn Journal(comptime Event: type) type {
             var guard = self.state.acquireUncancelable(io);
             defer guard.deinit(io);
             const s = guard.value();
+            if (self.config.access == .read) return;
+            // A sync made again could come back clean over records that one
+            // before it lost: `reconcile` first.
+            if (s.write_failed) return error.WriteFailed;
+            errdefer s.write_failed = true;
             try s.log.finish(io);
         }
 

@@ -482,7 +482,8 @@ pub fn Journal(comptime Event: type) type {
         /// Errors from `finish`: flushing, trimming and syncing the active
         /// segment. `WriteFailed` also when a `compact`, `truncateAfter` or
         /// `refresh` that failed, or an append that failed starting a segment,
-        /// left no segment open to finish: `reconcile` first.
+        /// left no segment open to finish, and after any other failure that
+        /// latched the journal: `reconcile` first.
         pub const FinishError = State.FinishError;
 
         /// Errors from `tailer` and from a `Tailer`'s own calls.
@@ -617,7 +618,11 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// The journal stays open whether or not it succeeds: `deinit` is
         /// still owed, which makes `finish` safe beside `defer
-        /// journal.deinit(io)`. An append after it carries on as before.
+        /// journal.deinit(io)`. An append after one that succeeded carries on
+        /// as before. One that fails latches the journal as a failed append
+        /// does: appends are `error.PersistenceFailed`, and another `finish`
+        /// `error.WriteFailed`, until `reconcile`, since a sync made again can
+        /// come back clean over records the first one lost.
         /// A `.read` journal has nothing to finish.
         ///
         /// Safe to call from any task or thread.
