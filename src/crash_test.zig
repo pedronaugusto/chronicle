@@ -79,6 +79,12 @@ const Kind = enum {
         };
     }
 
+    /// The states a crash point of the sweep may have. The truncation finds
+    /// two segments no sync covered, and has 3240 at its worst point.
+    fn maxStates(kind: Kind) u32 {
+        return if (kind == .cut_back) 4096 else 512;
+    }
+
     /// Records in a segment.
     fn segment(kind: Kind) u64 {
         return switch (kind) {
@@ -135,11 +141,13 @@ pub const Operation = struct {
     /// An index that is refused is made again from its segment, in a file cut
     /// to nothing first, so what it held is all one. One that is believed is
     /// like no other: an older one, of records since cut, may come back beside
-    /// any of the segments. A stream index, or a temporary file, is not read
-    /// here at all ("a journal with no streams reads no stream index").
-    pub fn class(_: *const Operation, path: []const u8, bytes: []const u8) !?u64 {
+    /// any of the segments. A temporary file is not read here at all, and nor
+    /// is a stream index (`readsNoStreamIndex`), except by the compaction
+    /// `.empty` makes after the crash.
+    pub fn class(s: *const Operation, path: []const u8, bytes: []const u8) !?u64 {
         const name = std.fs.path.basenamePosix(path);
-        if (std.mem.startsWith(u8, name, Log.temp_prefix) or std.mem.endsWith(u8, name, Log.stream_index_extension)) return 0;
+        if (std.mem.startsWith(u8, name, Log.temp_prefix)) return 0;
+        if (std.mem.endsWith(u8, name, Log.stream_index_extension)) return if (s.kind == .empty) null else 0;
         if (!std.mem.endsWith(u8, name, Log.index_extension)) return null;
         return if (try believed(bytes)) null else 0;
     }
@@ -251,15 +259,35 @@ pub const Operation = struct {
     /// A program restarting: a writer opens the journal, which repairs what
     /// the crash left and finishes what it had begun.
     pub fn recover(s: *Operation, io: Io, gpa: std.mem.Allocator) !void {
-        const h = try Seam.create(gpa, io, .{ .trace = .off });
+        const h = try Seam.create(gpa, io, .{});
         defer h.destroy();
+        try s.recoverOn(h, gpa);
+        try s.readsNoStreamIndex(h);
+    }
+
+    fn recoverOn(s: *Operation, h: *Seam, gpa: std.mem.Allocator) !void {
         const journal = Journal.open(gpa, h.io(), "log", options()) catch |err| return if (s.unsynced) {} else err;
         journal.deinit(h.io());
     }
 
     pub fn check(s: *Operation, io: Io, gpa: std.mem.Allocator) !void {
-        const h = try Seam.create(gpa, io, .{ .trace = .off });
+        const h = try Seam.create(gpa, io, .{});
         defer h.destroy();
+        try s.checkOn(h, gpa);
+        try s.readsNoStreamIndex(h);
+    }
+
+    /// What `class` says of a stream index: whatever the crash left of one,
+    /// nothing opened it.
+    fn readsNoStreamIndex(s: *const Operation, h: *Seam) !void {
+        if (s.kind == .empty) return;
+        for (h.fio.trace().records()) |record| {
+            const path = record.event.subject.path orelse continue;
+            if (record.event.call == .dirOpenFile and std.mem.endsWith(u8, path, Log.stream_index_extension)) return error.StreamIndexRead;
+        }
+    }
+
+    fn checkOn(s: *Operation, h: *Seam, gpa: std.mem.Allocator) !void {
         const hooked = h.io();
         const journal = Journal.open(gpa, hooked, "log", .{ .access = .read, .verify = .full }) catch |err| return if (s.unsynced) {} else err;
         defer journal.deinit(hooked);
@@ -366,7 +394,7 @@ fn everyCrashIn(kind: Kind, shard: shakedown.EveryCrashOptions.Shard) !void {
     defer report.deinit();
     const result = shakedown.everyCrash(testing.allocator, &ctx, .{
         .sim = .{ .fs = .{ .names = names }, .watchdog = null },
-        .max_states = 512,
+        .max_states = kind.maxStates(),
         .max_steps = 1_000_000,
         .diagnostics = &report,
         .shard = shard,
@@ -459,23 +487,10 @@ test "an index a crash left torn is refused, and one that is believed is one tha
 }
 
 test "a journal with no streams reads no stream index" {
-    const Watched = struct {
-        opened: u32 = 0,
-        made: u32 = 0,
-        const Watch = shakedown.Layer(@This(), .{ .dirOpenFile = open, .dirRename = rename });
-        fn open(userdata: ?*anyopaque, dir: Io.Dir, sub: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
-            const layer = Watch.of(userdata);
-            if (std.mem.endsWith(u8, sub, Log.stream_index_extension)) layer.state.opened += 1;
-            return layer.base.vtable.dirOpenFile(layer.base.userdata, dir, sub, opts);
-        }
-        fn rename(userdata: ?*anyopaque, old: Io.Dir, old_sub: []const u8, new: Io.Dir, new_sub: []const u8) Io.Dir.RenameError!void {
-            const layer = Watch.of(userdata);
-            if (std.mem.endsWith(u8, new_sub, Log.stream_index_extension)) layer.state.made += 1;
-            return layer.base.vtable.dirRename(layer.base.userdata, old, old_sub, new, new_sub);
-        }
-    };
     const gpa = testing.allocator;
-    // Every kind of run here, then what `recover` and `check` do after it.
+    // Every kind of run, then its `recover` and `check`, which say so if one
+    // was opened (`readsNoStreamIndex`). The compactions of the runs
+    // themselves read them, before any crash.
     for (std.enums.values(Kind)) |kind| {
         const All = struct {
             fn run(io: Io, s: *Operation, a: std.mem.Allocator) !void {
@@ -484,18 +499,27 @@ test "a journal with no streams reads no stream index" {
                 try s.check(io, a);
             }
         };
-        const sim = try shakedown.Sim.init(gpa, .{ .fs = .{ .names = names }, .watchdog = null });
+        // The simulation's own trace: a layer over it would hide it from the
+        // seam, whose raw calls would then be the system's.
+        const sim = try shakedown.Sim.init(gpa, .{ .fs = .{ .names = names }, .fault_part = .{ .trace = .all }, .watchdog = null });
         defer sim.deinit();
-        var watch: Watched.Watch = .init(sim.io(), .{});
         var ctx: Operation = .{ .kind = kind };
         try ctx.setUp(sim);
         defer ctx.tearDown();
-        ctx.h.?.destroy();
-        ctx.h = try Seam.create(sim.allocator(), watch.io(), .{ .trace = .off });
-        try expect.equal(.finished, std.meta.activeTag(sim.run(All.run, .{ watch.io(), &ctx, gpa })));
-        try expect.equal(@as(u32, 0), watch.state.opened);
+        const outcome = sim.run(All.run, .{ sim.io(), &ctx, gpa });
+        if (outcome == .failed) return outcome.failed;
+        try expect.equal(.finished, std.meta.activeTag(outcome));
+        var made: u32 = 0;
+        for (sim.faults().?.trace().records()) |record| {
+            const path = record.event.subject.path orelse continue;
+            if (!std.mem.endsWith(u8, path, Log.stream_index_extension)) continue;
+            switch (record.event.call) {
+                .dirRename, .dirRenamePreserve => made += 1,
+                else => {},
+            }
+        }
         // Every run but the shortest fills a segment, whose stream index is written.
-        if (kind != .cursor) try testing.expect(watch.state.made > 0);
+        if (kind != .cursor) try testing.expect(made > 0);
     }
 }
 
