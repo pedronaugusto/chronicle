@@ -1616,9 +1616,9 @@ fn followsWriter(comptime by: enum { refresh, backup }) !void {
 
     var returned: aegis.Atomic(Flag) = .init(.down);
     const wait = struct {
-        fn run(inner: Io, j: *Journal, done: *aegis.Atomic(Flag)) Io.Cancelable!Seq {
+        fn run(inner: Io, j: *Journal, done: *aegis.Atomic(Flag)) Journal.WaitError!Seq {
             defer done.store(.up, .release);
-            return j.waitPast(inner, Seq.fromRaw(0));
+            return j.waitPast(inner, Seq.fromRaw(0), .none);
         }
     }.run;
     var future = try io.concurrent(wait, .{ io, reader, &returned });
@@ -2692,8 +2692,8 @@ fn untilParked(io: Io, fio: *shakedown.FaultIo, waits: u64) !void {
 fn appendToWaitingReader(fio: *shakedown.FaultIo, journal: *Journal, event: Event) !Seq {
     const io = fio.io();
     const reader = struct {
-        fn run(inner: Io, j: *Journal) Io.Cancelable!Seq {
-            return j.waitPast(inner, Seq.fromRaw(0));
+        fn run(inner: Io, j: *Journal) Journal.WaitError!Seq {
+            return j.waitPast(inner, Seq.fromRaw(0), .none);
         }
     }.run;
     var future = try io.concurrent(reader, .{ io, journal });
@@ -2759,8 +2759,8 @@ test "an append nobody waits on wakes nobody, and one somebody waits on wakes th
     try expect.equal(@as(u64, 0), fio.count(.futexWake));
 
     const reader = struct {
-        fn f(inner: Io, j: *Journal, cursor: u64) Io.Cancelable!Seq {
-            return j.waitPast(inner, Seq.fromRaw(cursor));
+        fn f(inner: Io, j: *Journal, cursor: u64) Journal.WaitError!Seq {
+            return j.waitPast(inner, Seq.fromRaw(cursor), .none);
         }
     }.f;
     var future = try io.concurrent(reader, .{ io, journal, @as(u64, 3) });
@@ -2789,14 +2789,14 @@ test "one append wakes every reader parked on the journal" {
     defer journal.deinit(io);
 
     const reader = struct {
-        fn f(inner: Io, j: *Journal) Io.Cancelable!Seq {
-            return j.waitPast(inner, Seq.fromRaw(0));
+        fn f(inner: Io, j: *Journal) Journal.WaitError!Seq {
+            return j.waitPast(inner, Seq.fromRaw(0), .none);
         }
     }.f;
     // One at a time, each parked before the next starts, so that no two
     // readers meet at the condition's registry and every futex wait seen is
     // a reader parking.
-    var woken: [3]Io.Future(Io.Cancelable!Seq) = undefined;
+    var woken: [3]Io.Future(Journal.WaitError!Seq) = undefined;
     var started: usize = 0;
     defer for (woken[0..started]) |*future| {
         _ = future.cancel(io) catch |err| {
@@ -2847,7 +2847,7 @@ test "waitPast is woken by a nudge with no record behind it" {
     // group's cancel.
     const nothing = nothing: {
         defer woken.store(.up, .release);
-        break :nothing try journal.waitPast(io, Seq.fromRaw(0));
+        break :nothing try journal.waitPast(io, Seq.fromRaw(0), .none);
     };
     try expect.equal(Seq.fromRaw(0), nothing);
     try group.await(io);
@@ -2867,10 +2867,10 @@ test "a reader stopped as a record arrives is stopped" {
     // 0.16.0 let the broadcast swallow the cancel and hung here within a
     // few hundred rounds; awaiting cancelation must finish every round.
     const reader = struct {
-        fn f(inner: Io, j: *Journal, waiting: *aegis.Atomic(Flag)) Io.Cancelable!void {
+        fn f(inner: Io, j: *Journal, waiting: *aegis.Atomic(Flag)) Journal.WaitError!void {
             while (true) {
                 waiting.store(.up, .release);
-                _ = try j.waitPast(inner, try j.lastSeq(inner));
+                _ = try j.waitPast(inner, try j.lastSeq(inner), .none);
             }
         }
     }.f;
@@ -8038,7 +8038,7 @@ test "waiting and reading keep no storage owned by the journal" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never, .tail_records = Records.fromRaw(1) });
     defer journal.deinit(io);
     _ = try journal.append(io, .fromRaw(1), created(1, "first"), .{});
-    try expect.equal(Seq.fromRaw(1), try journal.waitPast(io, Seq.fromRaw(0)));
+    try expect.equal(Seq.fromRaw(1), try journal.waitPast(io, Seq.fromRaw(0), .none));
     const batch = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer batch.deinit();
     const writer = struct {
@@ -8060,7 +8060,7 @@ test "waitPast reports the newest sequence even with no tail" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never, .tail_records = Records.fromRaw(0) });
     defer journal.deinit(io);
     _ = try journal.append(io, .fromRaw(1), created(1, "on disk"), .{});
-    const arrived = try journal.waitPast(io, Seq.fromRaw(0));
+    const arrived = try journal.waitPast(io, Seq.fromRaw(0), .none);
     try expect.equal(Seq.fromRaw(1), arrived);
 }
 
@@ -8240,7 +8240,7 @@ test "a tail too small for one record still reopens and refreshes" {
     for ([_]usize{ 0, 1 }) |limit| {
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read, .tail_bytes = Bytes.fromRaw(limit) });
         defer reader.deinit(io);
-        try expect.equal(Seq.fromRaw(1), try reader.waitPast(io, Seq.fromRaw(0)));
+        try expect.equal(Seq.fromRaw(1), try reader.waitPast(io, Seq.fromRaw(0), .none));
         const batch = try reader.copySince(testing.allocator, io, Seq.fromRaw(0));
         defer batch.deinit();
         try expect.equal(@as(usize, 0), batch.records().len);

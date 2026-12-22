@@ -485,7 +485,8 @@ pub fn Journal(comptime Event: type) type {
         /// by a `truncateAfter`.
         pub const FollowError = State.FollowError;
 
-        /// A wait may be canceled or run into its timeout.
+        /// Errors from `waitPast` and from a `Follower`'s `wait`: canceled, or
+        /// run into the timeout.
         pub const WaitError = State.WaitError;
 
         /// Errors from `seqAtOrAfter`, which may have to rebuild an index
@@ -907,17 +908,21 @@ pub fn Journal(comptime Event: type) type {
 
         /// Block until there is a record after `cursor`, or until `nudge`, then
         /// return the newest sequence number known to the journal.
+        /// `error.Timeout` when neither comes before `timeout`, which `.none`
+        /// never does.
+        ///
+        /// The timeout is one deadline, taken when the call is made: records
+        /// that arrive at or below the cursor do not start it again. A record
+        /// that is there already is returned whatever the timeout.
         ///
         /// A nudge may return a number at or below the cursor. No records are
         /// returned: use `copySince`, `replay` or a subscription to read them.
         /// The tail may move between waiting and reading; `Batch.complete()`
         /// tells a reader whether it needs the disk to cover the gap.
-        /// Safe to call from any task or thread, including several at once.
-        pub fn waitPast(self: *Self, io: Io, cursor: Seq) Io.Cancelable!Seq {
-            return State.waitPast(self.inner(), io, cursor, .none) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.Timeout => unreachable, // unreachable: `.none` has no deadline
-            };
+        /// Safe to call from any task or thread, including several at once,
+        /// except from inside a sink.
+        pub fn waitPast(self: *Self, io: Io, cursor: Seq, timeout: Io.Timeout) WaitError!Seq {
+            return State.waitPast(self.inner(), io, cursor, timeout);
         }
 
         /// A walk over every record after `cursor`, read from the disk.

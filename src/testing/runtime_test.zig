@@ -51,8 +51,8 @@ fn start(runtime: *reactor.Runtime) !void {
     try runtime.start();
 }
 
-fn waitPast(io: Io, journal: *Journal, cursor: Seq) Io.Cancelable!Seq {
-    return journal.waitPast(io, cursor);
+fn waitPast(io: Io, journal: *Journal, cursor: Seq) Journal.WaitError!Seq {
+    return journal.waitPast(io, cursor, .none);
 }
 
 fn count(io: Io, journal: *Journal) !u32 {

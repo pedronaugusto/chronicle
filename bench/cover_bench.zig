@@ -357,7 +357,7 @@ fn wait(io: Io, gpa: std.mem.Allocator, journal: *J, rounds: u64, waiter: *Waite
     var cursor: chronicle.Seq = .fromRaw(1000);
     for (0..rounds) |i| {
         while (true) {
-            _ = try journal.waitPast(io, cursor);
+            _ = try journal.waitPast(io, cursor, .none);
             const batch = try journal.copySince(gpa, io, cursor);
             defer batch.deinit();
             const newest = if (batch.records().len == 0) cursor else batch.records()[batch.records().len - 1].seq;
