@@ -1279,8 +1279,19 @@ test "a segment dropped whose unlink was not synced is out of the log, and the n
     defer journal.deinit(hooked.io());
     for (1..13) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
 
-    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
-    hooked.setPlan(&failed);
+    // The newest segment's name is made durable before anything goes: where
+    // that sync fails nothing has gone, and every record is there to read.
+    const name_failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    hooked.setPlan(&name_failed);
+    try expect.failure(error.InputOutput, journal.dropSegmentsBefore(hooked.io(), Seq.fromRaw(8)));
+    hooked.setPlan(&.{});
+    try testing.expect(ws.exists(try ws.segment(1)));
+    try expect.equal(Seq.fromRaw(1), try journal.oldestSeq(hooked.io()));
+    try expect.equal(Records.fromRaw(12), try journal.verify(hooked.io()));
+
+    // The sync after the first unlink fails.
+    const unlink_failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 2, seam.io_error)};
+    hooked.setPlan(&unlink_failed);
     try expect.failure(error.InputOutput, journal.dropSegmentsBefore(hooked.io(), Seq.fromRaw(8)));
     hooked.setPlan(&.{});
 
@@ -1299,28 +1310,36 @@ test "a segment dropped whose unlink was not synced is out of the log, and the n
 
 test "a truncation whose unlink was not synced is synced before the journal goes on" {
     const io = testing.io;
-    var ws = try Workspace.init("log");
-    defer ws.deinit();
-    const hooked = try Seam.create(testing.allocator, io, .{});
-    defer hooked.destroy();
-    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, small(4, 1024));
-    defer journal.deinit(hooked.io());
-    for (1..13) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+    // The newest segment's name is made durable before anything goes, so the
+    // first sync is made with every segment there, and the second is the one
+    // after the unlink.
+    for ([_]enum { before_the_unlink, after_it }{ .before_the_unlink, .after_it }) |when| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const hooked = try Seam.create(testing.allocator, io, .{});
+        defer hooked.destroy();
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, small(4, 1024));
+        defer journal.deinit(hooked.io());
+        for (1..13) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
 
-    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
-    hooked.setPlan(&failed);
-    try expect.failure(error.InputOutput, journal.truncateAfter(hooked.io(), Seq.fromRaw(8)));
-    hooked.setPlan(&.{});
-    try testing.expect((try journal.status(hooked.io())).persistence_failed);
-    try testing.expect(!ws.exists(try ws.segment(9)));
+        const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, if (when == .before_the_unlink) 1 else 2, seam.io_error)};
+        hooked.setPlan(&failed);
+        try expect.failure(error.InputOutput, journal.truncateAfter(hooked.io(), Seq.fromRaw(8)));
+        hooked.setPlan(&.{});
+        try testing.expect((try journal.status(hooked.io())).persistence_failed);
 
-    // The file is gone and its going is not durable: brought back by a power
-    // cut, it would stand beside the records appended after it.
-    const before = hooked.count(.sync_dir);
-    try expect.equal(Seq.fromRaw(8), try journal.reconcile(hooked.io()));
-    try expect.equal(before + 1, hooked.count(.sync_dir));
-    try expect.equal(Seq.fromRaw(9), try journal.append(hooked.io(), .fromRaw(9), created(9, "after")));
-    try expect.equal(Records.fromRaw(9), try journal.verify(hooked.io()));
+        // With nothing gone, every record is there to read.
+        try expect.equal(when == .before_the_unlink, ws.exists(try ws.segment(9)));
+        const last: u32 = if (when == .before_the_unlink) 12 else 8;
+
+        // A file gone whose going is not durable, brought back by a power
+        // cut, would stand beside the records appended after it.
+        const before = hooked.count(.sync_dir);
+        try expect.equal(Seq.fromRaw(last), try journal.reconcile(hooked.io()));
+        if (when == .after_it) try expect.equal(before + 1, hooked.count(.sync_dir));
+        try expect.equal(Seq.fromRaw(last + 1), try journal.append(hooked.io(), .fromRaw(last + 1), created(last + 1, "after")));
+        try expect.equal(Records.fromRaw(last + 1), try journal.verify(hooked.io()));
+    }
 }
 
 test "nothing is unlinked before the newest segment's name is durable" {
@@ -4363,14 +4382,26 @@ test "seqAtOrBefore names a record with no timestamp rather than stepping over i
     try expect.failure(error.CorruptRecord, journal.seqAtOrBefore(io, .fromRaw(35)));
 }
 
-test "an index of one entry per interval is a fortieth of one per record" {
+/// How many entries the index of a segment has: one for its first record, and
+/// one for each that starts `interval` bytes or more after the last with one.
+fn indexEntries(segment_bytes: []const u8, interval: u64) u64 {
+    var at: usize = segment_bytes.len - @as(usize, @intCast(recordBytes(segment_bytes)));
+    var entries: u64 = 0;
+    var last: usize = 0;
+    while (std.mem.findScalarPos(u8, segment_bytes, at, '\n')) |newline| : (at = newline + 1) {
+        if (entries != 0 and at - last < interval) continue;
+        entries += 1;
+        last = at;
+    }
+    return entries;
+}
+
+test "an index has one entry per interval of its segment, or one per record" {
     const io = testing.io;
     var ws = try Workspace.init("log");
     defer ws.deinit();
 
     const count = 20_000;
-    var dense_bytes: usize = 0;
-    var sparse_bytes: usize = 0;
 
     for ([_]u64{ 0, 4096 }) |interval| {
         var each = try Workspace.init("log");
@@ -4398,12 +4429,19 @@ test "an index of one entry per interval is a fortieth of one per record" {
             try expect.equal(Seq.fromRaw(cursor + 1), record.seq);
         }
 
-        try quiescent(journal).log.active.?.index_writer.interface.flush();
-        const size = (try each.read(try each.index(1))).len;
-        if (interval == 0) dense_bytes = size else sparse_bytes = size;
+        const active = &quiescent(journal).log.active.?;
+        try active.writer.interface.flush();
+        try active.index_writer.interface.flush();
+        const segment = try each.read(try each.segment(1));
+        const entries = indexEntries(segment, interval);
+        // A header of 96 bytes, and 24 for each entry.
+        try expect.equal(96 + 24 * entries, @as(u64, (try each.read(try each.index(1))).len));
+        if (interval == 0) {
+            try expect.equal(@as(u64, count), entries);
+        } else {
+            try testing.expect(entries <= recordBytes(segment) / interval + 1);
+        }
     }
-
-    try testing.expect(dense_bytes > 40 * sparse_bytes);
 }
 
 //========================================================================
@@ -5910,9 +5948,14 @@ test "the record byte ceiling counts the line actually written" {
     var expected: Handwritten = try .init(1, 1);
     defer expected.deinit();
     const header_bytes = expected.written().len;
-    try expected.record(1, 1, 1,
-        \\{"created":{"id":1,"name":"n"}}
+    // Under `.never` nothing says the segment's name is durable, so the record
+    // carries `u`, which counts towards the bound as the rest of its line does.
+    const covered = try testing.allocator.print(
+        "{{\"seq\":1,\"at\":1,\"v\":1,\"p\":{d},\"ev\":{{\"created\":{{\"id\":1,\"name\":\"n\"}}}},\"u\":1",
+        .{expected.link},
     );
+    defer testing.allocator.free(covered);
+    try expected.checked(covered);
     const cap = expected.written().len - header_bytes - 1;
 
     // Both the owned-record path and the reusable-line path have the same
@@ -7775,8 +7818,11 @@ test "sealed and active seeks both read an index and skip the segment prefix" {
         const reads = quiescent(journal).log.index_reads;
         const walk = try journal.replay(io, Seq.fromRaw(cursor));
         defer walk.deinit(io);
-        // The larger sequence fields put one more entry range in the live index.
-        try expect.equal(reads + 9 + segment, quiescent(journal).log.index_reads);
+        // The cursor is past every entry, so each read halves what is left and
+        // goes on in the upper half: as many as the entries' number has bits.
+        try quiescent(journal).log.active.?.writer.interface.flush();
+        const entries = indexEntries(try ws.read(try ws.segment(1 + segment * per_segment)), 4096);
+        try expect.equal(reads + std.math.log2_int(u64, entries) + 1, quiescent(journal).log.index_reads);
         const bytes = quiescent(journal).log.segments.items[segment].bytes.raw();
         try testing.expect(scalar.below(Bytes.fromRaw(bytes - bytes / 100), replayState(Event, walk).scan.position));
         try expect.equal(Seq.fromRaw(cursor + 1), (try walk.next(io)).?.seq);
