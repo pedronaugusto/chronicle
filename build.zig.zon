@@ -14,8 +14,8 @@
 
         // Durable files: every sync, atomic replace, batch and file identity.
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.2#8d752e311f69d4284e0fd05b4c97cc8604910a66",
-            .hash = "airlock-0.8.2-rfvu6JV4CQDWNbatvWMFVQ_G3llS7a5u0DiR4l_oqLji",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.3#9fc2f78632fb7374a4034e292daf77fdf2b23d36",
+            .hash = "airlock-0.8.3-rfvu6I63CQAyylCrDn9Opi31YVYujQNa6VEod2_eoiSQ",
         },
 
         // Test doubles, for the tests alone: no module a consumer builds
