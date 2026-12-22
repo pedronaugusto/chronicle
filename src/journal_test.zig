@@ -1323,6 +1323,44 @@ test "a truncation whose unlink was not synced is synced before the journal goes
     try expect.equal(Records.fromRaw(9), try journal.verify(hooked.io()));
 }
 
+test "nothing is unlinked before the newest segment's name is durable" {
+    const io = testing.io;
+    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    for ([_]enum { drop, compact }{ .drop, .compact }) |how| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const hooked = try Seam.create(testing.allocator, io, .{});
+        defer hooked.destroy();
+        var options = small(4, 1024);
+        options.sync = .always;
+        {
+            const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, options);
+            defer journal.deinit(hooked.io());
+            for (1..5) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+            // The rotation has created the segment, and stops before its name
+            // is durable, as a process killed there does.
+            hooked.setPlan(&failed);
+            try expect.failure(error.InputOutput, journal.append(hooked.io(), .fromRaw(5), created(5, "n")));
+            hooked.setPlan(&.{});
+        }
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, options);
+        defer journal.deinit(hooked.io());
+        try testing.expect(ws.exists(try ws.segment(5)));
+        try expect.equal(Seq.fromRaw(4), try journal.lastSeq(hooked.io()));
+
+        hooked.setPlan(&failed);
+        try expect.failure(error.InputOutput, switch (how) {
+            .drop => if (journal.dropSegmentsBefore(hooked.io(), Seq.fromRaw(4))) |_| {} else |err| @as(anyerror!void, err),
+            .compact => @as(anyerror!void, journal.compact(hooked.io(), Seq.fromRaw(4))),
+        });
+        hooked.setPlan(&.{});
+        try testing.expect(ws.exists(try ws.segment(1)));
+
+        try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(hooked.io(), Seq.fromRaw(4)));
+        try expect.equal(Seq.fromRaw(5), try journal.append(hooked.io(), .fromRaw(5), created(5, "after")));
+    }
+}
+
 test "a truncation removes the indexes of the segment before it cuts it, or cuts nothing" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();

@@ -760,7 +760,7 @@ pub fn settle(log: *Self, io: Io) Self.OpenError!void {
     };
     // What goes on from here goes on without a segment an earlier change
     // unlinked: a power cut must not bring it back beside what is appended.
-    try log.syncUnlinks(io);
+    if (log.unlink_unsynced) try log.syncDir(io);
     log.rearranging = false;
 }
 
@@ -3593,10 +3593,12 @@ fn dropOldest(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirError)!void 
     try log.syncUnlinks(io);
 }
 
-/// Make an unlink no directory sync has followed durable, one an earlier
-/// call was refused included.
+/// Before a segment goes: make the unlinks no directory sync has followed
+/// durable, one an earlier call was refused included, and the newest segment's
+/// name. A power cut could otherwise keep the unlink and not the name, and
+/// leave a directory with no segment and a journal that starts again at one.
 fn syncUnlinks(log: *Self, io: Io) SyncDirError!void {
-    if (log.unlink_unsynced) try log.syncDir(io);
+    if (log.unlink_unsynced or log.name_unsynced) try log.syncDir(io);
 }
 
 fn deleteSegmentFiles(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!void {
