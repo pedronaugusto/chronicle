@@ -23,6 +23,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "streams", .patterns = &.{
         "src/journal/streams.zig",
     } },
+    .{ .name = "subscriptions", .patterns = &.{
+        "src/journal/subscriptions.zig",
+    } },
     .{ .name = "envelopes", .patterns = &.{
         "src/journal/envelope.zig",
         "src/journal/continuity.zig",
@@ -73,6 +76,7 @@ pub const required = [_][]const u8{
     "src/journal/index/read.zig",
     "src/journal/index.zig",
     "src/journal/streams.zig",
+    "src/journal/subscriptions.zig",
     "src/journal/envelope.zig",
     "src/journal/continuity.zig",
     "src/journal/facade.zig",
@@ -80,6 +84,10 @@ pub const required = [_][]const u8{
     "src/journal.zig",
     "src/chronicle.zig",
     "src/journal_test.zig",
+    "src/append_test.zig",
+    "src/snapshot_test.zig",
+    "src/sinks_test.zig",
+    "src/follow_test.zig",
     "src/streams_test.zig",
     "src/crc32c_test.zig",
     "src/testing/lock_helper.zig",

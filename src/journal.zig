@@ -17,6 +17,7 @@ const Encoding = @import("journal/Encoding.zig");
 const values = @import("journal/values.zig");
 const owned_copy = @import("journal/copy.zig");
 const streams = @import("journal/streams.zig");
+const subscriptions = @import("journal/subscriptions.zig");
 const field_index = @import("journal/index.zig");
 
 /// A field index an event declares: `pub const chronicle = .{ .indexes = &.{
@@ -213,16 +214,13 @@ pub fn Journal(comptime Event: type) type {
             /// copies it. Reused, so once it has held a record that long such an
             /// append allocates nothing.
             line: std.ArrayList(u8),
-            sinks: std.ArrayList(Sink),
+            /// The sinks, and how far each record has been handed on.
+            subscriptions: Subscriptions,
             /// Bumped by `nudge`: a wake with no record behind it.
             nudges: u64,
             /// The sequence number of the newest record, or zero. Read it with
             /// `lastSeq`, which takes the lock.
             seq: Seq,
-            /// The newest record every registered sink has been handed. At
-            /// `seq`, except after a read of the files that failed before it
-            /// had handed on what it found: the next one goes on from here.
-            delivered: Seq,
             /// The streams: the active segment's, the heads looked up, and
             /// where each truncated stream now starts.
             streams: streams.Book,
@@ -416,10 +414,8 @@ pub fn Journal(comptime Event: type) type {
             event: Event,
         };
 
-        pub const Sink = struct {
-            ctx: *anyopaque,
-            f: *const fn (*anyopaque, Record) void,
-        };
+        const Subscriptions = subscriptions.Subscriptions(Record);
+        pub const Sink = Subscriptions.Sink;
 
         pub const MigrateError = error{ OutOfMemory, Unmigratable };
 
@@ -721,10 +717,9 @@ pub fn Journal(comptime Event: type) type {
                     .tail = .{},
                     .record_hint = 256,
                     .line = .empty,
-                    .sinks = .empty,
+                    .subscriptions = .empty,
                     .nudges = 0,
                     .seq = values.beginning,
-                    .delivered = values.beginning,
                     .streams = .init(gpa, options.stream_heads),
                     .indexes = .init(gpa, options),
                 }),
@@ -837,7 +832,7 @@ pub fn Journal(comptime Event: type) type {
             s.clearTail();
             s.tail.deinit(self.gpa);
             s.line.deinit(self.gpa);
-            s.sinks.deinit(self.gpa);
+            s.subscriptions.deinit(self.gpa);
         }
 
         //====================================================================
@@ -1048,7 +1043,7 @@ pub fn Journal(comptime Event: type) type {
             }
             // A batch of records nothing keeps still moved the sequence.
             s.seq = last;
-            s.delivered = last;
+            s.subscriptions.reached(last);
             self.wake(io);
             self.trimTail(s);
             return if (streamed) .{ .seq = last, .version = run.last } else last;
@@ -2068,13 +2063,11 @@ pub fn Journal(comptime Event: type) type {
             // The sinks already here share one place in the sequence with
             // the new ones from now on, so they are brought to it first.
             try self.caughtUp(s, io);
-            const before = s.sinks.items.len;
-            try s.sinks.appendSlice(self.gpa, sinks);
-            errdefer s.sinks.shrinkRetainingCapacity(before);
             // The registered copies, not the caller's slice: a sink that is
             // handed records here must be the same sink the next `append`
             // finds, whatever the caller does with its own array.
-            const registered = s.sinks.items[before..];
+            const registered = try s.subscriptions.register(self.gpa, sinks);
+            errdefer s.subscriptions.withdraw(registered.len);
 
             var delivered = cursor;
             try self.deliver(s, io, registered, &delivered);
@@ -2096,7 +2089,7 @@ pub fn Journal(comptime Event: type) type {
                         // A reader's files may already hold records past the
                         // newest it knows; they arrive with its next refresh.
                         if (values.below(s.seq, record.seq)) break;
-                        for (sinks) |sink| sink.f(sink.ctx, record);
+                        Subscriptions.hand(sinks, record);
                         delivered.* = record.seq;
                     }
                     // Past the records that are gone, too: removed ones the
@@ -2105,9 +2098,7 @@ pub fn Journal(comptime Event: type) type {
                 }
                 const window = s.tailSince(delivered.*);
                 if (!window.complete) return error.DiscontinuousSeq;
-                for (window.records) |owned| {
-                    for (sinks) |sink| sink.f(sink.ctx, owned.record);
-                }
+                for (window.records) |owned| Subscriptions.hand(sinks, owned.record);
             }
             delivered.* = s.seq;
         }
@@ -2115,19 +2106,14 @@ pub fn Journal(comptime Event: type) type {
         /// Hand the registered sinks the records found in the files that they
         /// have not had, so a fold misses none of them.
         fn caughtUp(self: *Self, s: *State, io: Io) ReplayError!void {
-            try self.deliver(s, io, s.sinks.items, &s.delivered);
+            try self.deliver(s, io, s.subscriptions.sinks.items, &s.subscriptions.delivered);
         }
 
         pub fn unsubscribe(self: *Self, io: Io, sink: Sink) Io.Cancelable!bool {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
-            for (s.sinks.items, 0..) |registered, i| {
-                if (registered.ctx != sink.ctx or registered.f != sink.f) continue;
-                _ = s.sinks.orderedRemove(i);
-                return true;
-            }
-            return false;
+            return s.subscriptions.remove(sink);
         }
 
         pub const Tailer = struct {
@@ -2557,7 +2543,7 @@ pub fn Journal(comptime Event: type) type {
         /// Whether a record needs an owner after the write, for the cache or
         /// for callbacks. Verification alone reads it before the write.
         fn keepsRecords(self: *const Self, s: *State) bool {
-            return self.config.tail_records != values.no_records or s.sinks.items.len != 0;
+            return self.config.tail_records != values.no_records or s.subscriptions.count() != 0;
         }
 
         /// Whether encoding must parse its result, for a reader or a check.
@@ -2733,11 +2719,11 @@ pub fn Journal(comptime Event: type) type {
         fn publish(self: *Self, s: *State, item: Built) bool {
             s.seq = item.seq;
             // Every sink is handed it below, and nothing there can fail.
-            s.delivered = item.seq;
+            s.subscriptions.reached(item.seq);
             if (!self.keepsRecords(s)) return false;
             const record = item.record.?;
             s.tail.appendAssumeCapacity(.{ .record = record, .arena = item.arena.? });
-            for (s.sinks.items) |sink| sink.f(sink.ctx, record);
+            Subscriptions.hand(s.subscriptions.sinks.items, record);
             return true;
         }
 
@@ -2749,7 +2735,7 @@ pub fn Journal(comptime Event: type) type {
                 s.seq = newest;
                 // The numbers a truncation frees are handed out again, and a
                 // record that takes one is new to every sink.
-                s.delivered = values.lesser(s.delivered, newest);
+                s.subscriptions.cutTo(newest);
                 // Here, where the number moves: a waiter is owed the wake
                 // whatever becomes of the tail.
                 self.wake(io);
