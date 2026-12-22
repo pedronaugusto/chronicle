@@ -8,8 +8,8 @@
         // Encoding and decoding a line. Pinned to a commit; the hash is what
         // the build checks.
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.2#beabc20bd2d7eccf1ddf31239ba0a94e488d821d",
-            .hash = "strand-0.16.2-8LNWViGzJwAQPcgUihJxYzlI8mDgIrwRvgSAa9jdQnO1",
+            .url = "git+https://github.com/pedronaugusto/strand#9d79523260da3c3ceac2eb670c17651ef39d316e",
+            .hash = "strand-0.16.2-8LNWVgnXJwCVOB1XcowXouHSNxRlq8E1YbWf2ge4nXaS",
         },
 
         // Durable files: every sync, atomic replace, batch and file identity.
