@@ -524,3 +524,185 @@ test "records whose pages a failed sync lost are on the disk once reconcile has 
         try finished(after, Lost.check, .{ after.io(), &lost });
     }
 }
+
+/// A compaction of one segment, stopped at some point, and the next open:
+/// stopped at some point too, this time by a power cut.
+const Reopened = struct {
+    sim: *shakedown.Sim = undefined,
+    acknowledged: u64 = 0,
+    /// Whether the second open's own append had returned.
+    appended: bool = false,
+
+    const kept = 4;
+
+    fn first(base: Io, s: *Reopened) !void {
+        const gpa = s.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", .{ .write_buffer_size = Bytes.fromRaw(4096), .read_buffer_size = Bytes.fromRaw(4096) });
+        for (1..kept + 1) |seq| {
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+            s.acknowledged = seq;
+        }
+        try journal.compact(io, Seq.fromRaw(2));
+        journal.deinit(io);
+        h.destroy();
+    }
+
+    fn second(base: Io, s: *Reopened) !void {
+        const gpa = s.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", options());
+        const seq = (try journal.lastSeq(io)).raw() + 1;
+        _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+        s.appended = true;
+        journal.deinit(io);
+        h.destroy();
+    }
+
+    fn check(base: Io, s: *Reopened) !void {
+        const gpa = s.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", options());
+        defer journal.deinit(io);
+        const last = (try journal.lastSeq(io)).raw();
+        if (last < s.acknowledged + @intFromBool(s.appended)) return error.AcknowledgedLost;
+        if (last > kept + 1) return error.RecordFromNowhere;
+        if (last == 0) return;
+        const oldest = (try journal.oldestSeq(io)).raw();
+        if (oldest != 1 and oldest != 3) return error.HistoryLost;
+        try expect.equal(last - oldest + 1, (try journal.verify(io)).raw());
+    }
+
+    fn simulation(max_steps: ?u64) !*shakedown.Sim {
+        var with: shakedown.Sim.Options = .{ .fs = .{ .names = names }, .watchdog = null };
+        if (max_steps) |steps| with.max_steps = steps;
+        return shakedown.Sim.init(testing.allocator, with);
+    }
+
+    /// Run `f` from `disk` until it has made `steps` calls; whether it ended.
+    fn until(s: *Reopened, disk: ?shakedown.Sim.Fs.Snapshot, steps: u64, comptime f: anytype) !struct { *shakedown.Sim, bool } {
+        const sim = try simulation(steps);
+        errdefer sim.deinit();
+        if (disk) |d| sim.fs().restore(d);
+        s.sim = sim;
+        return switch (sim.run(f, .{ sim.io(), s })) {
+            .finished => .{ sim, true },
+            .step_limit => .{ sim, false },
+            .failed => |err| err,
+            else => error.CheckFailed,
+        };
+    }
+
+    /// Every state a power cut at every step of `second` could leave, from
+    /// `disk`, which holds what the first process had not synced too.
+    fn everyPowerCut(s: *Reopened, disk: shakedown.Sim.Fs.Snapshot, seen: *std.AutoHashMapUnmanaged(u128, void)) !void {
+        const acknowledged = s.acknowledged;
+        var steps: u64 = 0;
+        while (true) : (steps += 1) {
+            s.acknowledged = acknowledged;
+            s.appended = false;
+            const cut, const ended = try s.until(disk, steps, second);
+            defer cut.deinit();
+            var images: shakedown.Sim.Fs.ImageDigests = .init(testing.allocator);
+            defer images.deinit();
+            var states = try cut.fs().crashStates(512);
+            defer states.deinit();
+            var count: usize = 0;
+            while (try states.next()) |state| : (count += 1) {
+                defer state.deinit();
+                var key: [24]u8 = undefined;
+                std.mem.writeInt(u128, key[0..16], try state.digest(&images), .little);
+                std.mem.writeInt(u64, key[16..24], acknowledged + @intFromBool(s.appended), .little);
+                const digest = std.hash.XxHash3.hash(0, &key);
+                if ((try seen.getOrPut(testing.allocator, digest)).found_existing) continue;
+                const after = try simulation(null);
+                defer after.deinit();
+                after.fs().restore(state);
+                s.sim = after;
+                finished(after, check, .{ after.io(), s }) catch |err| {
+                    std.debug.print("reopened: {t} after {d} calls of the second open, {d} acknowledged, state {d}\n", .{ err, steps, acknowledged, count });
+                    return err;
+                };
+            }
+            // Every state was tried.
+            try testing.expect(count < 512);
+            if (ended) return;
+        }
+    }
+};
+
+/// The points of `shard` alone, as in `everyCrashIn`: the first process is
+/// killed at each, its writes still in memory, and then cut off by a power cut
+/// there; the open after either is stopped by a power cut at every step.
+fn everyCrashOfTheNextOpen(shard: shakedown.EveryCrashOptions.Shard) !void {
+    var s: Reopened = .{};
+    const points = points: {
+        const whole, const ended = try s.until(null, 1_000_000, Reopened.first);
+        defer whole.deinit();
+        try testing.expect(ended);
+        break :points whole.steps() + 1;
+    };
+    var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+    defer seen.deinit(testing.allocator);
+    var disks: std.AutoHashMapUnmanaged(u128, void) = .empty;
+    defer disks.deinit(testing.allocator);
+    for (@intCast(points * shard.index / shard.count)..@intCast(points * (shard.index + 1) / shard.count)) |at| {
+        s.acknowledged = 0;
+        const killed, _ = try s.until(null, at, Reopened.first);
+        defer killed.deinit();
+        const acknowledged = s.acknowledged;
+        const memory = try killed.fs().snapshot();
+        defer memory.deinit();
+        try s.everyPowerCut(memory, &seen);
+
+        var images: shakedown.Sim.Fs.ImageDigests = .init(testing.allocator);
+        defer images.deinit();
+        var states = try killed.fs().crashStates(512);
+        defer states.deinit();
+        var count: usize = 0;
+        while (try states.next()) |disk| : (count += 1) {
+            defer disk.deinit();
+            const digest = (try disk.digest(&images)) +% acknowledged;
+            if ((try disks.getOrPut(testing.allocator, digest)).found_existing) continue;
+            s.acknowledged = acknowledged;
+            try s.everyPowerCut(disk, &seen);
+        }
+        try testing.expect(count < 512);
+    }
+}
+
+test "every crash of the open after a crash, points 1 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 0, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 2 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 1, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 3 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 2, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 4 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 3, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 5 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 4, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 6 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 5, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 7 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 6, .count = 8 });
+}
+
+test "every crash of the open after a crash, points 8 of 8" {
+    try everyCrashOfTheNextOpen(.{ .index = 7, .count = 8 });
+}

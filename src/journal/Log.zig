@@ -704,6 +704,7 @@ pub fn reload(log: *Self, io: Io) Self.OpenError!void {
 /// are its writer's reservation.
 pub fn settle(log: *Self, io: Io) Self.OpenError!void {
     defer log.pending.clearRetainingCapacity();
+    var named = false;
     for (log.pending.items) |repair| switch (repair) {
         .trim => |trim| {
             const at = log.segmentIndex(trim.base_seq) orelse continue;
@@ -720,7 +721,14 @@ pub fn settle(log: *Self, io: Io) Self.OpenError!void {
             // Its index is gone with the zeros: the next lookup builds one.
             log.segments.items[at].index = .unchecked;
         },
-        .drop => |base_seq| try log.dropSegment(io, base_seq),
+        .drop => |base_seq| {
+            // The segment that replaces this one may have its name only in
+            // memory, whoever renamed it having stopped before the sync: it
+            // is durable before the records it was copied from go.
+            if (!named) try log.syncDir(io);
+            named = true;
+            try log.dropSegment(io, base_seq);
+        },
     };
     // What goes on from here goes on without a segment an earlier change
     // unlinked: a power cut must not bring it back beside what is appended.
