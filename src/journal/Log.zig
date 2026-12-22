@@ -1636,16 +1636,14 @@ fn indexFileLength(entries: Records) ?Bytes {
     return Bytes.fromRaw(index_header_len).add(filled) catch null;
 }
 
-/// Take the index a clean close left, when it describes this segment at this
-/// length, so that opening a log costs no scan at all.
+/// Carry on the index a clean close left, `indexed`, which describes this
+/// segment at this length, so that opening a log costs no scan at all. Null
+/// for one that cannot be carried on, as one with another interval cannot.
 ///
-/// The header is stamped back to "still being appended to" before anything
-/// else happens, so a crash from here on leaves an index that reads as stale
-/// and is rebuilt, exactly as one a crash left half-written does.
-fn resumeIndex(log: *Self, io: Io, segment: Segment) OpenError!?Resumed {
-    if (segment.bytes == values.no_bytes) return null;
-    const indexed = (try log.readIndex(io, segment)) orelse return null;
-    if (!indexed.synced) return null;
+/// Its header is left as it is. It outdates itself: the first record appended
+/// makes the segment longer than the header says, and a crash from there on
+/// leaves an index that reads as stale and is rebuilt.
+fn resumeIndex(log: *Self, io: Io, segment: Segment, indexed: Indexed) OpenError!?Resumed {
     if (indexed.interval != log.options.index_interval_bytes) return null;
 
     // The running checksum has to carry on from the entries already there,
@@ -1893,6 +1891,17 @@ const Scanned = struct {
         /// before the cut or proof after it that the place was synced.
         damaged: error{ CorruptRecord, ChecksumMismatch },
     };
+
+    /// Refuse a segment with anything at its end that an open would cut.
+    fn uncut(scanned: Scanned) error{ TruncatedRecord, CorruptRecord, ChecksumMismatch }!void {
+        switch (scanned.end) {
+            .whole => if (scanned.partial_bytes != values.no_bytes) return error.TruncatedRecord,
+            .unfinished => return error.TruncatedRecord,
+            .holed => return error.CorruptRecord,
+            .torn => return error.ChecksumMismatch,
+            .damaged => |err| return err,
+        }
+    }
 
     /// The segment as everybody but a writer that may drop the end of it
     /// reads it: without an atomic batch still being written, and refused
@@ -3333,21 +3342,22 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
     // no power cut has taken any, which is what a scan would go and find out.
     // So a clean restart takes it and the scan is skipped altogether, and one
     // that does not say it, as `.never` leaves it, is not looked at.
-    if (kept == null) if (try log.resumeIndex(io, segment.*)) |taken| {
-        var resumed = taken;
-        defer if (!transferred) resumed.file.deinit(io);
+    var synced = false;
+    if (kept == null and segment.bytes != values.no_bytes) if (try log.readIndex(io, segment.*)) |indexed| if (indexed.synced) {
         // The header line and the chain still have to be read, but that is
         // one line and not the segment.
         const head = try log.readSegmentHeader(io, segment.*);
         segment.header_bytes = head.header_bytes;
-        segment.last_seq = resumed.indexed.last_seq;
-        segment.times = resumed.indexed.times;
+        segment.last_seq = indexed.last_seq;
+        segment.times = indexed.times;
         // What was synced and does not read back is damage, not a record cut
         // short: the open is refused, and no scan gets to drop it.
         log.chain = try log.lastChecksum(io, segment.*, head.root);
         // One of other records as many and as long is a cache a power cut
         // brought back, and the segment is read as if there were none.
-        if (log.chain == resumed.indexed.last_checksum) {
+        synced = log.chain == indexed.last_checksum;
+        if (synced) if (try log.resumeIndex(io, segment.*, indexed)) |taken| {
+            var resumed = taken;
             var writer = file.writer(io, log.write_buf);
             writer.pos = segment.bytes.raw();
             transferred = true;
@@ -3360,7 +3370,11 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
                 .builder = resumed.builder,
                 .found_synced = true,
             };
-        }
+        };
+        // It cannot be carried on, as one with another interval cannot, and
+        // still nothing may be cut. Looked at before the index that says so is
+        // written over, for an open that is refused to be refused again.
+        if (synced) try (try log.scanSegment(io, segment.*, .newest, null)).uncut();
     };
 
     // The index has no durability of its own, so the active segment's is
@@ -3394,13 +3408,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
     // Damage further back is a read's to refuse, but nothing is cut from a
     // segment that has it: no power cut left it as it is.
     if (cut_at != null or scanned.partial_bytes != values.no_bytes) if (scanned.damage) |err| return err;
-    if (log.options.on_truncated == .fail) switch (scanned.end) {
-        .whole => if (scanned.partial_bytes != values.no_bytes) return error.TruncatedRecord,
-        .unfinished => return error.TruncatedRecord,
-        .holed => return error.CorruptRecord,
-        .torn => return error.ChecksumMismatch,
-        .damaged => |err| return err,
-    };
+    if (log.options.on_truncated == .fail) try scanned.uncut();
     if (cut_at) |at| {
         // The commit that did not finish goes, whole for an atomic batch and
         // from its first hole for any other. The index just built names what
@@ -3441,6 +3449,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
         .index_writer = index_writer,
         .preallocated = preallocated,
         .builder = builder,
+        .found_synced = synced,
     };
 }
 

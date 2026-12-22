@@ -9958,6 +9958,34 @@ test "a last record that was synced and does not read back is refused, never dro
     }
 }
 
+test "a last record that was synced is not dropped by an open with another index interval" {
+    const io = testing.io;
+    const other: Journal.Options = .{ .index_interval_bytes = Bytes.fromRaw(64) };
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    for ([_]Journal.Options{ .{}, other }) |options| {
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        // Whole, it is known to be durable though its index is built again.
+        try expect.equal(try journal.lastSeq(io), quiescent(journal).log.durable);
+        const next = (try journal.lastSeq(io)).raw() + 1;
+        for (next..next + 3) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"));
+    }
+    const bytes = try ws.read(try ws.segment(1));
+    bytes[std.mem.findLast(u8, bytes, "name").?] = 'N';
+    try ws.write(try ws.segment(1), bytes);
+    // The index was written with the interval of `other`, and says so still.
+    for (0..2) |_| {
+        try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{}));
+        try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
+    }
+    // With no index the scan decides, and the record is the price of it.
+    try ws.root.deleteFile(io, try ws.index(1));
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+}
+
 /// Whether the index of the segment `base` says the segment was synced.
 fn sealedSynced(ws: *Workspace, base: u64) !bool {
     return std.mem.readInt(u32, (try ws.read(try ws.index(base)))[52..56], .little) & 2 != 0;
