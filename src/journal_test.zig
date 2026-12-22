@@ -1323,6 +1323,62 @@ test "a truncation whose unlink was not synced is synced before the journal goes
     try expect.equal(Records.fromRaw(9), try journal.verify(hooked.io()));
 }
 
+test "a truncation removes the indexes of the segment before it cuts it, or cuts nothing" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    for ([_]enum { remove, cut }{ .remove, .cut }) |stopped| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        for (1..5) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+        try journal.finish(io);
+        const was = try ws.read(try ws.segment(1));
+
+        const index: []const u8 = &chronicle.indexName(Seq.fromRaw(1));
+        const segment: []const u8 = &chronicle.segmentName(Seq.fromRaw(1));
+        try fio.setPlan(&.{switch (stopped) {
+            .remove => refuses(.dirDeleteFile, index),
+            .cut => refuses(.fileSetLength, segment),
+        }});
+        try expect.failure(error.AccessDenied, journal.truncateAfter(io, Seq.fromRaw(2)));
+        try fio.setPlan(&.{});
+        // Whole beside its index, or whole with none: never cut beside one.
+        try testing.expectEqualStrings(was, try ws.read(try ws.segment(1)));
+        try expect.equal(stopped == .remove, ws.exists(try ws.index(1)));
+
+        try expect.equal(Seq.fromRaw(4), try journal.reconcile(io));
+        try journal.truncateAfter(io, Seq.fromRaw(2));
+        try expect.equal(Seq.fromRaw(3), try journal.append(io, .fromRaw(3), created(3, "after")));
+    }
+}
+
+test "a segment is named once nothing an earlier one of its name left is beside it" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    var options = small(4, 1024);
+    options.sync = .always;
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, options);
+    defer journal.deinit(hooked.io());
+    for (1..5) |i| _ = try journal.append(hooked.io(), .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+    // As a removal stopped after the segment's own file leaves it.
+    try ws.write(try ws.index(5), try ws.read(try ws.index(1)));
+    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    hooked.setPlan(&failed);
+    try expect.failure(error.InputOutput, journal.append(hooked.io(), .fromRaw(5), created(5, "n")));
+    hooked.setPlan(&.{});
+    try testing.expect(ws.exists(try ws.segment(5)));
+    try testing.expect(!ws.exists(try ws.index(5)));
+
+    try expect.equal(Seq.fromRaw(4), try journal.reconcile(hooked.io()));
+    try expect.equal(Seq.fromRaw(5), try journal.append(hooked.io(), .fromRaw(5), created(5, "after")));
+}
+
 test "reconcile hands a sink the record that survived a failed write" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();

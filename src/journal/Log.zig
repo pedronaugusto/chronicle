@@ -3207,6 +3207,13 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Starte
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
     log.name_unsynced = true;
+    // What a segment of this name that is gone left beside it would describe
+    // this one too, once it is as long.
+    log.removeIndexes(io, base_seq) catch |err| {
+        try cancelOf(err);
+        std.log.debug("the indexes of an earlier segment {d} stay: {t}", .{ base_seq.raw(), err });
+        return error.WriteFailed;
+    };
     if (log.options.sync != .never) {
         _ = try syncFile(io, log.options.blocking, file, .full);
         try log.syncDir(io);
@@ -3603,6 +3610,26 @@ fn deleteSegmentFiles(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!
     log.deleteFieldIndexes(io, base_seq);
 }
 
+/// Remove everything beside the segment `base_seq` that was derived from it,
+/// for one that is about to hold other records. One that is not there is
+/// removed; one that cannot be is an error, since it could come to describe
+/// records it was not made from. The caller syncs the directory.
+fn removeIndexes(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!void {
+    try log.removeFile(io, &segmentName(index_extension, base_seq));
+    try log.removeFile(io, &segmentName(stream_index_extension, base_seq));
+    for (log.options.field_indexes) |name| {
+        const file: field_index.build.FileName = .of(base_seq, name);
+        try log.removeFile(io, file.slice());
+    }
+}
+
+fn removeFile(log: *Self, io: Io, name: []const u8) Io.Dir.DeleteFileError!void {
+    log.dir.borrow().deleteFile(io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    };
+}
+
 /// The stream index of segment `base_seq`, a cache: one the segment never
 /// had, or that cannot be removed, is no error.
 fn deleteStreamIndex(log: *Self, io: Io, base_seq: Seq) void {
@@ -3687,23 +3714,16 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
 
     const cuts = offset != holder.bytes;
     if (cuts) {
-        // The stream and field indexes describe the segment by its first
-        // record and its length, and appends after the cut can bring it back
-        // to that length with other records: they go first, so that no crash
-        // leaves one beside the segment cut.
-        log.deleteStreamIndex(io, holder.base_seq);
-        log.deleteFieldIndexes(io, holder.base_seq);
+        // The indexes describe the segment by its first record and its length,
+        // and appends after the cut can bring it back to that length with
+        // other records: they go first, so that no crash leaves one beside the
+        // segment cut. With one that cannot be removed nothing is cut.
+        log.releaseIndex(io);
+        try log.removeIndexes(io, holder.base_seq);
         try log.syncDir(io);
         const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, holder.base_seq), .{ .truncate = false });
         defer file.close(io);
         try file.setLength(io, offset.raw());
-        // The index describes bytes that are no longer there. Removing it is
-        // cheaper than leaving one the next open has to reject and rebuild.
-        log.dir.borrow().deleteFile(io, &segmentName(index_extension, holder.base_seq)) catch |err| {
-            // The index is a rebuildable cache; record durability is handled separately.
-            std.log.debug("optional index maintenance: {t}", .{err});
-        };
-        try log.syncDir(io);
     }
     try log.load(io);
     // What is left is durable before the cut returns. The sync is one of the
@@ -3844,16 +3864,9 @@ pub fn redactSegment(
     if (!changed) return false;
     // The caches go before the segment is replaced: a stub can leave the
     // segment as long as it was, and a cache of the old records must not
-    // outlive them by a crash.
-    inline for (.{ index_extension, stream_index_extension }) |extension| {
-        log.dir.borrow().deleteFile(io, &segmentName(extension, base_seq)) catch |err| switch (err) {
-            error.FileNotFound => {},
-            // A cache that no longer describes its segment: a check of it
-            // finds that, and rebuilds it.
-            else => std.log.debug("optional index maintenance: {t}", .{err}),
-        };
-    }
-    log.deleteFieldIndexes(io, base_seq);
+    // outlive them, by a crash or by a removal that failed.
+    log.releaseIndex(io);
+    try log.removeIndexes(io, base_seq);
     try log.syncDir(io);
     // The segment's length changes with its records.
     log.rearranging = true;
