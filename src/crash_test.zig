@@ -566,6 +566,7 @@ const Reopened = struct {
     fn left(base: Io, s: *Reopened) !void {
         const gpa = s.sim.allocator();
         const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
         const io = h.io();
         var opened = options();
         opened.max_segment_records = Records.fromRaw(2);
@@ -589,7 +590,6 @@ const Reopened = struct {
         defer newest.close(io);
         try newest.setLength(io, whole + (try segmentLength(io, 3) - whole) * 3 / 4);
         try newest.sync(io);
-        h.destroy();
     }
 
     fn openSegment(io: Io, base_seq: u64) !Io.File {
