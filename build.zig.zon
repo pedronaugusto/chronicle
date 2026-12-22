@@ -1,6 +1,6 @@
 .{
     .name = .chronicle,
-    .version = "0.11.1",
+    .version = "0.12.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xdc91dbecd4617a72,
     .dependencies = .{
@@ -47,7 +47,7 @@
         },
 
         .shakedown = .{
-            .url = "git+https://github.com/pedronaugusto/shakedown#6f72708d7d75a810dc9b33bd6d8ebba476647ab9",
+            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.8.3#6f72708d7d75a810dc9b33bd6d8ebba476647ab9",
             .hash = "shakedown-0.8.3-BR8U4zqoIADizT7FXO9_DKEk-XIkExhQkcpBoZRGcwCO",
         },
 

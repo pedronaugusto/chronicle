@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
 ### Breaking
 
 - A journal whose last `compact` kept nothing and was cut short under 0.11 or earlier, and which no version has opened since, is refused with `BrokenChain`: the empty segment it left has a root that links to nothing, as damage does. Open the journal once with 0.11 before upgrading, which finishes that compaction and loses nothing.
