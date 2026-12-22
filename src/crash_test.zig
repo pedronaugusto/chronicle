@@ -539,6 +539,9 @@ const Reopened = struct {
     acknowledged: u64 = 0,
     /// Whether the second open's own append had returned.
     appended: bool = false,
+    /// The second open's policy. An append that does not wait for the disk
+    /// promises nothing, and nothing is synced for it.
+    sync: chronicle.Sync = .always,
     /// How long `left` made the older segment before the zeros after it, and
     /// what the second open cut from the newest one.
     older: u64 = 0,
@@ -612,12 +615,14 @@ const Reopened = struct {
         const h = try Seam.create(gpa, base, .{ .trace = .off });
         try h.fio.setPlan(&before_writes);
         const io = h.io();
-        const journal = try Journal.open(gpa, io, "log", options());
+        var opened = options();
+        opened.sync = s.sync;
+        const journal = try Journal.open(gpa, io, "log", opened);
         s.dropped = (try journal.status(io)).dropped_bytes.raw();
         if (s.older != 0) try expect.equal(s.older, try segmentLength(io, 1));
         const seq = (try journal.lastSeq(io)).raw() + 1;
         _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
-        s.appended = true;
+        s.appended = s.sync == .always;
         journal.deinit(io);
         h.destroy();
     }
@@ -828,7 +833,11 @@ test "every crash of an open that cuts a batch and trims a segment" {
     }
     var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
     defer seen.deinit(testing.allocator);
-    try s.everyPowerCut(disk, &seen);
+    // Under `.always` the first append syncs what the open cut too.
+    for ([_]chronicle.Sync{ .always, .on_segment }) |sync| {
+        s.sync = sync;
+        try s.everyPowerCut(disk, &seen);
+    }
 }
 
 test "every crash of the open after a crash, points 1 of 8" {

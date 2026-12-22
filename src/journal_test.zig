@@ -1778,7 +1778,7 @@ test "a finish refuses while the journal is latched by a write that failed, and 
     try fio.setPlan(&.{writes_fail});
     const refused = journal.append(io, .fromRaw(2), created(2, "refused"));
     try fio.setPlan(&.{});
-    try expect.failure(error.InputOutput, refused);
+    try expect.failure(error.WriteFailed, refused);
     try testing.expect((try journal.status(io)).persistence_failed);
 
     // The record refused is in the buffer still, and would go to the disk.
@@ -9471,14 +9471,16 @@ test "a changed record before what a power cut left is refused, and the file lef
         }
         try ws.root.deleteFile(io, try ws.index(1));
         var bytes = try ws.read(try ws.segment(1));
-        bytes[std.mem.find(u8, bytes, "{\"seq\":3,").? + std.mem.find(u8, bytes[std.mem.find(u8, bytes, "{\"seq\":3,").?..], "name").?] = 'N';
+        const changed = std.mem.find(u8, bytes, "{\"seq\":1,").?;
+        bytes[changed + std.mem.find(u8, bytes[changed..], "name").?] = 'N';
         switch (left) {
             .hole => @memset(bytes[std.mem.find(u8, bytes, "{\"seq\":5,").?..][0..20], 0),
             .batch => bytes = bytes[0..std.mem.find(u8, bytes, "{\"seq\":7,").?],
             .fragment => bytes = bytes[0 .. bytes.len - 10],
         }
         try ws.write(try ws.segment(1), bytes);
-        // Whether the tail reaches back to the changed record or not.
+        // Whether the tail reaches back to the changed record or not: one of
+        // a single record starts two or three past it.
         for ([_]u64{ 1, 1024 }) |tail_records| {
             try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{ .tail_records = Records.fromRaw(tail_records), .index_interval_bytes = interval }));
             try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
@@ -10126,21 +10128,27 @@ fn sealedSynced(ws: *Workspace, base: u64) !bool {
 test "an index says its segment was synced after a sync that came back clean, and only then" {
     const io = testing.io;
     const failed = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
-    for ([_]enum { closed, finished, never, cursor, lost }{ .closed, .finished, .never, .cursor, .lost }) |how| {
+    for ([_]enum { closed, finished, never, later, cursor, lost }{ .closed, .finished, .never, .later, .cursor, .lost }) |how| {
         var ws = try Workspace.init("log");
         defer ws.deinit();
+        // The segment, its name and its first record synced; the next is not.
+        if (how == .later) {
+            const earlier = try Journal.open(testing.allocator, io, ws.path, .{});
+            defer earlier.deinit(io);
+            _ = try earlier.append(io, .fromRaw(0), created(0, "n"));
+        }
         const hooked = try Seam.create(testing.allocator, io, .{});
         defer hooked.destroy();
         const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{ .sync = switch (how) {
             .closed, .finished => .on_segment,
-            .never, .cursor => .never,
+            .never, .later, .cursor => .never,
             .lost => .always,
         } });
         {
             defer journal.deinit(hooked.io());
             _ = try journal.appendDeferred(hooked.io(), .fromRaw(1), created(1, "n"));
             switch (how) {
-                .closed, .never => {},
+                .closed, .never, .later => {},
                 .finished => {
                     try journal.finish(hooked.io());
                     try testing.expect(try sealedSynced(&ws, 1));
@@ -10158,7 +10166,7 @@ test "an index says its segment was synced after a sync that came back clean, an
                 },
             }
         }
-        const synced = how != .never and how != .lost;
+        const synced = how != .never and how != .later and how != .lost;
         try expect.equal(synced, try sealedSynced(&ws, 1));
         // An open that appends nothing takes nothing back.
         const before = try ws.read(try ws.index(1));
