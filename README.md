@@ -124,7 +124,8 @@ that did not reach the disk whole, an `.atomic` batch is dropped whole, and
 `status().dropped_bytes` counts it. `.on_truncated = .fail` refuses instead. A record
 written over records not yet durable says so, so damage to records that were synced is
 told from what a power cut takes, and is refused. Only in the last commit before an
-unclean stop can the two not be told apart.
+unclean stop can the two not be told apart. A refused journal is refused again:
+[docs/design.md](docs/design.md) says what can be done by hand, and what it costs.
 Quick verification checks the active segment and older segment headers; full
 verification checks the history. Failed persistence blocks later appends until
 `reconcile` determines whether the attempted write survived, and after a failed sync writes

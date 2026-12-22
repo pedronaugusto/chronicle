@@ -581,6 +581,11 @@ pub fn Journal(comptime Event: type) type {
         /// the byte count is reported by `status(io).dropped_bytes`, so the next `append` writes
         /// a well-formed line.
         ///
+        /// Damage to a record that was synced is refused, the files left as
+        /// they were, and refused again by the next open. When it is the last
+        /// record, deleting the newest segment's index (`indexName`) lets the
+        /// open drop it: that record is the price.
+        ///
         /// What this reads is the newest segment — bounded by
         /// `Options.max_segment_bytes` — plus one line of each older segment,
         /// and it parses only the records that fit in the tail. A record older

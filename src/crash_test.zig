@@ -539,6 +539,10 @@ const Reopened = struct {
     acknowledged: u64 = 0,
     /// Whether the second open's own append had returned.
     appended: bool = false,
+    /// How long `left` made the older segment before the zeros after it, and
+    /// what the second open cut from the newest one.
+    older: u64 = 0,
+    dropped: u64 = 0,
 
     const kept = 4;
 
@@ -556,11 +560,57 @@ const Reopened = struct {
         h.destroy();
     }
 
+    /// What a power cut can leave for an open to cut and to trim: zeros after
+    /// the older of two segments, space reserved whose trim did not last, and
+    /// an atomic batch in the newest whose last record is not there.
+    fn left(base: Io, s: *Reopened) !void {
+        const gpa = s.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        const io = h.io();
+        var opened = options();
+        opened.max_segment_records = Records.fromRaw(2);
+        opened.preallocate_bytes = Bytes.fromRaw(1024);
+        const journal = try Journal.open(gpa, io, "log", opened);
+        for (1..4) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+        s.acknowledged = 3;
+        try journal.finish(io);
+        const whole = try segmentLength(io, 3);
+        _ = try journal.appendAll(io, &.{ .{ .at = .fromRaw(4), .event = long(4) }, .{ .at = .fromRaw(5), .event = long(5) } }, .atomic);
+        journal.deinit(io);
+
+        s.older = try segmentLength(io, 1);
+        const older = try openSegment(io, 1);
+        defer older.close(io);
+        const zeros: [1024]u8 = @splat(0);
+        try older.writePositionalAll(io, &zeros, s.older);
+        try older.sync(io);
+        // The two are as long as each other: the first, and some of the second.
+        const newest = try openSegment(io, 3);
+        defer newest.close(io);
+        try newest.setLength(io, whole + (try segmentLength(io, 3) - whole) * 3 / 4);
+        try newest.sync(io);
+        h.destroy();
+    }
+
+    fn openSegment(io: Io, base_seq: u64) !Io.File {
+        const dir = try Io.Dir.cwd().openDir(io, "log", .{});
+        defer dir.close(io);
+        return dir.openFile(io, &chronicle.segmentName(Seq.fromRaw(base_seq)), .{ .mode = .read_write });
+    }
+
+    fn segmentLength(io: Io, base_seq: u64) !u64 {
+        const file = try openSegment(io, base_seq);
+        defer file.close(io);
+        return file.length(io);
+    }
+
     fn second(base: Io, s: *Reopened) !void {
         const gpa = s.sim.allocator();
         const h = try Seam.create(gpa, base, .{ .trace = .off });
         const io = h.io();
         const journal = try Journal.open(gpa, io, "log", options());
+        s.dropped = (try journal.status(io)).dropped_bytes.raw();
+        if (s.older != 0) try expect.equal(s.older, try segmentLength(io, 1));
         const seq = (try journal.lastSeq(io)).raw() + 1;
         _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
         s.appended = true;
@@ -680,6 +730,26 @@ fn everyCrashOfTheNextOpen(shard: shakedown.EveryCrashOptions.Shard) !void {
         }
         try testing.expect(count < 512);
     }
+}
+
+test "every crash of an open that cuts a batch and trims a segment" {
+    var s: Reopened = .{};
+    const written, const wrote = try s.until(null, 1_000_000, Reopened.left);
+    defer written.deinit();
+    try testing.expect(wrote);
+    const disk = try written.fs().snapshot();
+    defer disk.deinit();
+    {
+        const whole, const ended = try s.until(disk, 1_000_000, Reopened.second);
+        defer whole.deinit();
+        try testing.expect(ended);
+        // It was longer, or there was nothing to trim.
+        try testing.expect(s.older != 0);
+        try testing.expect(s.dropped != 0);
+    }
+    var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+    defer seen.deinit(testing.allocator);
+    try s.everyPowerCut(disk, &seen);
 }
 
 test "every crash of the open after a crash, points 1 of 8" {

@@ -195,15 +195,27 @@ is left that could refuse (`Log.settle`). Two things are written before that, an
 holds a record: a newest segment's first line, where it never reached the disk, and an
 index built again.
 
+**The way past a refusal.** The open refuses the same files each time, and so does
+`reconcile`; nothing it does by itself drops a record that was durable. A backup is the
+first way past. Without one, there are two cases:
+
+- The last record was synced, as its segment's `.idx` says, and does not read back.
+  Deleting that `.idx` takes the statement away: the next open reads the segment, takes
+  the record for one a power cut left, and drops it. It was acknowledged, and is the price.
+- A record further back is damaged, and there is an unfinished end to cut as well. What
+  follows the last newline of the newest segment can be cut off by hand; with nothing left
+  to cut the journal opens, and the damaged record is refused by the reads that meet it.
+
 One case cannot be told apart: after an unclean stop, a zeroed sector in the last commit
 looks like a power cut inside it, and the commit is cut from there though its sync may
 have returned. The next commit closes that for the one before it.
 
 **A segment with no header line.** A new segment's header is synced before a record or
-reserved space follows it, so a newest file without one, shorter than the longest header
-line (96 bytes), is a rotation that did not happen, and is undone. A longer one is
-refused, all zeros or not. `.never` syncs no header, so after a power cut a journal under
-it may be refused here; `.on_segment` is the cheap policy whose journal always opens.
+reserved space follows it, by the open after a crash too (`Log.head_unsynced`), so a newest
+file without one, shorter than the longest header line (96 bytes), is a rotation that did
+not happen, and is undone. A longer one is refused, all zeros or not. `.never` syncs no
+header, so after a power cut a journal under it may be refused here; `.on_segment` is the
+cheap policy whose journal always opens.
 
 **A write that failed is taken back durably.** The bytes of a refused batch that reached
 the file are cut off and the cut is synced, or the old lines could come back in the place
@@ -234,18 +246,31 @@ be zero. An index that is lost, or not of these records, is built again from the
 read of the segment.
 
 **An index also says that its segment was synced.** One bit in the header, set by a
-rotation, `finish` or a close once a sync of the segment has come back clean, and by
-nothing else: not under `.never`, unless a cursor or a snapshot had it synced, not after a
-sync that failed, and not in an index built again. A writer's open takes the newest
-segment's index only with that bit, and then takes every record for durable, reads none of
-them but the last, and carries on with no sync of its own. A last record that does not
-read back is damage there, and refused: no power cut takes a record that was synced.
-Without the bit the segment is read once, because a power cut may have left a hole in it
-that its length and its last record do not show. The header stays as it is until a record
-is appended, so an open that is refused, or killed before it appends, loses nothing.
+rotation, `finish` or a close once a sync of the segment has come back clean, and by nothing
+else: not under `.never`, unless a cursor or a snapshot had it synced, not after a sync that
+failed, not in an index built again, and not for an empty segment whose first line no sync
+covered. A journal closed while it is latched seals no index at all: the file may hold part
+of an atomic batch, or zeros where records were taken back, and the next open has to read it
+to know. A writer's open takes the newest segment's index only with that bit, and then takes
+every record for durable, reads none of them but the last, and carries on with no sync of
+its own. A last record that does not read back is damage there, and refused: no power cut
+takes a record that was synced. That holds for an open with another `index_interval_bytes`
+too, which builds the index again and cuts nothing. Without the bit the segment is read
+once, because a power cut may have left a hole in it that its length and its last record do
+not show. The header stays as it is until a record is appended, so an open that is refused,
+or killed before it appends, loses nothing.
 
-`truncateAfter` is the one change that can bring a segment back to a length it had, with
-other records. It removes the index, durably, before it lets a record be appended.
+An index that outlives its records could come to describe others: `truncateAfter` can
+bring a segment back to a length it had, a segment can take the name of one that was
+removed, and a stub can be as long as the record it replaces. So every index beside the
+segment, a stream's and a field's too, is removed, durably, before the segment is cut,
+named or replaced, and one that cannot be removed stops the change.
+
+**A removal waits for the newest segment's name.** An open cannot tell whether the name of
+the segment it found was ever synced, and a power cut can keep an unlink and lose a name
+made before it. So `dropSegmentsBefore` and `compact` sync the directory before their first
+unlink when it is not known (`Log.syncUnlinks`), as an open that finishes a compaction does:
+otherwise the directory could be left with no segment, and the numbers start again at one.
 
 ## Streams
 
