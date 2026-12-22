@@ -9435,6 +9435,22 @@ test "a compaction that keeps part of a batch keeps a log that reads" {
     try expect.equal(Seq.fromRaw(4), try reopened.oldestSeq(io));
 }
 
+test "the index of a segment a compaction began inside a batch is taken" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    _ = try batchedLog(&ws, .atomic);
+    const options: Journal.Options = .{ .sync = .on_segment };
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        try journal.compact(io, Seq.fromRaw(3));
+    }
+    // Records 4 and 5 of a batch that began at 3.
+    try expect.equal(@as(u64, 4), std.mem.readInt(u64, (try ws.read(try ws.index(4)))[56..64], .little));
+    try expect.equal(@as(u64, 0), try openScans(&ws, options));
+}
+
 /// What an open under `.always` takes for durable.
 fn durableAt(io: Io, ws: *Workspace) !Seq {
     var options = small(2, 1024);

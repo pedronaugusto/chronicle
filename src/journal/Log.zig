@@ -1914,6 +1914,8 @@ const Scanned = struct {
 /// The end of a segment as its lines are read in order: which one a cut
 /// would be at, and whether anything forbids it.
 const Ending = struct {
+    /// The segment's first record.
+    base: Seq,
     /// The atomic batch the whole records seen last are in, and the segment
     /// as it was before it.
     batch: ?struct { last: Seq, before: Scanned.At } = null,
@@ -1937,7 +1939,12 @@ const Ending = struct {
         // A cut inside an atomic batch goes back to the batch's first record.
         const from = if (ending.batch) |b| b.before else at;
         const judged = judge(text, fields);
-        if (judged == .whole and !judged.whole.unsynced_before and !judged.whole.removed) ending.proof = commitOf(judged.whole);
+        if (judged == .whole and !judged.whole.unsynced_before and !judged.whole.removed) {
+            // A compaction can have kept only the end of an atomic batch, and
+            // a proof is a record of the segment.
+            const first = commitOf(judged.whole);
+            ending.proof = if (first.compare(ending.base) == .lt) ending.base else first;
+        }
         if (ending.hole) |hole| {
             // What is between the hole and here was written after it, so
             // only what a record says of the hole itself counts.
@@ -2061,7 +2068,7 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, place: enum { sealed, newes
 
     var at_header = true;
     var timed = true;
-    var ending: Ending = .{};
+    var ending: Ending = .{ .base = segment.base_seq };
     while (true) {
         // A segment read through a buffer reads the file once a buffer:
         // a cancel is taken at each line, not only at those reads.
