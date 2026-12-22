@@ -539,9 +539,9 @@ const Reopened = struct {
     acknowledged: u64 = 0,
     /// Whether the second open's own append had returned.
     appended: bool = false,
-    /// The second open's policy. An append that does not wait for the disk
-    /// promises nothing, and nothing is synced for it.
-    sync: chronicle.Sync = .always,
+    /// Whether the second open's append is a deferred one. It waits for no
+    /// sync and promises nothing, and nothing is synced before it.
+    deferred: bool = false,
     /// How long `left` made the older segment before the zeros after it, and
     /// what the second open cut from the newest one.
     older: u64 = 0,
@@ -559,6 +559,33 @@ const Reopened = struct {
             _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
             s.acknowledged = seq;
         }
+        try journal.compact(io, Seq.fromRaw(2));
+        journal.deinit(io);
+        h.destroy();
+    }
+
+    /// The same records in two segments, closed.
+    fn rotated(base: Io, s: *Reopened) !void {
+        const gpa = s.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", options());
+        for (1..kept + 1) |seq| {
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+            s.acknowledged = seq;
+        }
+        journal.deinit(io);
+    }
+
+    /// A compaction inside the older of them. The newest is as it was, whole
+    /// and synced, so nothing about it makes the next open sync the directory.
+    fn compacts(base: Io, s: *Reopened) !void {
+        const gpa = s.sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        try h.fio.setPlan(&before_writes);
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", options());
         try journal.compact(io, Seq.fromRaw(2));
         journal.deinit(io);
         h.destroy();
@@ -615,14 +642,16 @@ const Reopened = struct {
         const h = try Seam.create(gpa, base, .{ .trace = .off });
         try h.fio.setPlan(&before_writes);
         const io = h.io();
-        var opened = options();
-        opened.sync = s.sync;
-        const journal = try Journal.open(gpa, io, "log", opened);
+        const journal = try Journal.open(gpa, io, "log", options());
         s.dropped = (try journal.status(io)).dropped_bytes.raw();
         if (s.older != 0) try expect.equal(s.older, try segmentLength(io, 1));
         const seq = (try journal.lastSeq(io)).raw() + 1;
-        _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
-        s.appended = s.sync == .always;
+        if (s.deferred) {
+            _ = try journal.appendDeferred(io, .fromRaw(@intCast(seq)), event(seq));
+        } else {
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+            s.appended = true;
+        }
         journal.deinit(io);
         h.destroy();
     }
@@ -780,12 +809,13 @@ const Stepped = struct {
     }
 };
 
-/// The points of `shard` alone, as in `everyCrashIn`: the first process is
-/// killed at each, its writes still in memory, and then cut off by a power cut
-/// there; the open after either is stopped by a power cut before every call.
-fn everyCrashOfTheNextOpen(shard: shakedown.EveryCrashOptions.Shard) !void {
+/// The points of `shard` alone, as in `everyCrashIn`: the first process, `f`
+/// from the disk `before`, is killed at each, its writes still in memory, and
+/// then cut off by a power cut there; the open after either is stopped by a
+/// power cut before every call.
+fn everyCrashOfTheNextOpen(start: Reopened, before: ?shakedown.Sim.Fs.Snapshot, comptime f: anytype, shard: shakedown.EveryCrashOptions.Shard) !void {
     var first: Stepped = undefined;
-    try first.init(.{}, null, Reopened.first);
+    try first.init(start, before, f);
     defer first.deinit();
     var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
     defer seen.deinit(testing.allocator);
@@ -833,41 +863,50 @@ test "every crash of an open that cuts a batch and trims a segment" {
     }
     var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
     defer seen.deinit(testing.allocator);
-    // Under `.always` the first append syncs what the open cut too.
-    for ([_]chronicle.Sync{ .always, .on_segment }) |sync| {
-        s.sync = sync;
+    // An append that is to be durable syncs what the open cut before it.
+    for ([_]bool{ false, true }) |deferred| {
+        s.deferred = deferred;
         try s.everyPowerCut(disk, &seen);
     }
 }
 
 test "every crash of the open after a crash, points 1 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 0, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 0, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 2 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 1, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 1, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 3 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 2, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 2, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 4 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 3, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 3, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 5 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 4, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 4, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 6 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 5, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 5, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 7 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 6, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 6, .count = 8 });
 }
 
 test "every crash of the open after a crash, points 8 of 8" {
-    try everyCrashOfTheNextOpen(.{ .index = 7, .count = 8 });
+    try everyCrashOfTheNextOpen(.{}, null, Reopened.first, .{ .index = 7, .count = 8 });
+}
+
+test "every crash of the open after a crash, the older of two segments compacted" {
+    var s: Reopened = .{};
+    const written = try s.runWhole(null, Reopened.rotated);
+    defer written.deinit();
+    const disk = try written.fs().snapshot();
+    defer disk.deinit();
+    try everyCrashOfTheNextOpen(s, disk, Reopened.compacts, .{});
 }
