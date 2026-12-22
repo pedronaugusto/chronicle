@@ -130,8 +130,8 @@ pub fn TailerOwner(comptime State: type, comptime ReplayType: type) type {
         ///
         /// A `.read` journal cannot vouch for another process's records:
         /// beside a writer that does not sync each one before it is read
-        /// (`appendDeferred`, `.on_segment`, `.never`), commit there only
-        /// what the writer has made durable.
+        /// (`Durability.deferred`, `.on_segment`, `.never`), commit there
+        /// only what the writer has made durable.
         ///
         /// Safe to call from any task or thread.
         pub fn commit(tail: *Self, io: Io, seq: Seq) State.TailerError!void {

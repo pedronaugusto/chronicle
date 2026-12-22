@@ -116,20 +116,20 @@ pub const Operation = struct {
             .seals => {
                 const journal = try Journal.open(gpa, io, "log", opened);
                 defer journal.deinit(io);
-                for (1..3) |id| _ = try journal.append(io, .fromRaw(0), event(id, @intCast(id % 2)));
+                for (1..3) |id| _ = try journal.append(io, .fromRaw(0), event(id, @intCast(id % 2)), .{});
             },
             .cut => {
                 const journal = try Journal.open(gpa, io, "log", opened);
                 defer journal.deinit(io);
-                for (1..4) |id| _ = try journal.append(io, .fromRaw(0), event(id, 1));
+                for (1..4) |id| _ = try journal.append(io, .fromRaw(0), event(id, 1), .{});
                 try journal.truncateAfter(io, Seq.fromRaw(1));
-                for (2..4) |id| _ = try journal.append(io, .fromRaw(0), event(id, 2));
+                for (2..4) |id| _ = try journal.append(io, .fromRaw(0), event(id, 2), .{});
             },
             .build => {
                 {
                     const plain = try chronicle.Journal(Plain).open(gpa, io, "log", .{ .sync = .always, .max_segment_records = Records.fromRaw(1) });
                     defer plain.deinit(io);
-                    for (1..3) |id| _ = try plain.append(io, .fromRaw(0), .{ .created = .{ .id = @intCast(id), .account = @intCast(id % 2) } });
+                    for (1..3) |id| _ = try plain.append(io, .fromRaw(0), .{ .created = .{ .id = @intCast(id), .account = @intCast(id % 2) } }, .{});
                 }
                 const journal = try Journal.open(gpa, io, "log", opened);
                 defer journal.deinit(io);

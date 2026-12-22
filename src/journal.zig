@@ -227,16 +227,6 @@ pub fn Journal(comptime Event: type) type {
             /// The active segment's field indexes.
             indexes: Indexes,
 
-            /// Refuse a conditional append whose journal has moved on. Called
-            /// after everything that says the journal cannot be appended to at
-            /// all, and before anything is written.
-            fn expect(s: *const State, expected: ?Expected) error{WrongExpectedSeq}!void {
-                const want = expected orelse return;
-                if (s.seq == want.last) return;
-                if (want.found) |found| found.* = s.seq;
-                return error.WrongExpectedSeq;
-            }
-
             /// Take back the lines of a batch that was staged and never
             /// committed, so that a batch which could not be formed leaves the
             /// log exactly as it was. Nothing staged was published, so the tail
@@ -560,19 +550,80 @@ pub fn Journal(comptime Event: type) type {
 
         pub const OpenWithSnapshotError = OpenError || error{ CorruptSnapshot, SnapshotTooLarge };
 
-        pub const AppendError = Allocator.Error || Log.StageError ||
-            error{ PersistenceFailed, NotRoundTrippable, RecordTooLarge, KeyTooLong };
+        pub const AppendError = Allocator.Error || Log.StageError || ReadError || error{
+            PersistenceFailed,
+            NotRoundTrippable,
+            RecordTooLarge,
+            KeyTooLong,
+            WrongExpectedSeq,
+            WrongExpectedVersion,
+            StreamVersionExhausted,
+        };
 
-        pub const AppendIfError = AppendError || error{WrongExpectedSeq};
+        pub const AppendOptions = struct {
+            /// Append only while this is the newest record. `beginning` asks
+            /// for an empty journal.
+            expect: ?Seq = null,
+            /// The stream the record joins.
+            stream: ?InStream = null,
+            durability: Durability = .now,
+            /// Filled when the append is refused by `expect` or by the
+            /// stream's.
+            diagnostics: ?*AppendDiagnostics = null,
+        };
 
-        pub const Expected = struct {
-            /// The sequence number the newest record must still have: zero
-            /// for a journal that must still be empty.
-            last: Seq,
-            /// Where `error.WrongExpectedSeq` leaves the sequence number the
-            /// newest record has instead, read under the same lock as the
-            /// comparison. Not written when the append goes ahead.
-            found: ?*Seq = null,
+        pub const AppendAllOptions = struct {
+            /// Append only while this is the newest record. `beginning` asks
+            /// for an empty journal.
+            expect: ?Seq = null,
+            /// The stream every record of the batch joins.
+            stream: ?InStream = null,
+            durability: Durability = .now,
+            /// Filled when the batch is refused by `expect` or by the
+            /// stream's.
+            diagnostics: ?*AppendDiagnostics = null,
+            /// What a crash inside the batch may leave of it.
+            commit: Commit = .group,
+        };
+
+        pub const InStream = struct {
+            id: Stream,
+            /// What the stream must hold for the append to go ahead.
+            expect: StreamExpected = .any,
+        };
+
+        pub const StreamExpected = union(enum) {
+            /// Whatever it holds.
+            any,
+            /// No record: the stream is new.
+            no_stream,
+            /// At least one record.
+            exists,
+            /// Exactly this many: its newest record is this version.
+            exact: StreamVersion,
+        };
+
+        pub const Durability = enum {
+            /// What `Options.sync` promises holds when the append returns.
+            now,
+            /// Published at once; durable with the next append `.now`,
+            /// rotation, snapshot or `finish`. Under `.on_segment` and
+            /// `.never` it is `now`.
+            deferred,
+        };
+
+        pub const AppendDiagnostics = struct {
+            /// The journal's newest record.
+            newest: Seq = values.beginning,
+            /// The stream's newest version; 0 when no stream was named.
+            version: StreamVersion = no_version,
+        };
+
+        pub const Appended = struct {
+            /// The last record written.
+            seq: Seq,
+            /// Its version in its stream; null when no stream was named.
+            version: ?StreamVersion = null,
         };
 
         pub const Commit = enum {
@@ -839,30 +890,7 @@ pub fn Journal(comptime Event: type) type {
         // Writing.
         //====================================================================
 
-        pub fn append(self: *Self, io: Io, at: Time, event: Event) AppendError!Seq {
-            return self.appendOne(io, null, false, {}, at, event, .now) catch |err| switch (err) {
-                error.WrongExpectedSeq => aegis.assert.never("an append that expects no sequence number never mismatches one"),
-                else => |e| return e,
-            };
-        }
-
-        pub fn appendDeferred(self: *Self, io: Io, at: Time, event: Event) AppendError!Seq {
-            return self.appendOne(io, null, false, {}, at, event, .deferred) catch |err| switch (err) {
-                error.WrongExpectedSeq => aegis.assert.never("an append that expects no sequence number never mismatches one"),
-                else => |e| return e,
-            };
-        }
-
-        pub fn appendIf(self: *Self, io: Io, expected: Expected, at: Time, event: Event) AppendIfError!Seq {
-            return self.appendOne(io, expected, false, {}, at, event, .now);
-        }
-
-        /// The error and the result of an append, into a stream or not.
-        fn AppendResult(comptime streamed: bool) type {
-            return if (streamed) StreamAppendError!Appended else AppendIfError!Seq;
-        }
-
-        fn appendOne(self: *Self, io: Io, expected: ?Expected, comptime streamed: bool, in: if (streamed) Target else void, at: Time, event: Event, durability: enum { now, deferred }) AppendResult(streamed) {
+        pub fn append(self: *Self, io: Io, at: Time, event: Event, options: AppendOptions) AppendError!Appended {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
@@ -877,8 +905,8 @@ pub fn Journal(comptime Event: type) type {
             // one.
             if (self.config.access == .read) return error.ReadOnly;
             if (s.log.write_failed) return error.PersistenceFailed;
-            if (!streamed) try s.expect(expected);
-            const place: ?StreamAt = if (streamed) .{ .id = in.stream.bytes, .version = (try self.placeAppend(s, io, in, 1)).last } else null;
+            const run = try self.placeAppend(s, io, options.expect, options.stream, options.diagnostics, 1);
+            const place: ?StreamAt = if (run) |r| .{ .id = r.id, .version = r.last } else null;
             const next = try values.successor(s.seq);
             // Keyed before the write: a key no index can hold refuses the record.
             var keys: declared.Keys = .{};
@@ -894,7 +922,7 @@ pub fn Journal(comptime Event: type) type {
             defer if (!held) built.release();
             const admitted = admitted: {
                 errdefer s.log.write_failed = true;
-                break :admitted try s.log.admit(io, built.bytes.len, unsynced, durability == .now);
+                break :admitted try s.log.admit(io, built.bytes.len, unsynced, options.durability == .now);
             };
             if (admitted.unsynced != unsynced) {
                 const again = try self.encode(s, next, at, s.log.chainTip(), event, null, place, admitted.unsynced);
@@ -909,7 +937,7 @@ pub fn Journal(comptime Event: type) type {
 
             {
                 errdefer s.log.write_failed = true;
-                switch (durability) {
+                switch (options.durability) {
                     .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation),
                     .deferred => {
                         try s.log.stageLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation);
@@ -925,21 +953,10 @@ pub fn Journal(comptime Event: type) type {
             // Last, so that a sink reading this record was reading memory that
             // still existed.
             self.trimTail(s);
-            return if (streamed) .{ .seq = next, .version = place.?.version } else next;
+            return .{ .seq = next, .version = if (place) |in| in.version else null };
         }
 
-        pub fn appendAll(self: *Self, io: Io, entries: []const Entry, commit: Commit) AppendError!Seq {
-            return self.appendBatch(io, null, false, {}, entries, commit) catch |err| switch (err) {
-                error.WrongExpectedSeq => aegis.assert.never("an append that expects no sequence number never mismatches one"),
-                else => |e| return e,
-            };
-        }
-
-        pub fn appendAllIf(self: *Self, io: Io, expected: Expected, entries: []const Entry, commit: Commit) AppendIfError!Seq {
-            return self.appendBatch(io, expected, false, {}, entries, commit);
-        }
-
-        fn appendBatch(self: *Self, io: Io, expected: ?Expected, comptime streamed: bool, in: if (streamed) Target else void, entries: []const Entry, commit: Commit) AppendResult(streamed) {
+        pub fn appendAll(self: *Self, io: Io, entries: []const Entry, options: AppendAllOptions) AppendError!Appended {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
@@ -951,9 +968,9 @@ pub fn Journal(comptime Event: type) type {
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
             if (s.log.write_failed) return error.PersistenceFailed;
-            if (!streamed) try s.expect(expected);
-            const run: Run = if (streamed) try self.placeAppend(s, io, in, entries.len) else .{ .head = no_version, .last = no_version };
-            if (entries.len == 0) return if (streamed) .{ .seq = s.seq, .version = run.last } else s.seq;
+            const run = try self.placeAppend(s, io, options.expect, options.stream, options.diagnostics, entries.len);
+            const version: ?StreamVersion = if (run) |r| r.last else null;
+            if (entries.len == 0) return .{ .seq = s.seq, .version = version };
             const last = try values.advance(s.seq, .fromRaw(entries.len));
 
             // Reserved before anything is written: after the bytes are
@@ -974,7 +991,7 @@ pub fn Journal(comptime Event: type) type {
             // An atomic batch names itself in every record it writes, so an
             // open that finds the log ending inside one drops it whole; a
             // batch of one record is whole or absent anyway, and says nothing.
-            const batch: ?envelope.Batch = if (commit == .atomic and entries.len > 1)
+            const batch: ?envelope.Batch = if (options.commit == .atomic and entries.len > 1)
                 .{ .first = try values.successor(before), .last = last }
             else
                 null;
@@ -993,7 +1010,7 @@ pub fn Journal(comptime Event: type) type {
             const staged_from = s.log.mark();
             for (entries, 0..) |entry, i| {
                 const numbered = values.advance(before, .fromRaw(i + 1)) catch aegis.assert.never("the last of them, `last`, was numbered above");
-                const place: ?StreamAt = if (streamed) .{ .id = in.stream.bytes, .version = run.head.advance(.fromRaw(i + 1)) catch aegis.assert.never("the last of them, `run.last`, was placed above") } else null;
+                const place: ?StreamAt = if (run) |r| .{ .id = r.id, .version = r.head.advance(.fromRaw(i + 1)) catch aegis.assert.never("the last of them, `r.last`, was placed above") } else null;
                 const unsynced = unsynced_before or (batch == null and i != 0);
                 var item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, unsynced) catch |err| {
                     s.unstage(io, staged_from);
@@ -1006,7 +1023,7 @@ pub fn Journal(comptime Event: type) type {
                         item.release();
                         s.log.write_failed = true;
                     }
-                    break :admitted try s.log.admit(io, item.bytes.len, unsynced, i == 0);
+                    break :admitted try s.log.admit(io, item.bytes.len, unsynced, i == 0 and options.durability == .now);
                 };
                 if (admitted.unsynced != unsynced) {
                     item.release();
@@ -1034,7 +1051,10 @@ pub fn Journal(comptime Event: type) type {
 
             {
                 errdefer s.log.write_failed = true;
-                try s.log.commit(io);
+                switch (options.durability) {
+                    .now => try s.log.commit(io),
+                    .deferred => try s.log.commitDeferred(),
+                }
             }
             published = true;
 
@@ -1046,7 +1066,7 @@ pub fn Journal(comptime Event: type) type {
             s.subscriptions.reached(last);
             self.wake(io);
             self.trimTail(s);
-            return if (streamed) .{ .seq = last, .version = run.last } else last;
+            return .{ .seq = last, .version = version };
         }
 
         pub fn reconcile(self: *Self, io: Io) ReconcileError!Seq {
@@ -2779,51 +2799,13 @@ pub fn Journal(comptime Event: type) type {
         // Streams.
         //====================================================================
 
-        /// What an append into a stream expects the stream to hold.
-        pub const StreamExpected = union(enum) {
-            /// Whatever it holds.
-            any,
-            /// No record: the stream is new.
-            no_stream,
-            /// At least one record.
-            exists,
-            /// Exactly this many: its newest record is this version.
-            exact: StreamVersion,
-        };
-
-        /// Where an append into a stream put its record, or the last of its
-        /// batch.
-        pub const Appended = struct {
-            seq: Seq,
-            version: StreamVersion,
-        };
-
-        pub const StreamAppendError = AppendError || OpenError || error{ WrongExpectedVersion, StreamVersionExhausted };
-
         pub const StreamReadError = OpenError || error{StreamCompacted};
 
         pub const TruncateStreamError = OpenError || Log.WriteFileError || error{ ReadOnly, PersistenceFailed, StreamCompacted };
 
-        const Target = struct { stream: Stream, expected: StreamExpected };
-
         /// The name of the file that keeps each truncated stream's point, in
         /// the journal's directory.
         pub const truncations_name = Log.truncations_name;
-
-        /// Append `event` to `stream`, if the stream holds what `expected`
-        /// says, as its next version: one durable write, as `append`.
-        /// `error.WrongExpectedVersion` when it does not, and nothing is
-        /// written; `streamVersion` reads what it holds.
-        pub fn appendTo(self: *Self, io: Io, stream: Stream, expected: StreamExpected, at: Time, event: Event) StreamAppendError!Appended {
-            return self.appendOne(io, null, true, .{ .stream = stream, .expected = expected }, at, event, .now);
-        }
-
-        /// Append `entries` to `stream` as its next versions, one batch, if
-        /// the stream holds what `expected` says. Every record of the batch
-        /// is in `stream`. Returns where the last went.
-        pub fn appendAllTo(self: *Self, io: Io, stream: Stream, expected: StreamExpected, entries: []const Entry, commit: Commit) StreamAppendError!Appended {
-            return self.appendBatch(io, null, true, .{ .stream = stream, .expected = expected }, entries, commit);
-        }
 
         /// The version of `stream`'s newest record, or `no_version` for a
         /// stream with none. A stream truncated past all its records stands
@@ -3031,7 +3013,7 @@ pub fn Journal(comptime Event: type) type {
         /// The newest version of stream `id`: the active segment's, else the
         /// heads', else the newest sealed segment's whose index holds it,
         /// and never below its truncation point's predecessor.
-        fn streamHead(self: *Self, s: *State, io: Io, id: []const u8) OpenError!StreamVersion {
+        fn streamHead(self: *Self, s: *State, io: Io, id: []const u8) ReadError!StreamVersion {
             try self.freshStreams(s, io);
             const book = &s.streams;
             const found = found: {
@@ -3061,23 +3043,38 @@ pub fn Journal(comptime Event: type) type {
             return if (found.compare(below_floor) == .lt) below_floor else found;
         }
 
-        /// The versions an append of `count` records into `in` takes: those
-        /// after `head`, up to `last`.
-        const Run = struct { head: StreamVersion, last: StreamVersion };
+        /// The stream an append of `count` records goes into and the versions
+        /// they take there: those after `head`, up to `last`.
+        const Run = struct { id: []const u8, head: StreamVersion, last: StreamVersion };
 
-        /// Where an append of `count` records into `in` goes, once the
-        /// stream is what `in.expected` says.
-        fn placeAppend(self: *Self, s: *State, io: Io, in: Target, count: usize) StreamAppendError!Run {
-            const head = try self.streamHead(s, io, in.stream.bytes);
-            switch (in.expected) {
-                .any => {},
-                .no_stream => if (head != no_version) return error.WrongExpectedVersion,
-                .exists => if (head == no_version) return error.WrongExpectedVersion,
-                .exact => |v| if (head != v) return error.WrongExpectedVersion,
+        /// Where in `stream` an append of `count` records goes, null for one
+        /// into none, once the journal's newest record is what `expect` says
+        /// and then the stream is what its own says. Called after everything
+        /// that says the journal cannot be appended to at all, and before
+        /// anything is written.
+        fn placeAppend(self: *Self, s: *State, io: Io, expect: ?Seq, stream: ?InStream, diagnostics: ?*AppendDiagnostics, count: usize) AppendError!?Run {
+            if (expect) |newest| if (s.seq != newest) {
+                if (diagnostics) |met| {
+                    const version = if (stream) |in| try self.streamHead(s, io, in.id.bytes) else no_version;
+                    met.* = .{ .newest = s.seq, .version = version };
+                }
+                return error.WrongExpectedSeq;
+            };
+            const in = stream orelse return null;
+            const head = try self.streamHead(s, io, in.id.bytes);
+            const holds = switch (in.expect) {
+                .any => true,
+                .no_stream => head == no_version,
+                .exists => head != no_version,
+                .exact => |version| head == version,
+            };
+            if (!holds) {
+                if (diagnostics) |met| met.* = .{ .newest = s.seq, .version = head };
+                return error.WrongExpectedVersion;
             }
             const last = head.advance(.fromRaw(count)) catch return error.StreamVersionExhausted;
             if (last.compare(streams.last_version) == .gt) return error.StreamVersionExhausted;
-            return .{ .head = head, .last = last };
+            return .{ .id = in.id.bytes, .head = head, .last = last };
         }
 
         /// The field indexes from the log: the active segment's, which hold
@@ -3250,7 +3247,7 @@ pub fn Journal(comptime Event: type) type {
         /// segment's bytes, else one built from the segment (and written
         /// beside it, when the journal writes). Null for a segment holding
         /// no stream's record.
-        fn streamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment) OpenError!?streams.Index {
+        fn streamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment) ReadError!?streams.Index {
             const of: streams.Index.Of = .{ .base_seq = segment.base_seq, .bytes = segment.bytes };
             const name = Log.segmentName(Log.stream_index_extension, segment.base_seq);
             // An index is never longer than its segment and a header: each
@@ -3310,14 +3307,14 @@ pub fn Journal(comptime Event: type) type {
 
         /// Read the active segment's records in streams again, if the book
         /// may not describe them.
-        fn freshStreams(self: *Self, s: *State, io: Io) OpenError!void {
+        fn freshStreams(self: *Self, s: *State, io: Io) ReadError!void {
             if (!s.streams.stale) return;
             try self.rescanStreams(s, io);
         }
 
         /// The book from the files: the active segment's streams read again,
         /// and no head kept, since what the segments hold may have changed.
-        fn rescanStreams(self: *Self, s: *State, io: Io) OpenError!void {
+        fn rescanStreams(self: *Self, s: *State, io: Io) ReadError!void {
             _ = self;
             const book = &s.streams;
             book.heads.clear();
@@ -3547,7 +3544,7 @@ pub fn Journal(comptime Event: type) type {
             /// The atomic batch the record was written in, if it was.
             batch: ?envelope.Batch,
             /// Its stream: where the id sits in the line, and its version.
-            in_stream: ?InStream,
+            in_stream: ?StreamSpan,
             /// A stub: a stream's record removed past its truncation, which
             /// keeps its place and has no event.
             removed: bool,
@@ -3555,7 +3552,7 @@ pub fn Journal(comptime Event: type) type {
             ev: Span,
         };
 
-        const InStream = struct { id: Span, version: StreamVersion };
+        const StreamSpan = struct { id: Span, version: StreamVersion };
 
         const Span = envelope.Span;
 
@@ -3570,7 +3567,7 @@ pub fn Journal(comptime Event: type) type {
             const head = fields.head() catch return error.CorruptRecord;
             // The id kept as where it sits, so a record built from a copy of
             // the line takes it from the copy.
-            const in_stream: ?InStream = if (head.in_stream) |place| .{ .id = place.id, .version = place.version } else null;
+            const in_stream: ?StreamSpan = if (head.in_stream) |place| .{ .id = place.id, .version = place.version } else null;
             return .{ .seq = head.seq, .at = head.at, .version = head.v, .p = head.p, .c = t.c, .batch = head.batch, .in_stream = in_stream, .removed = head.removed, .ev = head.ev };
         }
 

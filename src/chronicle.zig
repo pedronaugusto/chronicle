@@ -373,44 +373,68 @@ pub fn Journal(comptime Event: type) type {
         /// is not an error; it yields `Opened.snapshot == null`.
         pub const OpenWithSnapshotError = State.OpenWithSnapshotError;
 
-        /// Errors from `append`.
+        /// Errors from `append` and `appendAll`. Except where a write or a sync
+        /// failed, nothing was written.
         ///
-        /// * `PersistenceFailed` — an earlier `append` could not reach the
+        /// * `WrongExpectedSeq`: the newest record is not the one `expect`
+        ///   names. `AppendDiagnostics` says which it is.
+        /// * `WrongExpectedVersion`: the stream does not hold what its
+        ///   `expect` says. `AppendDiagnostics` says what it holds.
+        /// * `StreamVersionExhausted`: the stream has no version left for
+        ///   the records.
+        /// * `PersistenceFailed`: an earlier `append` could not reach the
         ///   disk, or a `compact`, `truncateAfter` or `refresh` stopped with
         ///   the files part-way through it. Later appends are latched until
         ///   `reconcile` establishes what the files hold and restores the
         ///   sequence.
-        /// * `NotRoundTrippable` — the event was written to JSON but did not
-        ///   parse back as `Event` the way every read parses it — one that
+        /// * `NotRoundTrippable`: the event was written to JSON but did not
+        ///   parse back as `Event` the way every read parses it, one that
         ///   writes a member it does not read back included. Nothing was
         ///   written to the file.
-        /// * `SequenceExhausted` — the newest sequence number is
+        /// * `SequenceExhausted`: the newest sequence number is
         ///   `maxInt(i64)`, and one more could not be read back, because a
         ///   sequence number is a JSON integer.
-        /// * `WriteFailed` — a custom stringify hook refused the event, or
+        /// * `WriteFailed`: a custom stringify hook refused the event, or
         ///   writing or flushing the file failed. A hook refusal changes no
         ///   file and does not latch persistence failure.
-        /// * `RecordTooLarge` — the line the record would be written as is
+        /// * `RecordTooLarge`: the line the record would be written as is
         ///   longer than `Options.max_record_bytes`. Nothing was written.
-        /// * `ReadOnly` — the journal was opened with `Access.read`.
+        /// * `KeyTooLong`: the event's key in an index it declares is longer
+        ///   than an index holds.
+        /// * `ReadOnly`: the journal was opened with `Access.read`.
+        ///
+        /// And, where a stream is named, what finding its newest version in
+        /// the stream indexes can meet: `ReadError`.
         pub const AppendError = State.AppendError;
 
-        /// `AppendError`, and `WrongExpectedSeq`: the newest record is not the
-        /// one the caller expected, so nothing was written. `Expected.found`
-        /// says which it is.
-        pub const AppendIfError = State.AppendIfError;
+        /// What `append` is asked for beside the record. Every field has a
+        /// default; `.{}` appends in no stream, whatever is there, as durably
+        /// as the journal was opened to.
+        pub const AppendOptions = State.AppendOptions;
 
-        /// What `appendTo` and `appendAllTo` expect of a stream: anything,
-        /// no record, at least one, or this version as its newest.
+        /// What `appendAll` is asked for: `AppendOptions`, for the whole
+        /// batch, and how it commits.
+        pub const AppendAllOptions = State.AppendAllOptions;
+
+        /// A stream to append into, and what it must hold for the append to
+        /// go ahead.
+        pub const InStream = State.InStream;
+
+        /// What an append expects of its stream: anything, no record, at
+        /// least one, or this version as its newest.
         pub const StreamExpected = State.StreamExpected;
 
-        /// Where an append into a stream put its record, or its batch's last.
-        pub const Appended = State.Appended;
+        /// Whether an append waits until its records are durable (`.now`) or
+        /// leaves that to whatever makes the file durable next (`.deferred`).
+        pub const Durability = State.Durability;
 
-        /// `AppendError`, what reading the stream indexes can meet, and
-        /// `WrongExpectedVersion` (the stream is not what was expected:
-        /// nothing was written) or `StreamVersionExhausted`.
-        pub const StreamAppendError = State.StreamAppendError;
+        /// What the journal held when an append was refused by what it
+        /// expected, read under the same lock as the comparison. Written only
+        /// with `WrongExpectedSeq` and `WrongExpectedVersion`.
+        pub const AppendDiagnostics = State.AppendDiagnostics;
+
+        /// Where an append put its record, or its batch's last.
+        pub const Appended = State.Appended;
 
         /// Errors from `readStream` and from the read it returns, and
         /// `StreamCompacted`: the version asked for is below the stream's
@@ -426,11 +450,6 @@ pub fn Journal(comptime Event: type) type {
         /// what its key function gives, without the null. A name not declared
         /// does not compile.
         pub const KeyOf = State.KeyOf;
-
-        /// What `appendIf` and `appendAllIf` expect of the journal: the
-        /// sequence number its newest record must still have, and where to
-        /// say what it has instead.
-        pub const Expected = State.Expected;
 
         /// How `appendAll` commits a batch: `.group`, one sync and a crash may
         /// leave a prefix, or `.atomic`, one sync and all or nothing.
@@ -646,12 +665,12 @@ pub fn Journal(comptime Event: type) type {
             gpa.destroy(self);
         }
 
-        /// Serialise `event`, write it, make it durable, publish it.
+        /// Serialise `event`, write it, make it durable, publish it, and
+        /// return where it went: `(try journal.append(io, at, event, .{})).seq`
+        /// is its sequence number. `at` is stored as given; chronicle never
+        /// reads a clock. `event` is borrowed for the call.
         ///
-        /// Returns the new record's sequence number. `at` is stored as given;
-        /// chronicle never reads a clock.
-        ///
-        /// A record the journal keeps — for the tail, or for a sink — is
+        /// A record the journal keeps, for the tail or for a sink, is
         /// parsed back out of the bytes that were written, so it owns its own
         /// memory and is exactly what a reopen would produce: an `Event` whose
         /// slices point at a stack buffer is safe to append. A journal that
@@ -664,55 +683,66 @@ pub fn Journal(comptime Event: type) type {
         /// may nevertheless have reached the file before the failure was
         /// reported; `reconcile` reads the authoritative result back.
         ///
+        /// **`expect`** is optimistic concurrency, as an event store's
+        /// expected revision. A writer that folds the journal, decides, and
+        /// appends what it decided passes the sequence number it folded to. A
+        /// writer that lost the race to another gets `error.WrongExpectedSeq`,
+        /// with the newest sequence number in `diagnostics` and nothing
+        /// written: fold the records it missed and decide again. The
+        /// comparison and the append are one step under the journal's lock, so
+        /// of several writers expecting the same record exactly one appends.
+        ///
+        /// **`stream`** makes the record the stream's next version, if the
+        /// stream holds what its own `expect` says, with thousands of streams
+        /// in one journal. The record carries the stream's id and its version
+        /// in it (`Record.stream`), inside its checksum. Both expectations may
+        /// be given; the journal's is checked first, under the same lock.
+        ///
+        /// A refused append writes nothing and leaves the journal as it was. A
+        /// journal that refuses every append, one opened for reading or latched
+        /// by a failed write, says that first.
+        ///
+        /// **`durability = .deferred`** leaves the record's durability to the
+        /// next flush: the record is written, handed to the operating system
+        /// and published, the sinks called and the waiters woken, at once, and
+        /// made durable with whatever makes the file durable next: an append
+        /// `.now` under `Options.sync = .always`, a rotation, a snapshot,
+        /// `finish`. This is group commit asked for record by record, where
+        /// the caller knows which of its records must be on the disk before it
+        /// acts and which may ride with the next one that must.
+        ///
+        /// What it promises is what `.on_segment` promises for every record: a
+        /// process crash, a kill included, loses nothing, since the operating
+        /// system has the bytes; a power cut may lose the deferred records
+        /// written since the last flush. Only those, and from the first it did
+        /// not leave whole on: each says that it was written over records not
+        /// yet durable (`"u"`, before `"c"`), so an open tells them from
+        /// damage, and what a power cut takes is a suffix, never a gap. Under
+        /// `.on_segment` and `.never` it is `.now`.
+        ///
         /// A cancel is not a failure to reach the disk. One that arrives while
         /// the call waits for the lock returns `error.Canceled` with nothing
         /// written; once the record is being written it runs to its end, and
         /// the cancel is the caller's next cancelation point's to report.
         ///
         /// Safe to call from any task or thread.
-        pub fn append(self: *Self, io: Io, at: Time, event: Event) AppendError!Seq {
-            return State.append(self.inner(), io, at, event);
+        pub fn append(self: *Self, io: Io, at: Time, event: Event, options: AppendOptions) AppendError!Appended {
+            return State.append(self.inner(), io, at, event, options);
         }
 
-        /// `append`, with the record's durability left to the next flush:
-        /// the record is written, handed to the operating system and
-        /// published — the sinks called, the waiters woken — at once, and
-        /// made durable with whatever makes the file durable next: an
-        /// `append` or `appendAll` under `Options.sync = .always`, a
-        /// rotation, a snapshot, `finish`. This is group commit asked for
-        /// record by record, where the caller knows which of its records
-        /// must be on the disk before it acts and which may ride with the
-        /// next one that must.
-        ///
-        /// What it promises is what `.on_segment` promises for every
-        /// record: a process crash, a kill included, loses nothing, since
-        /// the operating system has the bytes; a power cut may lose the
-        /// deferred records written since the last flush. Only those, and
-        /// from the first it did not leave whole on: each says that it was
-        /// written over records not yet durable (`"u"`, before `"c"`), so an
-        /// open tells them from damage, and what a power cut takes is a
-        /// suffix, never a gap.
-        ///
-        /// Under `.on_segment` and `.never` it is `append`.
-        ///
-        /// Safe to call from any task or thread.
-        pub fn appendDeferred(self: *Self, io: Io, at: Time, event: Event) AppendError!Seq {
-            return State.appendDeferred(self.inner(), io, at, event);
-        }
-
-        /// Write every entry, in order, under one `fsync`, and return the
-        /// sequence number of the last one.
+        /// Write every entry, in order, under one `fsync`, and return where
+        /// the last one went. `entries` is borrowed for the call.
         ///
         /// The records go into the log one line each, and the whole batch is
-        /// made durable once at the end instead of once per record — so a
+        /// made durable once at the end instead of once per record, so a
         /// batch of a thousand costs one `fsync` under `Options.sync = .always`
         /// rather than a thousand. What a crash inside the batch leaves is
         /// what `commit` says:
         ///
-        /// * `.group` — a **prefix** of the batch: an open drops it from the
+        /// * `.group`: a **prefix** of the batch: an open drops it from the
         ///   first record that did not reach the disk whole, whichever ones
         ///   after it did.
-        /// * `.atomic` — the whole batch or none of it. Every record of a
+        /// * `.atomic`: the whole batch or none of it. Every record of a
         ///   batch of more than one names the batch's first and last sequence
         ///   numbers (`"bf"` and `"bl"`, before `"ev"`), the batch is kept in
         ///   one segment, past `Options.max_segment_bytes` if it has to be,
@@ -724,10 +754,17 @@ pub fn Journal(comptime Event: type) type {
         ///   every batch it walks is whole. Old journals, and records written
         ///   by `.group`, have no batch members and read as they always did.
         ///
-        /// Nothing is published unless the bytes reached the disk: no record
-        /// is added to the tail and no sink is called until the `fsync`
-        /// returns. A failure part-way through latches the journal exactly as
-        /// `append`'s does, and the disk may then hold some of the batch;
+        /// `expect`, `stream` and `durability` are `append`'s, for the batch
+        /// as one: it goes ahead or is refused whole, and every record of it
+        /// is in the stream, at its next versions. A batch `.deferred` costs
+        /// no `fsync` of its own, and a power cut before the next one leaves
+        /// of it what `commit` says a crash inside it does.
+        ///
+        /// Nothing is published unless the bytes reached the disk, or for a
+        /// batch `.deferred` the operating system: no record is added to the
+        /// tail and no sink is called until then. A failure part-way through
+        /// latches the journal exactly as `append`'s does, and the disk may
+        /// then hold some of the batch;
         /// `reconcile` or reopening reads back what survived, which for an
         /// `.atomic` batch is all of it or none.
         ///
@@ -735,55 +772,18 @@ pub fn Journal(comptime Event: type) type {
         /// being formed first, so memory holds the batch only as far as the
         /// tail and the sinks need it: a journal with neither holds one line
         /// at a time however long the batch is. A record the journal cannot
-        /// form — one longer than `Options.max_record_bytes`, or an `Event`
-        /// that does not survive the round trip when that is checked — takes
+        /// form, one longer than `Options.max_record_bytes` or an `Event`
+        /// that does not survive the round trip when that is checked, takes
         /// back the lines of the batch already staged, so a refused batch
         /// leaves the log exactly as it was.
         ///
-        /// An empty slice writes nothing and returns `lastSeq`.
+        /// An empty slice checks both expectations, writes nothing, and
+        /// returns the newest sequence number, with the stream's newest
+        /// version where one is named.
         ///
         /// Safe to call from any task or thread.
-        pub fn appendAll(self: *Self, io: Io, entries: []const Entry, commit: Commit) AppendError!Seq {
-            return State.appendAll(self.inner(), io, entries, commit);
-        }
-
-        /// `append`, only if the newest record is still `expected.last`:
-        /// optimistic concurrency, as an event store's expected revision. A
-        /// writer that folds the journal, decides, and appends what it decided
-        /// passes the sequence number it folded to, and a writer that lost the
-        /// race to another gets `error.WrongExpectedSeq`, with the newest
-        /// sequence number in `expected.found`, and nothing written — fold the
-        /// records it missed and decide again. The comparison and the append
-        /// are one step under the journal's lock, so of several writers
-        /// expecting the same sequence number exactly one appends.
-        ///
-        /// A journal that refuses every append — opened for reading, latched
-        /// by a failed write — says that first.
-        ///
-        /// Safe to call from any task or thread.
-        pub fn appendIf(self: *Self, io: Io, expected: Expected, at: Time, event: Event) AppendIfError!Seq {
-            return State.appendIf(self.inner(), io, expected, at, event);
-        }
-
-        /// `append` into `stream`, as its next version, if the stream holds
-        /// what `expected` says: optimistic concurrency per stream, as an
-        /// event store's expected version, with thousands of streams in one
-        /// journal. The record carries the stream's id and its version in
-        /// it (`Record.stream`), inside its checksum. The check and the
-        /// append are one step under the journal's lock.
-        ///
-        /// Safe to call from any task or thread.
-        pub fn appendTo(self: *Self, io: Io, stream: Stream, expected: StreamExpected, at: Time, event: Event) StreamAppendError!Appended {
-            return State.appendTo(self.inner(), io, stream, expected, at, event);
-        }
-
-        /// `appendAll` into `stream`: every record of the batch is in it,
-        /// at its next versions, if the stream holds what `expected` says.
-        /// An empty batch checks the expectation and writes nothing.
-        ///
-        /// Safe to call from any task or thread.
-        pub fn appendAllTo(self: *Self, io: Io, stream: Stream, expected: StreamExpected, entries: []const Entry, commit: Commit) StreamAppendError!Appended {
-            return State.appendAllTo(self.inner(), io, stream, expected, entries, commit);
+        pub fn appendAll(self: *Self, io: Io, entries: []const Entry, options: AppendAllOptions) AppendError!Appended {
+            return State.appendAll(self.inner(), io, entries, options);
         }
 
         /// The version of `stream`'s newest record, `no_version` for a
@@ -819,15 +819,6 @@ pub fn Journal(comptime Event: type) type {
         /// Safe to call from any task or thread.
         pub fn truncateStreamBefore(self: *Self, io: Io, stream: Stream, before: StreamVersion) TruncateStreamError!void {
             return State.truncateStreamBefore(self.inner(), io, stream, before);
-        }
-
-        /// `appendAll`, only if the newest record is still `expected.last`:
-        /// `appendIf` for a batch. An empty batch checks the expectation and
-        /// writes nothing.
-        ///
-        /// Safe to call from any task or thread.
-        pub fn appendAllIf(self: *Self, io: Io, expected: Expected, entries: []const Entry, commit: Commit) AppendIfError!Seq {
-            return State.appendAllIf(self.inner(), io, expected, entries, commit);
         }
 
         /// Re-read the journal after a persistence failure and report the

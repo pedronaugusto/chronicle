@@ -179,12 +179,12 @@ fn modelOne(_: void, case: *shakedown.Case) anyerror!void {
 
     for (0..gen.intRange(s, usize, 1, 30)) |_| {
         switch (gen.intRange(s, u8, 0, 10)) {
-            0...3 => _ = try journal.append(io, .fromRaw(0), drawEvent(s)),
+            0...3 => _ = try journal.append(io, .fromRaw(0), drawEvent(s), .{}),
             4 => {
                 var entries: [4]Journal.Entry = undefined;
                 const n = gen.intRange(s, usize, 1, entries.len);
                 for (entries[0..n]) |*e| e.* = .{ .at = .fromRaw(0), .event = drawEvent(s) };
-                _ = try journal.appendAll(io, entries[0..n], if (gen.boolean(s)) .atomic else .group);
+                _ = try journal.appendAll(io, entries[0..n], .{ .commit = if (gen.boolean(s)) .atomic else .group });
             },
             5 => {
                 journal.deinit(io);
@@ -280,7 +280,7 @@ test "a read's key is the index's own type, and an ordered index is read by one 
     defer place.deinit();
     const journal = try Journal.open(testing.allocator, io, place.path, options);
     defer journal.deinit(io);
-    for (0..7) |i| _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = i % 2, .amount = @as(i64, @intCast(i)) - 3 } });
+    for (0..7) |i| _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = i % 2, .amount = @as(i64, @intCast(i)) - 3 } }, .{});
     var got: std.ArrayList(u64) = .empty;
     defer got.deinit(testing.allocator);
     {
@@ -326,7 +326,7 @@ test "an index whose checksum holds but whose postings name records without the 
         const journal = try Journal.open(gpa, io, place.path, options);
         defer journal.deinit(io);
         // Segment 1 holds accounts 1, 2, 1; segment 4 the active one.
-        for ([_]u64{ 1, 2, 1, 2 }) |a| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = a } });
+        for ([_]u64{ 1, 2, 1, 2 }) |a| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = a } }, .{});
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
     defer dir.close(io);
@@ -363,13 +363,13 @@ test "a read stopped at a position whose record has changed is StalePosition" {
     defer place.deinit();
     const journal = try Journal.open(gpa, io, place.path, options);
     defer journal.deinit(io);
-    for (0..5) |_| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 1 } });
+    for (0..5) |_| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 1 } }, .{});
     const walk = try journal.readIndexed(io, "account", 1, .after(.fromRaw(0)));
     defer walk.deinit(io);
     for (0..5) |_| _ = (try walk.next(io)).?;
     const position = walk.position();
     try journal.truncateAfter(io, .fromRaw(3));
-    for (0..2) |_| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 2 } });
+    for (0..2) |_| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 2 } }, .{});
     try expect.failure(error.StalePosition, journal.readIndexed(io, "account", 1, position));
     try expect.failure(error.StalePosition, walk.rearmAt(io, position));
 }
@@ -403,7 +403,7 @@ test "a read by key that could not read a record goes on from it, in a segment r
     {
         const journal = try Journal.open(testing.allocator, io, place.path, .{ .sync = .never });
         defer journal.deinit(io);
-        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = @intCast(i) } });
+        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = @intCast(i) } }, .{});
     }
     // The records were there when the journal opened, so their segment has no
     // index in memory and is read whole.
@@ -436,7 +436,7 @@ test "indexes declared on a journal that holds records: reads are right before t
         const plain = try chronicle.Journal(Plain).open(gpa, io, place.path, .{ .max_segment_records = .fromRaw(3), .sync = .never });
         defer plain.deinit(io);
         // Segments 1 and 4 sealed, 7 active.
-        for (0..7) |i| _ = try plain.append(io, .fromRaw(0), .{ .paid = .{ .account = i % 3, .amount = @intCast(i) } });
+        for (0..7) |i| _ = try plain.append(io, .fromRaw(0), .{ .paid = .{ .account = i % 3, .amount = @intCast(i) } }, .{});
     }
     const journal = try Journal.open(gpa, io, place.path, options);
     defer journal.deinit(io);
@@ -485,7 +485,7 @@ test "a version raised makes every file of the index stale, and buildIndexes wri
     {
         const journal = try Journal.open(gpa, io, place.path, options);
         defer journal.deinit(io);
-        for (0..7) |i| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = i } });
+        for (0..7) |i| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = i } }, .{});
         const status = try journal.indexStatus(io);
         try testing.expect(status.indexes[0].indexed == 2 and status.indexes[0].missing == 0);
     }
@@ -528,7 +528,7 @@ test "a journal opened to read builds no index" {
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 1 } });
+        _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 1 } }, .{});
     }
     var read_options = options;
     read_options.access = .read;
@@ -547,7 +547,7 @@ test "a segment's index files built from it are the files its seal wrote, byte f
     var prng: std.Random.DefaultPrng = .init(0x6275696c);
     for (0..10) |_| {
         const r = prng.random();
-        _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = r.uintLessThan(u64, 4), .amount = r.intRangeAtMost(i64, -3, 3), .note = notes[r.uintLessThan(usize, notes.len)] } });
+        _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = r.uintLessThan(u64, 4), .amount = r.intRangeAtMost(i64, -3, 3), .note = notes[r.uintLessThan(usize, notes.len)] } }, .{});
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
     defer dir.close(io);

@@ -79,15 +79,15 @@ test "each stream numbers its own records, and a record carries its stream insid
     const journal = try Journal.open(testing.allocator, io, place.path, .{});
     defer journal.deinit(io);
 
-    const a1 = try journal.appendTo(io, stream("acct-a"), .no_stream, .fromRaw(1), deposit(10));
-    const b1 = try journal.appendTo(io, stream("acct-b"), .any, .fromRaw(2), deposit(20));
-    _ = try journal.append(io, .fromRaw(3), deposit(99));
-    const a2 = try journal.appendTo(io, stream("acct-a"), .{ .exact = .fromRaw(1) }, .fromRaw(4), deposit(11));
+    const a1 = try journal.append(io, .fromRaw(1), deposit(10), .{ .stream = .{ .id = stream("acct-a"), .expect = .no_stream } });
+    const b1 = try journal.append(io, .fromRaw(2), deposit(20), .{ .stream = .{ .id = stream("acct-b") } });
+    _ = try journal.append(io, .fromRaw(3), deposit(99), .{});
+    const a2 = try journal.append(io, .fromRaw(4), deposit(11), .{ .stream = .{ .id = stream("acct-a"), .expect = .{ .exact = .fromRaw(1) } } });
     try expect.equal(Seq.fromRaw(1), a1.seq);
-    try expect.equal(StreamVersion.fromRaw(1), a1.version);
-    try expect.equal(StreamVersion.fromRaw(1), b1.version);
+    try expect.equal(StreamVersion.fromRaw(1), a1.version.?);
+    try expect.equal(StreamVersion.fromRaw(1), b1.version.?);
     try expect.equal(Seq.fromRaw(4), a2.seq);
-    try expect.equal(StreamVersion.fromRaw(2), a2.version);
+    try expect.equal(StreamVersion.fromRaw(2), a2.version.?);
 
     // The global sequence holds every record; each says its stream.
     const walk = try journal.replay(io, chronicle.beginning);
@@ -118,8 +118,8 @@ test "a copied record's stream is the copy's own, and outlives the journal" {
     const batch = batch: {
         const journal = try Journal.open(testing.allocator, io, place.path, .{});
         defer journal.deinit(io);
-        _ = try journal.append(io, .fromRaw(1), deposit(1));
-        _ = try journal.appendTo(io, stream("acct-a"), .any, .fromRaw(2), deposit(2));
+        _ = try journal.append(io, .fromRaw(1), deposit(1), .{});
+        _ = try journal.append(io, .fromRaw(2), deposit(2), .{ .stream = .{ .id = stream("acct-a") } });
         break :batch try journal.copySince(testing.allocator, io, chronicle.beginning);
     };
     defer batch.deinit();
@@ -141,12 +141,12 @@ test "an append that expects what the stream does not hold writes nothing" {
     const journal = try Journal.open(testing.allocator, io, place.path, .{});
     defer journal.deinit(io);
 
-    try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("s"), .exists, .fromRaw(1), deposit(1)));
-    try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("s"), .{ .exact = .fromRaw(1) }, .fromRaw(1), deposit(1)));
-    _ = try journal.appendTo(io, stream("s"), .no_stream, .fromRaw(1), deposit(1));
-    try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("s"), .no_stream, .fromRaw(2), deposit(2)));
-    try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("s"), .{ .exact = .fromRaw(2) }, .fromRaw(2), deposit(2)));
-    _ = try journal.appendTo(io, stream("s"), .exists, .fromRaw(2), deposit(2));
+    try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(1), deposit(1), .{ .stream = .{ .id = stream("s"), .expect = .exists } }));
+    try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(1), deposit(1), .{ .stream = .{ .id = stream("s"), .expect = .{ .exact = .fromRaw(1) } } }));
+    _ = try journal.append(io, .fromRaw(1), deposit(1), .{ .stream = .{ .id = stream("s"), .expect = .no_stream } });
+    try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(2), deposit(2), .{ .stream = .{ .id = stream("s"), .expect = .no_stream } }));
+    try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(2), deposit(2), .{ .stream = .{ .id = stream("s"), .expect = .{ .exact = .fromRaw(2) } } }));
+    _ = try journal.append(io, .fromRaw(2), deposit(2), .{ .stream = .{ .id = stream("s"), .expect = .exists } });
     try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
     try expect.equal(StreamVersion.fromRaw(2), try journal.streamVersion(io, stream("s")));
 }
@@ -161,7 +161,7 @@ test "a stream's records in sealed segments are found through their stream index
         defer journal.deinit(io);
         for (0..10) |i| {
             const id: []const u8 = if (i % 2 == 0) "even" else "odd";
-            _ = try journal.appendTo(io, stream(id), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+            _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream(id) } });
         }
         try testing.expect(try journal.segmentCount(io) >= 3);
         var buf: [8]u32 = undefined;
@@ -184,8 +184,8 @@ test "a stream's records in sealed segments are found through their stream index
     var buf: [8]u32 = undefined;
     try expect.equalSlices(u32, &.{ 1, 3, 5, 7, 9 }, try amounts(journal, "odd", chronicle.no_version, &buf));
     try expect.equalSlices(u32, &.{ 7, 9 }, try amounts(journal, "odd", .fromRaw(4), &buf));
-    const next = try journal.appendTo(io, stream("odd"), .{ .exact = .fromRaw(5) }, .fromRaw(10), deposit(10));
-    try expect.equal(StreamVersion.fromRaw(6), next.version);
+    const next = try journal.append(io, .fromRaw(10), deposit(10), .{ .stream = .{ .id = stream("odd"), .expect = .{ .exact = .fromRaw(5) } } });
+    try expect.equal(StreamVersion.fromRaw(6), next.version.?);
 }
 
 test "a stream index that is missing or damaged is rebuilt from its segment" {
@@ -196,7 +196,7 @@ test "a stream index that is missing or damaged is rebuilt from its segment" {
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        for (0..6) |i| _ = try journal.appendTo(io, stream("s"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        for (0..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("s") } });
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{ .iterate = true });
     defer dir.close(io);
@@ -236,7 +236,7 @@ test "a stream index of the format before, whole and checked as it was, is read 
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        for (0..6) |i| _ = try journal.appendTo(io, stream("s"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        for (0..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("s") } });
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{ .iterate = true });
     defer dir.close(io);
@@ -268,8 +268,8 @@ test "streams past the heads kept in memory are found in the segments, each at i
     for (0..3) |round| {
         for (0..12) |i| {
             const id = try std.mem.print(&name, "s{d}", .{i});
-            const appended = try journal.appendTo(io, stream(id), .{ .exact = .fromRaw(round) }, .fromRaw(0), deposit(@intCast(i)));
-            try expect.equal(StreamVersion.fromRaw(round + 1), appended.version);
+            const appended = try journal.append(io, .fromRaw(0), deposit(@intCast(i)), .{ .stream = .{ .id = stream(id), .expect = .{ .exact = .fromRaw(round) } } });
+            try expect.equal(StreamVersion.fromRaw(round + 1), appended.version.?);
         }
     }
     for (0..12) |i| {
@@ -290,12 +290,12 @@ test "a batch into a stream takes its next versions, all or none" {
         .{ .at = .fromRaw(2), .event = deposit(2) },
         .{ .at = .fromRaw(3), .event = deposit(3) },
     };
-    const last = try journal.appendAllTo(io, stream("b"), .no_stream, &entries, .atomic);
-    try expect.equal(StreamVersion.fromRaw(3), last.version);
+    const last = try journal.appendAll(io, &entries, .{ .stream = .{ .id = stream("b"), .expect = .no_stream }, .commit = .atomic });
+    try expect.equal(StreamVersion.fromRaw(3), last.version.?);
     try expect.equal(Seq.fromRaw(3), last.seq);
-    try expect.failure(error.WrongExpectedVersion, journal.appendAllTo(io, stream("b"), .{ .exact = .fromRaw(2) }, &entries, .atomic));
-    const again = try journal.appendAllTo(io, stream("b"), .{ .exact = .fromRaw(3) }, entries[0..2], .group);
-    try expect.equal(StreamVersion.fromRaw(5), again.version);
+    try expect.failure(error.WrongExpectedVersion, journal.appendAll(io, &entries, .{ .stream = .{ .id = stream("b"), .expect = .{ .exact = .fromRaw(2) } }, .commit = .atomic }));
+    const again = try journal.appendAll(io, entries[0..2], .{ .stream = .{ .id = stream("b"), .expect = .{ .exact = .fromRaw(3) } } });
+    try expect.equal(StreamVersion.fromRaw(5), again.version.?);
     var buf: [8]u32 = undefined;
     try expect.equalSlices(u32, &.{ 1, 2, 3, 1, 2 }, try amounts(journal, "b", chronicle.no_version, &buf));
 }
@@ -308,7 +308,7 @@ test "a stream truncated before a version is read from there, keeps its version,
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        for (0..6) |i| _ = try journal.appendTo(io, stream("person-7"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        for (0..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("person-7") } });
         try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(5));
         var buf: [8]u32 = undefined;
         try expect.equalSlices(u32, &.{ 4, 5 }, try amounts(journal, "person-7", chronicle.no_version, &buf));
@@ -323,9 +323,9 @@ test "a stream truncated before a version is read from there, keeps its version,
     try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(7));
     try expect.equalSlices(u32, &.{}, try amounts(journal, "person-7", chronicle.no_version, &buf));
     try expect.equal(StreamVersion.fromRaw(6), try journal.streamVersion(io, stream("person-7")));
-    try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("person-7"), .no_stream, .fromRaw(9), deposit(9)));
-    const after = try journal.appendTo(io, stream("person-7"), .{ .exact = .fromRaw(6) }, .fromRaw(9), deposit(9));
-    try expect.equal(StreamVersion.fromRaw(7), after.version);
+    try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("person-7"), .expect = .no_stream } }));
+    const after = try journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("person-7"), .expect = .{ .exact = .fromRaw(6) } } });
+    try expect.equal(StreamVersion.fromRaw(7), after.version.?);
 }
 
 test "a stream id is refused unless it has one plain spelling" {
@@ -362,7 +362,7 @@ test "compaction takes a truncated stream's events out of the files and leaves e
         defer journal.deinit(io);
         for (0..8) |i| {
             const id: []const u8 = if (i % 2 == 0) "person-7" else "keep";
-            _ = try journal.appendTo(io, stream(id), .any, .fromRaw(@intCast(i)), deposit(@intCast(1000 + i)));
+            _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(1000 + i)), .{ .stream = .{ .id = stream(id) } });
         }
         try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(4));
         // Until the compaction the events are still in the files.
@@ -389,7 +389,7 @@ test "compaction takes a truncated stream's events out of the files and leaves e
         var buf: [8]u32 = undefined;
         try expect.equalSlices(u32, &.{1006}, try amounts(journal, "person-7", chronicle.no_version, &buf));
         try expect.equalSlices(u32, &.{ 1001, 1003, 1005, 1007 }, try amounts(journal, "keep", chronicle.no_version, &buf));
-        _ = try journal.appendTo(io, stream("person-7"), .{ .exact = .fromRaw(4) }, .fromRaw(9), deposit(9));
+        _ = try journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("person-7"), .expect = .{ .exact = .fromRaw(4) } } });
     }
     // Reopened and checked through: every link holds across the stubs.
     var full = options;
@@ -417,13 +417,13 @@ test "a stream read goes on through a compaction that moves its records" {
         defer place.deinit();
         const journal = try Journal.open(testing.allocator, io, place.path, .{ .max_segment_records = .fromRaw(4) });
         defer journal.deinit(io);
-        for (1..9) |i| _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        for (1..9) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("a") } });
         const walk = try journal.readStream(io, stream("a"), chronicle.no_version);
         defer walk.deinit();
         try expect.equal(@as(u32, 1), (try walk.next(io)).?.event.deposited.amount);
         try journal.compact(io, .fromRaw(2));
         // One appended since is not among the read's.
-        _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(9), deposit(9));
+        _ = try journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("a") } });
         try expect.equalSlices(u32, &.{ 3, 4, 5, 6, 7, 8 }, try rest(walk, &buf));
     }
     {
@@ -435,7 +435,7 @@ test "a stream read goes on through a compaction that moves its records" {
         defer journal.deinit(io);
         for (1..9) |i| {
             const id: []const u8 = if (i % 2 == 1) "gone" else "kept";
-            _ = try journal.appendTo(io, stream(id), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+            _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream(id) } });
         }
         const walk = try journal.readStream(io, stream("kept"), chronicle.no_version);
         defer walk.deinit();
@@ -451,13 +451,13 @@ test "a stream read never gives another stream's record written where its own wa
     defer place.deinit();
     const journal = try Journal.open(testing.allocator, io, place.path, .{});
     defer journal.deinit(io);
-    _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(1), deposit(1));
-    _ = try journal.appendTo(io, stream("b"), .any, .fromRaw(2), deposit(2));
+    _ = try journal.append(io, .fromRaw(1), deposit(1), .{ .stream = .{ .id = stream("a") } });
+    _ = try journal.append(io, .fromRaw(2), deposit(2), .{ .stream = .{ .id = stream("b") } });
     const walk = try journal.readStream(io, stream("b"), chronicle.no_version);
     defer walk.deinit();
     // The same number, the same version, the same place in the file.
     try journal.truncateAfter(io, .fromRaw(1));
-    _ = try journal.appendTo(io, stream("c"), .any, .fromRaw(2), deposit(3));
+    _ = try journal.append(io, .fromRaw(2), deposit(3), .{ .stream = .{ .id = stream("c") } });
     try testing.expect(try walk.next(io) == null);
 }
 
@@ -484,7 +484,7 @@ test "a stream read whose next failed reads the same record when asked again" {
     {
         const journal = try Journal.open(testing.allocator, io, place.path, .{});
         defer journal.deinit(io);
-        for (1..4) |i| _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        for (1..4) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("a") } });
     }
     const journal = try Journal.open(testing.allocator, io, place.path, .{ .schema_version = 2, .migrate = Refusing.migrate });
     defer journal.deinit(io);
@@ -504,7 +504,7 @@ test "a stream read says when one of its records is damaged" {
     defer place.deinit();
     const journal = try Journal.open(gpa, io, place.path, .{ .max_segment_records = .fromRaw(2) });
     defer journal.deinit(io);
-    for (1..4) |i| _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(10 + i)));
+    for (1..4) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(10 + i)), .{ .stream = .{ .id = stream("a") } });
     // The second record of the sealed segment, one digit changed.
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
     defer dir.close(io);
@@ -529,19 +529,19 @@ test "a stream whose records are dropped with their segments keeps its version, 
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        _ = try journal.appendTo(io, stream("old"), .no_stream, .fromRaw(1), deposit(1));
-        _ = try journal.appendTo(io, stream("old"), .any, .fromRaw(2), deposit(2));
-        _ = try journal.appendTo(io, stream("both"), .no_stream, .fromRaw(3), deposit(3));
-        _ = try journal.appendTo(io, stream("both"), .any, .fromRaw(4), deposit(4));
-        _ = try journal.appendTo(io, stream("both"), .any, .fromRaw(5), deposit(5));
-        _ = try journal.append(io, .fromRaw(6), deposit(6));
-        _ = try journal.append(io, .fromRaw(7), deposit(7));
+        _ = try journal.append(io, .fromRaw(1), deposit(1), .{ .stream = .{ .id = stream("old"), .expect = .no_stream } });
+        _ = try journal.append(io, .fromRaw(2), deposit(2), .{ .stream = .{ .id = stream("old") } });
+        _ = try journal.append(io, .fromRaw(3), deposit(3), .{ .stream = .{ .id = stream("both"), .expect = .no_stream } });
+        _ = try journal.append(io, .fromRaw(4), deposit(4), .{ .stream = .{ .id = stream("both") } });
+        _ = try journal.append(io, .fromRaw(5), deposit(5), .{ .stream = .{ .id = stream("both") } });
+        _ = try journal.append(io, .fromRaw(6), deposit(6), .{});
+        _ = try journal.append(io, .fromRaw(7), deposit(7), .{});
         try testing.expect(try journal.dropSegmentsBefore(io, .fromRaw(4)) >= 2);
     }
     const journal = try Journal.open(testing.allocator, io, place.path, options);
     defer journal.deinit(io);
     try expect.equal(StreamVersion.fromRaw(2), try journal.streamVersion(io, stream("old")));
-    try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("old"), .no_stream, .fromRaw(8), deposit(8)));
+    try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(8), deposit(8), .{ .stream = .{ .id = stream("old"), .expect = .no_stream } }));
     try expect.failure(error.StreamCompacted, journal.readStream(io, stream("both"), .fromRaw(1)));
     var buf: [8]u32 = undefined;
     try expect.equalSlices(u32, &.{5}, try amounts(journal, "both", chronicle.no_version, &buf));
@@ -566,8 +566,8 @@ test "a cut whose truncation points cannot be written removes nothing, and the n
         {
             const journal = try Journal.open(testing.allocator, io, place.path, options);
             defer journal.deinit(io);
-            for (1..5) |i| _ = try journal.appendTo(io, stream("old"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
-            _ = try journal.append(io, .fromRaw(5), deposit(5));
+            for (1..5) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("old") } });
+            _ = try journal.append(io, .fromRaw(5), deposit(5), .{});
 
             try fio.setPlan(&.{writes_fail});
             switch (cut) {
@@ -589,7 +589,7 @@ test "a cut whose truncation points cannot be written removes nothing, and the n
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
         try expect.equal(StreamVersion.fromRaw(4), try journal.streamVersion(io, stream("old")));
-        try expect.failure(error.WrongExpectedVersion, journal.appendTo(io, stream("old"), .no_stream, .fromRaw(6), deposit(6)));
+        try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(6), deposit(6), .{ .stream = .{ .id = stream("old"), .expect = .no_stream } }));
     }
 }
 
@@ -600,8 +600,8 @@ test "a reader's refresh reads the streams' truncation points again" {
     const options: Journal.Options = .{ .max_segment_records = .fromRaw(2) };
     const writer = try Journal.open(testing.allocator, io, place.path, options);
     defer writer.deinit(io);
-    for (1..7) |i| _ = try writer.appendTo(io, stream("p"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
-    _ = try writer.append(io, .fromRaw(7), deposit(7));
+    for (1..7) |i| _ = try writer.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("p") } });
+    _ = try writer.append(io, .fromRaw(7), deposit(7), .{});
     var reading = options;
     reading.access = .read;
     const reader = try Journal.open(testing.allocator, io, place.path, reading);
@@ -629,7 +629,7 @@ test "a backup carries the streams' truncation points" {
     {
         const journal = try Journal.open(testing.allocator, io, place.path, .{});
         defer journal.deinit(io);
-        for (0..4) |i| _ = try journal.appendTo(io, stream("p"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+        for (0..4) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("p") } });
         try journal.truncateStreamBefore(io, stream("p"), .fromRaw(3));
         _ = try journal.backup(io, copy);
     }
@@ -683,9 +683,9 @@ fn streamProgram(_: void, c: *shakedown.Case) anyerror!void {
         var entries: [3]Journal.Entry = undefined;
         for (entries[0..n], 0..) |*e, i| e.* = .{ .at = .fromRaw(time + @as(i64, @intCast(i))), .event = deposit(next + @as(u32, @intCast(i))) };
         const result = if (n == 1 and shakedown.gen.boolean(s))
-            journal.appendTo(io, stream(ids[k]), expected, entries[0].at, entries[0].event)
+            journal.append(io, entries[0].at, entries[0].event, .{ .stream = .{ .id = stream(ids[k]), .expect = expected } })
         else
-            journal.appendAllTo(io, stream(ids[k]), expected, entries[0..n], if (shakedown.gen.boolean(s)) .atomic else .group);
+            journal.appendAll(io, entries[0..n], .{ .stream = .{ .id = stream(ids[k]), .expect = expected }, .commit = if (shakedown.gen.boolean(s)) .atomic else .group });
         if (!holds) {
             try expect.failure(error.WrongExpectedVersion, result);
         } else {
@@ -693,7 +693,7 @@ fn streamProgram(_: void, c: *shakedown.Case) anyerror!void {
             seq += n;
             versions[k] += n;
             try expect.equal(Seq.fromRaw(seq), appended.seq);
-            try expect.equal(StreamVersion.fromRaw(versions[k]), appended.version);
+            try expect.equal(StreamVersion.fromRaw(versions[k]), appended.version.?);
             for (0..n) |i| written[k][counts[k] + i] = next + @as(u32, @intCast(i));
             counts[k] += n;
         }

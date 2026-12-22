@@ -41,7 +41,7 @@ const kept_after = 1;
 const options: Journal.Options = .{ .sync = .never, .max_segment_records = .fromRaw(2) };
 
 fn put(journal: *Journal, io: Io, seq: u64) !void {
-    _ = try journal.append(io, .fromRaw(@intCast(seq)), .{ .put = .{ .key = keys[seq - 1] } });
+    _ = try journal.append(io, .fromRaw(@intCast(seq)), .{ .put = .{ .key = keys[seq - 1] } }, .{});
 }
 
 /// Reads key `asked` from the start: the records come strictly rising, each

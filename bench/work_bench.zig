@@ -52,7 +52,7 @@ fn fill(journal: *J, io: Io, count: usize) !void {
     var left = count;
     while (left != 0) {
         const n = @min(left, entries.len);
-        _ = try journal.appendAll(io, entries[0..n], .group);
+        _ = try journal.appendAll(io, entries[0..n], .{});
         left -= n;
     }
 }
@@ -107,7 +107,7 @@ fn rates(io: Io, a: std.mem.Allocator, path: []const u8) !void {
     const journal = try J.open(a, io, path, .{ .sync = .never, .tail_records = .fromRaw(4) });
     defer journal.deinit(io);
     const start = benchmarkNow(io);
-    for (0..count) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .id = @intCast(i), .name = "a name" });
+    for (0..count) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .id = @intCast(i), .name = "a name" }, .{});
     const writing = elapsed(io, start);
     var fold: Fold = .{};
     const read_start = benchmarkNow(io);
@@ -123,7 +123,7 @@ fn batches(io: Io, a: std.mem.Allocator, path: []const u8) !void {
     const journal = try J.open(a, io, path, .{ .sync = .always, .tail_records = .fromRaw(4) });
     defer journal.deinit(io);
     const start = benchmarkNow(io);
-    for (0..count) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .id = @intCast(i), .name = "a name" });
+    for (0..count) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .id = @intCast(i), .name = "a name" }, .{});
     const single = elapsed(io, start);
     const batch_start = benchmarkNow(io);
     try fill(journal, io, count);
@@ -151,7 +151,7 @@ fn largeOpen(io: Io, a: std.mem.Allocator, path: []const u8) !void {
                 .at = .fromRaw(@intCast(offset + i)),
                 .event = .{ .created = .{ .id = @intCast(offset + i), .name = "a name of some length" } },
             };
-            _ = try journal.appendAll(io, entries[0..n], .group);
+            _ = try journal.appendAll(io, entries[0..n], .{});
             offset += n;
         }
         const segments = try journal.segmentCount(io);

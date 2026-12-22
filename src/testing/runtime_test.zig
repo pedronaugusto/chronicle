@@ -85,12 +85,12 @@ test "a journal's life on a runtime: appends, a reader woken and one canceled, r
         const journal = try Journal.open(testing.allocator, io, path, .{ .max_segment_records = chronicle.Records.fromRaw(4), .blocking = counted.blocking() });
         defer journal.deinit(io);
         try testing.expect(counted.take() > 0); // the directory made, and the first segment
-        for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .counted = @intCast(i) });
+        for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), .{ .counted = @intCast(i) }, .{});
         try testing.expect(counted.take() >= 10); // every append, every rotation
 
         // A reader parked past the newest record is woken by the next.
         var woken = try io.concurrent(waitPast, .{ io, journal, Seq.fromRaw(10) });
-        _ = try journal.append(io, .fromRaw(11), .{ .counted = 11 });
+        _ = try journal.append(io, .fromRaw(11), .{ .counted = 11 }, .{});
         try expect.equal(Seq.fromRaw(11), try woken.await(io));
         // One parked for a record that never comes ends at its cancel.
         var parked = try io.concurrent(waitPast, .{ io, journal, Seq.fromRaw(100) });

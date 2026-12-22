@@ -90,7 +90,7 @@ test "each sealed segment has its declared indexes beside it, holding its record
         defer journal.deinit(io);
         // Segments 1-3, 4-6 and the active 7.
         const events = [_]Event{ paid(1, 10), paid(2, -5), .{ .closed = .{ .account = 1 } }, paid(1, 7), .{ .paid = .{ .account = 3, .amount = 0, .note = "rent" } }, paid(2, 10), paid(1, 1) };
-        for (events) |e| _ = try journal.append(io, .fromRaw(0), e);
+        for (events) |e| _ = try journal.append(io, .fromRaw(0), e, .{});
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
     defer dir.close(io);
@@ -128,11 +128,11 @@ test "a key past 255 bytes refuses its record before anything is written" {
     defer place.deinit();
     const journal = try Journal.open(testing.allocator, io, place.path, .{});
     defer journal.deinit(io);
-    _ = try journal.append(io, .fromRaw(0), paid(1, 1));
+    _ = try journal.append(io, .fromRaw(0), paid(1, 1), .{});
     var long: [256]u8 = @splat('n');
-    try expect.failure(error.KeyTooLong, journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = 1, .note = &long } }));
+    try expect.failure(error.KeyTooLong, journal.append(io, .fromRaw(0), .{ .paid = .{ .account = 1, .amount = 1, .note = &long } }, .{}));
     const entries = [_]Journal.Entry{ .{ .at = .fromRaw(0), .event = paid(2, 2) }, .{ .at = .fromRaw(0), .event = .{ .paid = .{ .account = 1, .amount = 1, .note = &long } } } };
-    try expect.failure(error.KeyTooLong, journal.appendAll(io, &entries, .atomic));
+    try expect.failure(error.KeyTooLong, journal.appendAll(io, &entries, .{ .commit = .atomic }));
     try expect.equal(chronicle.Seq.fromRaw(1), try journal.lastSeq(io));
 }
 
@@ -145,7 +145,7 @@ test "past its index memory the active segment is sealed early, each sealed one 
         // their lists and tables hold is charged.
         const journal = try Journal.open(testing.allocator, io, place.path, .{ .index_memory = .fromRaw(2048) });
         defer journal.deinit(io);
-        for (0..200) |i| _ = try journal.append(io, .fromRaw(0), paid(i, @intCast(i)));
+        for (0..200) |i| _ = try journal.append(io, .fromRaw(0), paid(i, @intCast(i)), .{});
         try testing.expect((try journal.indexStatus(io)).sealed_early > 1);
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{ .iterate = true });
@@ -170,12 +170,12 @@ test "a segment open before the journal was seals without index files; the next 
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        _ = try journal.append(io, .fromRaw(0), paid(1, 1));
+        _ = try journal.append(io, .fromRaw(0), paid(1, 1), .{});
     }
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), paid(i, 1));
+        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), paid(i, 1), .{});
     }
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
     defer dir.close(io);
@@ -201,7 +201,7 @@ test "a cut inside a sealed segment removes its index files, which appends could
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), paid(i, 1));
+        for (0..4) |i| _ = try journal.append(io, .fromRaw(0), paid(i, 1), .{});
         var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
         defer dir.close(io);
         var bytes: []u8 = &.{};
@@ -214,6 +214,6 @@ test "a cut inside a sealed segment removes its index files, which appends could
             try expect.failure(error.FileNotFound, dir.access(io, fileName(&name_buf, 1, name), .{}));
         }
         // The same record again: segment 1 is as long as it was, with other contents.
-        _ = try journal.append(io, .fromRaw(0), paid(7, 1));
+        _ = try journal.append(io, .fromRaw(0), paid(7, 1), .{});
     }
 }

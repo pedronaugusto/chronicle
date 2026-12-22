@@ -42,6 +42,12 @@ const Kind = enum {
     /// Three records published before they are durable, then the rest one at
     /// a time.
     deferred,
+    /// Three records in one group batch published before it is durable, then
+    /// the rest one at a time.
+    deferred_group,
+    /// One record, three in one atomic batch published before it is durable,
+    /// then the rest one at a time.
+    deferred_atomic,
     /// One record at a time, made durable by the rotations alone.
     on_segment,
     /// Every record, then a compaction keeping those after the fourth.
@@ -97,6 +103,9 @@ const Kind = enum {
     fn segment(kind: Kind) u64 {
         return switch (kind) {
             .policies, .policies_unindexed, .cut_back => 2,
+            // The append after the batch goes into the same segment, so its
+            // sync is what makes the batch durable, and not a rotation's.
+            .deferred_group, .deferred_atomic => 5,
             else => 3,
         };
     }
@@ -234,7 +243,7 @@ pub const Operation = struct {
             }
             while (next <= phase.through) : (next += 1) {
                 const written = if (s.kind == .same_length and phase.cut != null) Event{ .created = .{ .id = @intCast(next), .name = s.name } } else event(next);
-                _ = try journal.append(io, .fromRaw(@intCast(next)), written);
+                _ = try journal.append(io, .fromRaw(@intCast(next)), written, .{});
                 if (phase.sync != .always) continue;
                 s.unsynced = false;
                 s.acknowledged = next;
@@ -257,10 +266,11 @@ pub const Operation = struct {
         if (s.kind.phases()) |phases| return s.runPhases(io, phases);
         var opened = options();
         if (s.kind == .on_segment) opened.sync = .on_segment;
+        opened.max_segment_records = Records.fromRaw(s.kind.segment());
         const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
         defer journal.deinit(io);
         if (s.kind == .cursor) {
-            for (1..3) |seq| _ = try journal.appendDeferred(io, .fromRaw(@intCast(seq)), event(seq));
+            for (1..3) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{ .durability = .deferred });
             const reader = try journal.tailer(io, "reader");
             defer reader.deinit();
             try reader.commit(io, .fromRaw(2));
@@ -271,35 +281,41 @@ pub const Operation = struct {
         }
         var next: u64 = 1;
         switch (s.kind) {
-            .group, .atomic => {
-                if (s.kind == .atomic) {
-                    _ = try journal.append(io, .fromRaw(1), event(1));
+            .group, .atomic, .deferred_group, .deferred_atomic => {
+                const atomic = s.kind == .atomic or s.kind == .deferred_atomic;
+                const deferred = s.kind == .deferred_group or s.kind == .deferred_atomic;
+                if (atomic) {
+                    _ = try journal.append(io, .fromRaw(1), event(1), .{});
                     s.acknowledged = 1;
                     next = 2;
                 }
                 var entries: [3]Journal.Entry = undefined;
                 for (&entries, next..) |*entry, seq| entry.* = .{ .at = .fromRaw(@intCast(seq)), .event = long(seq) };
-                _ = try journal.appendAll(io, &entries, if (s.kind == .atomic) .atomic else .group);
+                _ = try journal.appendAll(io, &entries, .{
+                    .commit = if (atomic) .atomic else .group,
+                    .durability = if (deferred) .deferred else .now,
+                });
                 next += 3;
-                s.acknowledged = next - 1;
+                // A deferred one is durable once the next append has returned.
+                if (!deferred) s.acknowledged = next - 1;
             },
             .deferred => while (next < 4) : (next += 1) {
-                _ = try journal.appendDeferred(io, .fromRaw(@intCast(next)), long(next));
+                _ = try journal.append(io, .fromRaw(@intCast(next)), long(next), .{ .durability = .deferred });
             },
             else => {},
         }
         while (next <= appended) : (next += 1) {
             if (s.kind == .on_segment) {
-                _ = try journal.append(io, .fromRaw(@intCast(next)), long(next));
+                _ = try journal.append(io, .fromRaw(@intCast(next)), long(next), .{});
                 // The rotation every three records makes those before it durable.
                 if (next % 3 == 1) s.acknowledged = next - 1;
                 continue;
             }
-            _ = try journal.append(io, .fromRaw(@intCast(next)), event(next));
+            _ = try journal.append(io, .fromRaw(@intCast(next)), event(next), .{});
             s.acknowledged = next;
         }
         switch (s.kind) {
-            .appends, .group, .atomic, .deferred, .on_segment => {},
+            .appends, .group, .atomic, .deferred, .deferred_group, .deferred_atomic, .on_segment => {},
             .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back, .same_length => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
@@ -358,7 +374,7 @@ pub const Operation = struct {
             else => if (last.compare(.fromRaw(s.acknowledged)) == .lt) return error.AcknowledgedLost,
         }
         // An atomic batch is there whole or not at all.
-        if (s.kind == .atomic and (last.eql(.fromRaw(2)) or last.eql(.fromRaw(3)))) return error.BatchInPart;
+        if ((s.kind == .atomic or s.kind == .deferred_atomic) and (last.eql(.fromRaw(2)) or last.eql(.fromRaw(3)))) return error.BatchInPart;
         if (s.kind == .cursor) {
             // A cursor past the records left would step over the next ones.
             const reader = try journal.tailer(hooked, "reader");
@@ -408,7 +424,7 @@ pub const Operation = struct {
             const journal = try Journal.open(gpa, io, "log", options());
             defer journal.deinit(io);
             try journal.compact(io, last);
-            try expect.equal(next, try journal.append(io, .fromRaw(@intCast(next.raw())), event(next.raw())));
+            try expect.equal(next, (try journal.append(io, .fromRaw(@intCast(next.raw())), event(next.raw()), .{})).seq);
         }
         const journal = try Journal.open(gpa, io, "log", .{ .access = .read, .verify = .full });
         defer journal.deinit(io);
@@ -472,7 +488,7 @@ test "an index a crash left torn is refused, and one that is believed is one tha
             opened.sync = .never;
             const journal = try Journal.open(s.arena.allocator(), s.h.?.io(), "log", opened);
             defer journal.deinit(s.h.?.io());
-            for (1..3) |seq| _ = try journal.append(s.h.?.io(), .fromRaw(@intCast(seq)), event(seq));
+            for (1..3) |seq| _ = try journal.append(s.h.?.io(), .fromRaw(@intCast(seq)), event(seq), .{});
             _ = io;
         }
     };
@@ -624,6 +640,14 @@ test "every crash: records published before they are durable, then appends" {
     try everyCrash(.deferred);
 }
 
+test "every crash: a group batch published before it is durable, then appends" {
+    try everyCrash(.deferred_group);
+}
+
+test "every crash: an atomic batch published before it is durable, then appends" {
+    try everyCrash(.deferred_atomic);
+}
+
 test "every crash: records a rotation alone makes durable" {
     try everyCrash(.on_segment);
 }
@@ -729,10 +753,10 @@ const Lost = struct {
         lost.sim.fs().setFaults(.{ .lost_write_per_million = 1_000_000 });
         // Longer than a sector, so that what is lost is a hole.
         const name = comptime &@as([1500]u8, @splat('n'));
-        _ = try journal.appendDeferred(io, .fromRaw(1), .{ .created = .{ .id = 1, .name = name } });
+        _ = try journal.append(io, .fromRaw(1), .{ .created = .{ .id = 1, .name = name } }, .{ .durability = .deferred });
         h.setPlan(&.{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) });
         try expect.failure(error.InputOutput, switch (lost.by) {
-            .append => if (journal.append(io, .fromRaw(2), event(2))) |_| {} else |err| @as(anyerror!void, err),
+            .append => if (journal.append(io, .fromRaw(2), event(2), .{})) |_| {} else |err| @as(anyerror!void, err),
             .finish, .finish_on_segment => @as(anyerror!void, journal.finish(io)),
             .cursor => @as(anyerror!void, reader.commit(io, .fromRaw(1))),
         });
@@ -743,7 +767,7 @@ const Lost = struct {
         const last = try journal.reconcile(io);
         try journal.finish(io);
         try reader.commit(io, .fromRaw(1));
-        _ = try journal.append(io, .fromRaw(@intCast(last.raw() + 1)), event(last.raw() + 1));
+        _ = try journal.append(io, .fromRaw(@intCast(last.raw() + 1)), event(last.raw() + 1), .{});
         try journal.finish(io);
     }
 
@@ -812,7 +836,7 @@ const Reopened = struct {
         const io = h.io();
         const journal = try Journal.open(gpa, io, "log", .{ .write_buffer_size = Bytes.fromRaw(4096), .read_buffer_size = Bytes.fromRaw(4096) });
         for (1..kept + 1) |seq| {
-            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{});
             s.acknowledged = seq;
         }
         try journal.compact(io, Seq.fromRaw(2));
@@ -828,7 +852,7 @@ const Reopened = struct {
         const io = h.io();
         const journal = try Journal.open(gpa, io, "log", options());
         for (1..kept + 1) |seq| {
-            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{});
             s.acknowledged = seq;
         }
         journal.deinit(io);
@@ -861,11 +885,11 @@ const Reopened = struct {
         opened.max_segment_records = Records.fromRaw(2);
         opened.preallocate_bytes = Bytes.fromRaw(1024);
         const journal = try Journal.open(gpa, io, "log", opened);
-        for (1..4) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+        for (1..4) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{});
         s.acknowledged = 3;
         try journal.finish(io);
         const whole = try segmentLength(io, 3);
-        _ = try journal.appendAll(io, &.{ .{ .at = .fromRaw(4), .event = long(4) }, .{ .at = .fromRaw(5), .event = long(5) }, .{ .at = .fromRaw(6), .event = long(6) } }, .atomic);
+        _ = try journal.appendAll(io, &.{ .{ .at = .fromRaw(4), .event = long(4) }, .{ .at = .fromRaw(5), .event = long(5) }, .{ .at = .fromRaw(6), .event = long(6) } }, .{ .commit = .atomic });
         journal.deinit(io);
 
         s.older = try segmentLength(io, 1);
@@ -903,9 +927,9 @@ const Reopened = struct {
         if (s.older != 0) try expect.equal(s.older, try segmentLength(io, 1));
         const seq = (try journal.lastSeq(io)).raw() + 1;
         if (s.deferred) {
-            _ = try journal.appendDeferred(io, .fromRaw(@intCast(seq)), event(seq));
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{ .durability = .deferred });
         } else {
-            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
+            _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{});
             s.appended = true;
         }
         journal.deinit(io);
