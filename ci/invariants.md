@@ -28,7 +28,7 @@
   segment's sequence, byte count and chain tip together. Index errors cannot
   change the record durability promise: indexes are rebuildable caches.
 - Index headers contain 96 bytes and entries contain 24 bytes, with fixed
-  little-endian integer fields and CRC32C checks. An index whose header does not
+  little-endian integer fields and CRC32C checks of both; spare header bytes are zero. An index whose header does not
   describe its segment, including a record count no record number can end, is stale
   and rebuilt. Entry offsets refer to complete
   record starts; index length is header length plus whole entries. Writers and
@@ -46,7 +46,8 @@
   the journal sequence. Tailer cursor updates are explicit and may move backwards.
 - A writer publishes a snapshot or a cursor only once the records it covers are
   durable (`Log.syncThrough`), under every sync policy; `Log.durable` is the newest
-  record known to be.
+  record known to be. Only an open sets it, from the newest commit without `"u":1`, and
+  only `Log.syncRecords` moves it, once everything before is durable, names included.
 - The allocating encoding writer installs only its own vtable, and records
   allocation failures without confusing them with a stringify hook's refusal.
 - Best-effort destruction and failed-operation rollback release resources even

@@ -13,7 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit was not durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, those of `.on_segment` and `.never`, and the first appended after an open. 0.10 and 0.11 read a journal that has them.
+- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit was not durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, those of `.on_segment` and `.never`, and the first appended after an open. 0.11 reads a journal that has them.
+
+### Changed
+
+- The index beside a segment (`.idx`) is format 4: its header has a checksum of its own, the checksum of the segment's last record, and the newest commit that says what was durable before it. One in an older format is built again the first time it is needed, as before; 0.11 does the same with one of these.
 
 ### Fixed
 
@@ -21,6 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Nothing is removed because two segments do not link: a root that is not the checksum of the last record before it is `BrokenChain`, and the segment is named in a logged warning. An older segment is replaced only by a rewrite that ends in the same record, checksum and all.
 - A `compact` that keeps nothing goes on from the checksum of the last record, and syncs the segment it leaves before it names the new one. Cut short, it leaves a journal with its older segments still in it, each whole, and the next `compact` finishes it.
 - A new segment whose first line did not reach the disk, a file shorter than that line can be, is a rotation that did not happen: a writer's open drops it and goes on after the last record of the segment before it, a reader's open reads up to there, and `.on_truncated = .fail` answers `TruncatedRecord`.
+- A journal written under `.never` and opened under another policy has every segment no sync covered made durable by the first commit, before that commit returns: an open finds them from what the records say. They were taken for durable, and a power cut could take records from before one that `append` had returned under `.always`. Records written by 0.11 do not say it, and are still taken for durable. `truncateAfter` and `finish` sync them too.
+- A new journal's directory is made durable in the one it is in under `.never` as under every policy. It was not, then or later, and a power cut could take the journal whole after records in it had been made durable.
 - A segment begun under `Options.sync = .never` and carried on under another policy has its name made durable with the first record synced in it. An `append` under `.always` returned with the segment's name only in memory, and a power cut could take the segment, that record with it. The same holds for a segment whose creation a process that died left unsynced.
 - `reconcile` after a sync that failed writes the segments not known to be durable again before it syncs them, under every policy, and hands on what it found only then: an operating system may take the pages a failed sync could not write for written. Each record is checked before it is written; a segment with one that does not hold is left as it is and named in a logged warning, and the journal stays latched.
 - A refused batch whose bytes had reached the file is taken back durably, and so is an unfinished line an open drops, so that a power cut cannot bring either back in place of the records written next.

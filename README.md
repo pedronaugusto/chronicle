@@ -97,7 +97,10 @@ and otherwise return `error.WrongExpectedSeq` with the newest sequence number.
 `.on_segment` policy syncs at sealing and at `finish`; `.never` leaves record writeback to the
 operating system. Structural replacement flushes still apply under both policies. After a
 power cut a `.never` journal may not open; `.on_segment` is the cheap policy whose journal
-always does.
+always does. A `.never` journal opened later under another policy has what was never synced
+made durable by its first commit. That is read from the records, so it does not hold for
+those written by 0.11, nor for a journal copied by another program without a sync:
+`backup` makes a copy that is durable.
 
 Durable writes are [airlock](https://github.com/pedronaugusto/airlock)'s: `fcntl(F_FULLFSYNC)`
 on macOS, `fsync` on Linux and `NtFlushBuffersFile` on Windows, with the data-only sync

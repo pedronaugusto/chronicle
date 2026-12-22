@@ -891,7 +891,9 @@ pub fn Journal(comptime Event: type) type {
             roomForKeys(s, &room);
             // Built before the write: a record the journal could not hold is a
             // record that must not reach the disk either.
-            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place, !s.log.isDurable(s.seq));
+            const unsynced_before = !s.log.isDurable(s.seq);
+            const proof: ?Seq = if (unsynced_before) null else next;
+            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place, unsynced_before);
             var held = false;
             defer if (!held) built.release();
 
@@ -902,9 +904,9 @@ pub fn Journal(comptime Event: type) type {
             {
                 errdefer s.write_failed = true;
                 switch (durability) {
-                    .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum),
+                    .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum, proof),
                     .deferred => {
-                        try s.log.stageLine(io, built.bytes, built.at, built.checksum, .may_rotate);
+                        try s.log.stageLine(io, built.bytes, built.at, built.checksum, proof, .may_rotate);
                         try s.log.commitDeferred();
                     },
                 }
@@ -986,7 +988,8 @@ pub fn Journal(comptime Event: type) type {
             for (entries, 0..) |entry, i| {
                 const numbered = values.advance(before, .fromRaw(i + 1)) catch aegis.assert.never("the last of them, `last`, was numbered above");
                 const place: ?StreamAt = if (streamed) .{ .id = in.stream.bytes, .version = run.head.advance(.fromRaw(i + 1)) catch aegis.assert.never("the last of them, `run.last`, was placed above") } else null;
-                var item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, unsynced_before or (batch == null and i != 0)) catch |err| {
+                const unsynced = unsynced_before or (batch == null and i != 0);
+                var item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, unsynced) catch |err| {
                     s.unstage(io, staged_from);
                     return err;
                 };
@@ -996,7 +999,8 @@ pub fn Journal(comptime Event: type) type {
                 const rotation: Log.Rotation = if (batch != null and i != 0) .stay else .may_rotate;
                 {
                     errdefer s.write_failed = true;
-                    s.log.stageLine(io, item.bytes, item.at, item.checksum, rotation) catch |err| {
+                    const proof: ?Seq = if (unsynced) null else if (batch) |b| b.first else numbered;
+                    s.log.stageLine(io, item.bytes, item.at, item.checksum, proof, rotation) catch |err| {
                         item.release();
                         return err;
                     };

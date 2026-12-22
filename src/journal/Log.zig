@@ -192,6 +192,12 @@ pub const Sync = enum {
     /// loses nothing by it; after a power cut the journal may not open, since
     /// a sealed segment, or the first line of the newest, may not have reached
     /// the disk. `.on_segment` is the cheap policy whose journal always opens.
+    /// One sync is made all the same, of the directory's name when the journal
+    /// is created.
+    ///
+    /// Opened later under another policy, the journal finds what was never
+    /// synced from what its records say, and the first commit syncs it. Records
+    /// written by 0.11 say nothing, and are taken for durable.
     never,
 };
 
@@ -434,7 +440,7 @@ pub const SyncRecordsError = airlock.SyncPathError || SyncDirError || error{Pois
 
 pub const SealError = Io.File.WritePositionalError || Io.File.SyncError;
 
-pub const FinishError = Io.Writer.Error || Io.File.SetLengthError || Io.File.SyncError;
+pub const FinishError = Io.Writer.Error || Io.File.SetLengthError || airlock.SyncPathError || SyncDirError;
 
 gpa: Allocator,
 /// The log's directory, as given to `open`. Owned.
@@ -660,8 +666,9 @@ fn openDir(io: Io, path: []const u8, options: Options) OpenError!OwnedDir {
     const dir = cwd.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => made: {
             if (options.access == .read) return error.FileNotFound;
-            const level: airlock.Level = if (options.sync == .never) .none else .full;
-            _ = try airlock.makePath(io, cwd, path, .{ .sync = .{ .level = level, .blocking = options.blocking } });
+            // Under every policy: a record made durable in a directory that is
+            // not is lost with it, and this is once in a journal's life.
+            _ = try airlock.makePath(io, cwd, path, .{ .sync = .{ .level = .full, .blocking = options.blocking } });
             break :made try cwd.openDir(io, path, .{ .iterate = true });
         },
         else => |e| return e,
@@ -737,10 +744,45 @@ fn load(log: *Self, io: Io) OpenError!void {
     try log.describeSealedSegments(io, log.segments.items[0 .. log.segments.items.len - 1]);
     try log.resolveOverlaps(io);
     try log.openActive(io);
-    // The active segment's records may be what a process that ended without a
-    // sync left in the file, and under `Options.sync = .never` so may a
-    // sealed one's.
-    log.durable = if (log.options.sync == .never) log.baseSeq() else behind(log.segments.items[log.segments.items.len - 1].base_seq);
+    // Under `Options.sync = .never` nothing asks, until a cursor or a snapshot
+    // does and all of it is synced.
+    log.durable = if (log.options.sync == .never or log.active == null) log.baseSeq() else try log.provenDurable(io);
+    // A record past the segment's first was written after a sync of the first,
+    // and of its name.
+    if (values.below(behind(log.segments.items[log.segments.items.len - 1].base_seq), log.durable)) log.name_unsynced = false;
+}
+
+/// The newest record the files say was durable: the one before the newest
+/// commit without `u`, wherever that is. What is after it may be what a
+/// process that ended without a sync left, under whatever policy.
+///
+/// The newest segment nearly always holds one. One that does not, with only
+/// its header or every commit written over records not yet durable, sends the
+/// question to the segment before it, and its index answers.
+fn provenDurable(log: *Self, io: Io) OpenError!Seq {
+    if (log.active.?.builder.proof) |first| return behind(first);
+    var at = log.segments.items.len - 1;
+    while (at > 0) {
+        at -= 1;
+        if (try log.sealedProof(io, at)) |first| return behind(first);
+    }
+    return log.baseSeq();
+}
+
+/// `IndexHeader.proof` of a sealed segment. An index of other records, which
+/// the root of the segment after it tells, is built again, as a missing one
+/// is; without one, the segment proves nothing, which costs a sync of it.
+fn sealedProof(log: *Self, io: Io, at: usize) OpenError!?Seq {
+    const indexed = (try log.provenIndex(io, at, true)) orelse return null;
+    const next = try log.readSegmentHeader(io, log.segments.items[at + 1]);
+    if (indexed.last_checksum == next.root) return indexed.proof;
+    log.segments.items[at].index = .unchecked;
+    log.rebuildIndex(io, log.segments.items[at]) catch |err| {
+        try cancelOf(err);
+        log.segments.items[at].index = .none;
+        return null;
+    };
+    return ((try log.provenIndex(io, at, true)) orelse return null).proof;
 }
 
 /// Prove clean sealed segments in parallel. Each proof touches only its own
@@ -1026,7 +1068,7 @@ fn describeSealed(log: *Self, io: Io, segment: *Segment) OpenError!void {
 // again the first time something asks for one.
 //========================================================================
 
-const index_magic = "chridx\x03\n";
+const index_magic = "chridx\x04\n";
 const index_header_len = 96;
 const index_entry_len = 24;
 
@@ -1045,6 +1087,13 @@ const IndexHeader = struct {
     times: Times,
     /// Bytes of segment between entries. A `u32` on the disk.
     interval: Bytes,
+    /// The first record of the newest commit in the segment without `u`:
+    /// everything before it was durable as it was written. Null when every
+    /// commit has one, or the segment holds none but stubs.
+    proof: ?Seq,
+    /// The checksum of the segment's last record, its root when it has none:
+    /// two segments as long as each other, with as many records, differ in it.
+    last_checksum: u32,
     /// CRC32C of every entry byte, which is what proves the entries are the
     /// ones that were written.
     entries_checksum: u32,
@@ -1060,15 +1109,30 @@ const IndexHeader = struct {
         std.mem.writeInt(u64, out[40..48], header.records.raw(), .little);
         std.mem.writeInt(u32, out[48..52], wireInterval(header.interval), .little);
         std.mem.writeInt(u32, out[52..56], if (header.times.rising) index_rising else 0, .little);
-        // 56..92 is spare, and is zero. It is there so that the next fact an
-        // index has to carry is a field and not a new format.
+        std.mem.writeInt(u64, out[56..64], (header.proof orelse values.beginning).raw(), .little);
+        std.mem.writeInt(u32, out[64..68], header.last_checksum, .little);
+        // 68..88 is spare, and is zero: a header with anything there is from
+        // a version that says more than this one can read.
         std.mem.writeInt(u32, out[92..96], header.entries_checksum, .little);
+        std.mem.writeInt(u32, out[88..92], checksumOf(&out), .little);
         return out;
+    }
+
+    /// CRC32C of the header, its own four bytes left out.
+    fn checksumOf(raw: *const [index_header_len]u8) u32 {
+        var checksum: Crc32c = .init;
+        checksum.update(raw[0..88]);
+        checksum.update(raw[92..96]);
+        return checksum.final();
     }
 
     fn parse(raw: *const [index_header_len]u8) ?IndexHeader {
         if (!std.mem.eql(u8, raw[0..index_magic.len], index_magic)) return null;
+        if (std.mem.readInt(u32, raw[88..92], .little) != checksumOf(raw)) return null;
+        if (!std.mem.allEqual(u8, raw[68..88], 0)) return null;
         const flags = std.mem.readInt(u32, raw[52..56], .little);
+        if (flags & ~index_rising != 0) return null;
+        const proof: Seq = .fromRaw(std.mem.readInt(u64, raw[56..64], .little));
         const highest: Time = .fromRaw(std.mem.readInt(i64, raw[24..32], .little));
         return .{
             .segment_bytes = .fromRaw(std.mem.readInt(u64, raw[8..16], .little)),
@@ -1081,6 +1145,8 @@ const IndexHeader = struct {
                 .last = highest,
             },
             .interval = .fromRaw(std.mem.readInt(u32, raw[48..52], .little)),
+            .proof = if (proof == values.beginning) null else proof,
+            .last_checksum = std.mem.readInt(u32, raw[64..68], .little),
             .entries_checksum = std.mem.readInt(u32, raw[92..96], .little),
         };
     }
@@ -1126,6 +1192,8 @@ const Builder = struct {
     entries: Records,
     checksum: Crc32c,
     last_offset: Bytes,
+    /// `IndexHeader.proof`, of the records so far.
+    proof: ?Seq,
 
     fn init(base_seq: Seq, interval: Bytes) Builder {
         aegis.assert.invariant(base_seq != values.beginning, "an index belongs to a segment, and a segment is named for a record");
@@ -1135,6 +1203,7 @@ const Builder = struct {
             .entries = .fromRaw(0),
             .checksum = .init,
             .last_offset = .fromRaw(0),
+            .proof = null,
         };
     }
 
@@ -1192,6 +1261,9 @@ const Indexed = struct {
     /// The timestamps in it, or `Times.unknown` when the segment held a record
     /// whose `at` could not be read and there is therefore nothing to skip by.
     times: Times,
+    /// `IndexHeader.proof` and `IndexHeader.last_checksum`.
+    proof: ?Seq,
+    last_checksum: u32,
 };
 
 const IndexProof = struct {
@@ -1239,9 +1311,10 @@ fn proveIndexFrom(io: Io, file: Io.File) Io.Cancelable!?IndexProof {
     const entries: Records = .fromRaw(body / index_entry_len);
     if (entries == values.no_records and header.records != values.no_records) return null;
     if (values.order(entries, header.records) == .gt) return null;
-    // The header is a cache's word and its checksum covers only the entries:
-    // a record count that cannot start at this segment's name is not one.
+    // The header is a cache's word: a record count that cannot start at this
+    // segment's name is not one, nor is a proof outside the segment.
     const last_seq = values.lastOf(header.base_seq, header.records) orelse return null;
+    if (header.proof) |first| if (first.compare(header.base_seq) == .lt or first.compare(last_seq) == .gt) return null;
 
     var checksum: Crc32c = .init;
     // A default 8 MiB segment has about 48 KiB of sparse entries. Read that
@@ -1269,6 +1342,8 @@ fn proveIndexFrom(io: Io, file: Io.File) Io.Cancelable!?IndexProof {
             .entries = entries,
             .interval = header.interval,
             .times = header.times,
+            .proof = header.proof,
+            .last_checksum = header.last_checksum,
         },
     };
 }
@@ -1439,6 +1514,8 @@ fn rebuildIndex(log: *Self, io: Io, segment: Segment) OpenError!void {
         .records = scanned.lines,
         .times = scanned.times,
         .interval = builder.interval,
+        .proof = scanned.proof,
+        .last_checksum = scanned.chain,
         .entries_checksum = builder.checksum.final(),
     }, log.options.sync, log.options.blocking);
     log.releaseIndex(io);
@@ -1453,6 +1530,8 @@ fn placeholderHeader(base_seq: Seq, interval: Bytes) [index_header_len]u8 {
         .records = .fromRaw(0),
         .times = .unknown,
         .interval = interval,
+        .proof = null,
+        .last_checksum = 0,
         .entries_checksum = 0,
     };
     return header.bytes();
@@ -1500,6 +1579,7 @@ fn resumeIndex(log: *Self, io: Io, segment: Segment) OpenError!?Resumed {
     const held = (try log.holdIndex(io, segment.base_seq)) orelse return null;
     var builder: Builder = .init(segment.base_seq, indexed.interval);
     builder.entries = indexed.entries;
+    builder.proof = indexed.proof;
     // The entries are as many as the proof counted from this file's length,
     // so the last slot and the length they fill are inside it.
     if (indexed.entries != values.no_records) {
@@ -1715,6 +1795,8 @@ const Scanned = struct {
     /// The checksum of the last complete record, which the next one carries
     /// as its back-link. The segment header's `root` when there are none.
     chain: u32,
+    /// `IndexHeader.proof`, of the whole records.
+    proof: ?Seq = null,
     /// Where the records start: the length of the header line.
     header_bytes: Bytes,
     /// How the segment ends, which is asked of the newest one: every other
@@ -1781,6 +1863,8 @@ const Ending = struct {
     /// The lines no whole record has followed yet that are not whole and
     /// hold no zero byte, which no power cut leaves.
     unwhole: ?struct { at: Scanned.At, damage: Damage, alone: bool } = null,
+    /// `Scanned.proof`. A stub has lost what its record said, and says nothing.
+    proof: ?Seq = null,
 
     const Damage = error{ CorruptRecord, ChecksumMismatch };
 
@@ -1790,6 +1874,7 @@ const Ending = struct {
         // A cut inside an atomic batch goes back to the batch's first record.
         const from = if (ending.batch) |b| b.before else at;
         const judged = judge(text, fields);
+        if (judged == .whole and !judged.whole.unsynced_before and !judged.whole.removed) ending.proof = commitOf(judged.whole);
         if (ending.hole) |hole| {
             // What is between the hole and here was written after it, so
             // only what a record says of the hole itself counts.
@@ -1974,6 +2059,7 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, place: enum { sealed, newes
     // and never written into, and the writer simply carries on there.
     scanned.partial_bytes = try writtenBetween(io, file, scanned.complete_bytes, segment.bytes);
     scanned.end = ending.end(scanned.partial_bytes);
+    scanned.proof = ending.proof;
     // One record with no readable timestamp and the pair says nothing, because
     // a range that does not cover every record cannot be used to skip one.
     if (!timed) scanned.times = .unknown;
@@ -2690,8 +2776,8 @@ fn assertValid(log: *const Self) void {
 /// Returns only once the bytes are in the file and — unless `Options.sync`
 /// says otherwise — on the disk. It is `stageLine` and `commit`, which is what
 /// a batch does once around many records rather than once around each.
-pub fn appendLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32) Self.StageError!void {
-    try log.stageLine(io, bytes, at, checksum, .may_rotate);
+pub fn appendLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, proof: ?Seq) Self.StageError!void {
+    try log.stageLine(io, bytes, at, checksum, proof, .may_rotate);
     try log.commit(io);
 }
 
@@ -2722,7 +2808,10 @@ pub fn requestRotation(log: *Self) void {
     log.rotate_requested = true;
 }
 
-pub fn stageLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, rotation: Rotation) Self.StageError!void {
+///
+/// `proof` is the first record of its commit when it has no `u`, null when it
+/// has one.
+pub fn stageLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, proof: ?Seq, rotation: Rotation) Self.StageError!void {
     log.assertValid();
     if (log.active == null) return error.ReadOnly;
     aegis.assert.invariant(std.mem.findScalar(u8, bytes, '\n') == null, "std.mem.findScalar(u8, bytes, '\\n') == null");
@@ -2762,6 +2851,7 @@ pub fn stageLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32,
     segment.last_seq = seq;
     segment.times.widen(at);
     log.chain = checksum;
+    if (proof) |first| active.builder.proof = first;
     log.assertValid();
 }
 
@@ -2950,6 +3040,8 @@ fn rotate(log: *Self, io: Io) StageError!void {
             .records = segment.count(),
             .times = segment.times,
             .interval = active.builder.interval,
+            .proof = active.builder.proof,
+            .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking);
     }
@@ -3113,17 +3205,21 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
         segment.last_seq = resumed.indexed.last_seq;
         segment.times = resumed.indexed.times;
         log.chain = try log.lastChecksum(io, segment.*, head.root);
-        var writer = file.writer(io, log.write_buf);
-        writer.pos = segment.bytes.raw();
-        transferred = true;
-        return .{
-            .file = .init(file),
-            .writer = writer,
-            .index_file = resumed.file.move(),
-            .index_writer = resumed.writer,
-            .preallocated = segment.bytes,
-            .builder = resumed.builder,
-        };
+        // One of other records as many and as long is a cache a power cut
+        // brought back, and the segment is read as if there were none.
+        if (log.chain == resumed.indexed.last_checksum) {
+            var writer = file.writer(io, log.write_buf);
+            writer.pos = segment.bytes.raw();
+            transferred = true;
+            return .{
+                .file = .init(file),
+                .writer = writer,
+                .index_file = resumed.file.move(),
+                .index_writer = resumed.writer,
+                .preallocated = segment.bytes,
+                .builder = resumed.builder,
+            };
+        }
     }
 
     // The index has no durability of its own, so the active segment's is
@@ -3194,6 +3290,7 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
     segment.times = scanned.times;
     segment.header_bytes = scanned.header_bytes;
     log.chain = scanned.chain;
+    builder.proof = scanned.proof;
 
     var writer = file.writer(io, log.write_buf);
     writer.pos = segment.bytes.raw();
@@ -4023,7 +4120,7 @@ pub fn finish(log: *Self, io: Io) Self.FinishError!void {
     if (log.active) |*active| {
         try active.writer.interface.flush();
         try log.trimPreallocation(io);
-        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, active.file.borrow().*, .full);
+        if (log.options.sync != .never) try log.syncRecords(io, .all, .full);
 
         // The index is only a cache. Failure to finish it costs the next open
         // a scan and does not change whether the log itself was closed durably.
@@ -4038,6 +4135,8 @@ pub fn finish(log: *Self, io: Io) Self.FinishError!void {
             .records = segment.count(),
             .times = segment.times,
             .interval = active.builder.interval,
+            .proof = active.builder.proof,
+            .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking) catch |err| {
             // The index is a rebuildable cache; record durability is handled separately.
@@ -4075,6 +4174,8 @@ pub fn deinit(log: *Self, io: Io) void {
             .records = segment.count(),
             .times = segment.times,
             .interval = active.builder.interval,
+            .proof = active.builder.proof,
+            .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking) catch |err| {
             // The index is a rebuildable cache; record durability is handled separately.

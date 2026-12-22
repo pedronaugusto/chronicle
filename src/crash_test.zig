@@ -55,6 +55,33 @@ const Kind = enum {
     /// Three records, one more under `.never`, which starts a segment, and
     /// one more once the policy is `.always` again.
     renamed,
+    /// `.always`, then `.never` across a rotation, then `.always`, and again.
+    policies,
+    /// The same with the indexes gone before every open.
+    policies_unindexed,
+    /// Two segments under `.never`, then a truncation inside the second under
+    /// `.always`, and one record more.
+    cut_back,
+
+    /// Up to which record is appended under each policy, one open each.
+    const Phase = struct { sync: chronicle.Sync, through: u64 };
+
+    fn phases(kind: Kind) ?[]const Phase {
+        return switch (kind) {
+            .renamed => &.{ .{ .sync = .always, .through = 3 }, .{ .sync = .never, .through = 4 }, .{ .sync = .always, .through = 5 } },
+            .policies, .policies_unindexed => &.{ .{ .sync = .always, .through = 1 }, .{ .sync = .never, .through = 3 }, .{ .sync = .always, .through = 4 }, .{ .sync = .never, .through = 5 }, .{ .sync = .always, .through = 6 } },
+            .cut_back => &.{ .{ .sync = .never, .through = 4 }, .{ .sync = .always, .through = 4 } },
+            else => null,
+        };
+    }
+
+    /// Records in a segment.
+    fn segment(kind: Kind) u64 {
+        return switch (kind) {
+            .policies, .policies_unindexed, .cut_back => 2,
+            else => 3,
+        };
+    }
 };
 
 /// The simulated disk's names, as this platform's file systems compare them.
@@ -92,12 +119,49 @@ pub const Operation = struct {
     acknowledged: u64 = 0,
     /// Whether the compaction or the truncation returned.
     finished: bool = false,
+    /// Records written under `.never` and not made durable since: after a
+    /// power cut the journal may be refused, and no more is asked of it.
+    unsynced: bool = false,
 
     pub fn setUp(s: *Operation, sim: *shakedown.Sim) !void {
         s.h = try Seam.create(sim.allocator(), sim.io(), .{ .trace = .off });
         s.arena = .init(sim.allocator());
         s.acknowledged = 0;
         s.finished = false;
+        s.unsynced = false;
+    }
+
+    /// Each policy's open, and its records: whatever the ones before it left
+    /// unsynced is durable once an append under `.always` has returned.
+    fn runPhases(s: *Operation, io: Io, phases: []const Kind.Phase) !void {
+        var next: u64 = 1;
+        for (phases) |phase| {
+            if (s.kind == .policies_unindexed) for ([_][]const u8{ "log/00000000000000000001.idx", "log/00000000000000000003.idx", "log/00000000000000000005.idx" }) |name| {
+                Io.Dir.cwd().deleteFile(io, name) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => |e| return e,
+                };
+            };
+            var opened = options();
+            opened.sync = phase.sync;
+            opened.max_segment_records = Records.fromRaw(s.kind.segment());
+            if (phase.sync == .never) s.unsynced = true;
+            const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
+            defer journal.deinit(io);
+            if (s.kind == .cut_back and phase.sync == .always) {
+                try journal.truncateAfter(io, Seq.fromRaw(3));
+                s.unsynced = false;
+                s.acknowledged = 3;
+                next = 4;
+            }
+            while (next <= phase.through) : (next += 1) {
+                _ = try journal.append(io, .fromRaw(@intCast(next)), event(next));
+                if (phase.sync != .always) continue;
+                s.unsynced = false;
+                s.acknowledged = next;
+            }
+        }
+        s.finished = true;
     }
 
     pub fn tearDown(s: *Operation) void {
@@ -109,23 +173,7 @@ pub const Operation = struct {
     pub fn run(s: *Operation, base: Io) !void {
         _ = base;
         const io = s.h.?.io();
-        if (s.kind == .renamed) {
-            // Under `.always` the segment's name is made durable with the
-            // first record put in it, whoever made the file.
-            var seq: u64 = 1;
-            for ([_]chronicle.Sync{ .always, .never, .always }, [_]u64{ 3, 4, 5 }) |sync, through| {
-                var policy = options();
-                policy.sync = sync;
-                const journal = try Journal.open(s.arena.allocator(), io, "log", policy);
-                defer journal.deinit(io);
-                while (seq <= through) : (seq += 1) {
-                    _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq));
-                    if (sync == .always) s.acknowledged = seq;
-                }
-            }
-            s.finished = true;
-            return;
-        }
+        if (s.kind.phases()) |phases| return s.runPhases(io, phases);
         var opened = options();
         if (s.kind == .on_segment) opened.sync = .on_segment;
         const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
@@ -171,7 +219,7 @@ pub const Operation = struct {
         }
         switch (s.kind) {
             .appends, .group, .atomic, .deferred, .on_segment => {},
-            .cursor, .renamed => unreachable, // unreachable: returned above
+            .cursor, .renamed, .policies, .policies_unindexed, .cut_back => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
@@ -182,10 +230,9 @@ pub const Operation = struct {
     /// A program restarting: a writer opens the journal, which repairs what
     /// the crash left and finishes what it had begun.
     pub fn recover(s: *Operation, io: Io, gpa: std.mem.Allocator) !void {
-        _ = s;
         const h = try Seam.create(gpa, io, .{ .trace = .off });
         defer h.destroy();
-        const journal = try Journal.open(gpa, h.io(), "log", options());
+        const journal = Journal.open(gpa, h.io(), "log", options()) catch |err| return if (s.unsynced) {} else err;
         journal.deinit(h.io());
     }
 
@@ -193,7 +240,7 @@ pub const Operation = struct {
         const h = try Seam.create(gpa, io, .{ .trace = .off });
         defer h.destroy();
         const hooked = h.io();
-        const journal = try Journal.open(gpa, hooked, "log", .{ .access = .read, .verify = .full });
+        const journal = Journal.open(gpa, hooked, "log", .{ .access = .read, .verify = .full }) catch |err| return if (s.unsynced) {} else err;
         defer journal.deinit(hooked);
         const last = try journal.lastSeq(hooked);
         // Nothing the run did not append, and nothing it was told is
@@ -287,6 +334,18 @@ test "every crash: a cursor committed over records not yet durable" {
 
 test "every crash: a segment begun under .never and carried on under .always" {
     try everyCrash(.renamed);
+}
+
+test "every crash: records under .always, .never and .always in turn" {
+    try everyCrash(.policies);
+}
+
+test "every crash: records under .always, .never and .always in turn, with no index" {
+    try everyCrash(.policies_unindexed);
+}
+
+test "every crash: a truncation under .always of records written under .never" {
+    try everyCrash(.cut_back);
 }
 
 test "every crash: a group commit, then appends" {

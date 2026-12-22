@@ -374,13 +374,29 @@ const Handwritten = struct {
     }
 };
 
-/// A dense v3 index for a handwritten segment whose timestamps equal its
-/// sequence numbers.
+/// The checksum the last record of a segment ends with.
+fn lastSum(segment: []const u8) !u32 {
+    const from = std.mem.findLast(u8, segment, ",\"c\":").? + ",\"c\":".len;
+    return std.fmt.parseInt(u32, segment[from..std.mem.findScalarPos(u8, segment, from, '}').?], 10);
+}
+
+/// Make the two checksums of an index agree with its bytes: the entries', and
+/// the header's, which leaves out its own four.
+fn sealIndexBytes(index: []u8) void {
+    std.mem.writeInt(u32, index[92..96], chronicle.checksum(index[96..]), .little);
+    var header: [92]u8 = undefined;
+    @memcpy(header[0..88], index[0..88]);
+    @memcpy(header[88..92], index[92..96]);
+    std.mem.writeInt(u32, index[88..92], chronicle.checksum(&header), .little);
+}
+
+/// A dense v4 index for a handwritten segment whose timestamps equal its
+/// sequence numbers, none of its records with `u`.
 fn denseIndex(segment: []const u8, base_seq: u64, records: u64) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(testing.allocator);
     try out.appendNTimes(testing.allocator, 0, 96);
-    @memcpy(out.items[0..8], "chridx\x03\n");
+    @memcpy(out.items[0..8], "chridx\x04\n");
     std.mem.writeInt(u64, out.items[8..16], segment.len, .little);
     std.mem.writeInt(i64, out.items[16..24], @intCast(base_seq), .little);
     std.mem.writeInt(i64, out.items[24..32], @intCast(base_seq + records - 1), .little);
@@ -399,7 +415,9 @@ fn denseIndex(segment: []const u8, base_seq: u64, records: u64) ![]u8 {
         std.mem.writeInt(i64, out.items[start + 16 ..][0..8], @intCast(seq), .little);
         offset = std.mem.findScalarPos(u8, segment, offset, '\n').? + 1;
     }
-    std.mem.writeInt(u32, out.items[92..96], chronicle.checksum(out.items[96..]), .little);
+    std.mem.writeInt(u64, out.items[56..64], base_seq + records - 1, .little);
+    std.mem.writeInt(u32, out.items[64..68], try lastSum(segment), .little);
+    sealIndexBytes(out.items);
     return out.toOwnedSlice(testing.allocator);
 }
 
@@ -3193,7 +3211,7 @@ test "a missing index is rebuilt and a stale one is not trusted" {
     try testing.expect(ws.exists(try ws.index(1)));
     const rebuilt = try ws.read(try ws.index(1));
     try expect.equal(@as(usize, 96 + 24), rebuilt.len);
-    try testing.expectEqualStrings("chridx\x03\n", rebuilt[0..8]);
+    try testing.expectEqualStrings("chridx\x04\n", rebuilt[0..8]);
     try expect.equal(@as(i64, 1), std.mem.readInt(i64, rebuilt[16..24], .little));
     try expect.equal(@as(i64, 5), std.mem.readInt(i64, rebuilt[24..32], .little));
     try expect.equal(@as(u64, 1), std.mem.readInt(u64, rebuilt[32..40], .little));
@@ -3202,9 +3220,13 @@ test "a missing index is rebuilt and a stale one is not trusted" {
     // The timestamps rise, which is the bit that lets a lookup by time
     // bisect rather than read every entry.
     try expect.equal(@as(u32, 1), std.mem.readInt(u32, rebuilt[52..56], .little));
-    // The spare bytes are zero, and the last word is the checksum of the
-    // entries -- so the next fact an index carries is a field, not a format.
-    for (rebuilt[56..92]) |byte| try expect.equal(@as(u8, 0), byte);
+    // Written under `.never`: the first record of the segment after it was
+    // the last that came after nothing unsynced, so this one's first.
+    try expect.equal(@as(u64, 1), std.mem.readInt(u64, rebuilt[56..64], .little));
+    try expect.equal(try lastSum(try ws.read(try ws.segment(1))), std.mem.readInt(u32, rebuilt[64..68], .little));
+    // The spare bytes are zero, and the last two words are the checksums of
+    // the header and of the entries.
+    for (rebuilt[68..88]) |byte| try expect.equal(@as(u8, 0), byte);
     try expect.equal(
         chronicle.checksum(rebuilt[96..]),
         std.mem.readInt(u32, rebuilt[92..96], .little),
@@ -3291,7 +3313,7 @@ test "a clean close leaves an index the next open takes rather than rebuilds" {
     defer testing.allocator.free(marked);
     const entry_at = 96 + 16;
     std.mem.writeInt(i64, marked[entry_at..][0..8], -777, .little);
-    std.mem.writeInt(u32, marked[92..96], chronicle.checksum(marked[96..]), .little);
+    sealIndexBytes(marked);
     try ws.write(try ws.index(1), marked);
 
     {
@@ -3458,7 +3480,7 @@ test "an index whose last entry lies past its segment is a stale cache, not a cr
     defer testing.allocator.free(bad);
     try expect.equal(@as(usize, 96 + 3 * 24), bad.len);
     std.mem.writeInt(u64, bad[96 + 2 * 24 + 8 ..][0..8], 1 << 40, .little);
-    std.mem.writeInt(u32, bad[92..96], chronicle.checksum(bad[96..]), .little);
+    sealIndexBytes(bad);
     try ws.write(try ws.index(1), bad);
 
     const journal = try Journal.open(testing.allocator, io, ws.path, options);
@@ -3625,7 +3647,7 @@ test "a lookup by time rebuilds a stale index and reads the rest from it" {
     // not sealed until it is rotated away from or the journal is closed.
     for ([_]u64{ 1, 5 }) |base| {
         const bytes = try ws.read(try ws.index(base));
-        try testing.expectEqualStrings("chridx\x03\n", bytes[0..8]);
+        try testing.expectEqualStrings("chridx\x04\n", bytes[0..8]);
         try expect.equal(@as(usize, 96 + 24), bytes.len);
         try expect.equal(@as(i64, @intCast(base * 10)), std.mem.readInt(i64, bytes[16..24], .little));
         try expect.equal(@as(i64, @intCast((base + 3) * 10)), std.mem.readInt(i64, bytes[24..32], .little));
@@ -6596,6 +6618,9 @@ const index_examples = [_][]const u8{
     "",
     "chridx\x02\n",
     "chridx\x03\n",
+    "chridx\x04\n",
+    "chridx\x04\n" ++ &@as([88]u8, @splat(0)),
+    "chridx\x04\n" ++ &@as([88]u8, @splat(0xff)),
     "chridx\x03\n" ++ &@as([88]u8, @splat(0)),
     "chridx\x03\n" ++ &@as([88]u8, @splat(0)) ++ &@as([24]u8, @splat(0)),
     "chridx\x03\n" ++ &@as([88]u8, @splat(0xff)),
@@ -9236,4 +9261,184 @@ test "a compaction that keeps part of a batch keeps a log that reads" {
     defer reopened.deinit(io);
     try expect.equal(Records.fromRaw(3), try reopened.verify(io));
     try expect.equal(Seq.fromRaw(4), try reopened.oldestSeq(io));
+}
+
+/// What an open under `.always` takes for durable.
+fn durableAt(io: Io, ws: *Workspace) !Seq {
+    var options = small(2, 1024);
+    options.sync = .always;
+    const journal = try Journal.open(testing.allocator, io, ws.path, options);
+    defer journal.deinit(io);
+    return quiescent(journal).log.durable;
+}
+
+/// `durableAt`, the same from the indexes there are and with none.
+fn expectDurable(ws: *Workspace, bases: []const u64, durable: u64) !void {
+    const io = testing.io;
+    try expect.equal(Seq.fromRaw(durable), try durableAt(io, ws));
+    for (bases) |base| try ws.root.deleteFile(io, try ws.index(base));
+    try expect.equal(Seq.fromRaw(durable), try durableAt(io, ws));
+}
+
+test "an open takes for durable what is before the newest commit without u, wherever it is" {
+    const io = testing.io;
+    {
+        // The newest segment has one past its first record.
+        var ws = try Workspace.init("always");
+        defer ws.deinit();
+        {
+            var options = small(2, 1024);
+            options.sync = .always;
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..5) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+        }
+        try expectDurable(&ws, &.{ 1, 3 }, 3);
+    }
+    {
+        // An atomic batch proves what is before its first record.
+        var ws = try Workspace.init("atomic");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+            defer journal.deinit(io);
+            _ = try journal.append(io, .fromRaw(1), created(1, "n"));
+            const entries = [_]Journal.Entry{ .{ .at = .fromRaw(2), .event = created(2, "n") }, .{ .at = .fromRaw(3), .event = created(3, "n") }, .{ .at = .fromRaw(4), .event = created(4, "n") } };
+            _ = try journal.appendAll(io, &entries, .atomic);
+        }
+        try expectDurable(&ws, &.{1}, 1);
+    }
+    {
+        // Three segments under `.never`: the only one is the very first.
+        var ws = try Workspace.init("never");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            for (1..6) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+        }
+        try expectDurable(&ws, &.{ 1, 3, 5 }, 0);
+    }
+    {
+        // Synced for a cursor half-way, in a segment that has been left since.
+        var ws = try Workspace.init("cursor");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            for (1..4) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+            const reader = try journal.tailer(io, "reports");
+            defer reader.deinit();
+            try reader.commit(io, .fromRaw(3));
+            for (4..8) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+        }
+        try expectDurable(&ws, &.{ 1, 3, 5, 7 }, 3);
+    }
+}
+
+test "a stub proves nothing of what is before it" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const person = try chronicle.Stream.of("person");
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+        defer journal.deinit(io);
+        for (1..6) |seq| _ = try journal.appendTo(io, person, .any, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+        try journal.truncateStreamBefore(io, person, .fromRaw(5));
+        try journal.compact(io, Seq.fromRaw(0));
+    }
+    try testing.expect(std.mem.find(u8, try ws.read(try ws.segment(3)), "\"sc\":") != null);
+    try expectDurable(&ws, &.{ 1, 3, 5 }, 0);
+}
+
+test "an index of other records as many and as long is not believed" {
+    const io = testing.io;
+    for ([_]u64{ 2, 3 }) |records| {
+        // Two records under `.always`: the second is a proof there, and here
+        // carries `u`.
+        var other = try Workspace.init("other");
+        defer other.deinit();
+        {
+            var options = small(2, 1024);
+            options.sync = .always;
+            const journal = try Journal.open(testing.allocator, io, other.path, options);
+            defer journal.deinit(io);
+            _ = try journal.append(io, .fromRaw(1), created(1, "n"));
+            _ = try journal.append(io, .fromRaw(2), created(2, "n"));
+        }
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            for (1..records + 1) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"));
+        }
+        // Made as long as this segment, which `u` and the digits of the
+        // checksums set apart.
+        const index = try testing.allocator.dupe(u8, try other.read(try other.index(1)));
+        defer testing.allocator.free(index);
+        std.mem.writeInt(u64, index[8..16], (try ws.read(try ws.segment(1))).len, .little);
+        sealIndexBytes(index);
+        try expect.equal(@as(u64, 2), std.mem.readInt(u64, index[56..64], .little));
+        try ws.write(try ws.index(1), index);
+
+        try expect.equal(Seq.fromRaw(0), try durableAt(io, &ws));
+        try expect.equal(@as(u64, 1), std.mem.readInt(u64, (try ws.read(try ws.index(1)))[56..64], .little));
+    }
+}
+
+test "an open under .always syncs nothing but its records, or its segment's name once besides" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    // How many records each open appends, and whether its first has the
+    // directory synced: until a record past the segment's first carries no
+    // `u`, nothing says that the segment's name is durable. An open's first
+    // record always carries one, so one record an open never says it.
+    const Step = struct { compact: bool = false, records: u64, directory: u32 };
+    var next: u64 = 1;
+    for ([_]Step{
+        .{ .records = 1, .directory = 0 },
+        .{ .records = 1, .directory = 1 },
+        .{ .records = 2, .directory = 1 },
+        .{ .records = 1, .directory = 0 },
+        .{ .records = 1, .directory = 0 },
+        .{ .records = 1, .directory = 1, .compact = true },
+    }) |step| {
+        if (step.compact) {
+            const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+            defer journal.deinit(hooked.io());
+            try journal.compact(hooked.io(), try journal.lastSeq(hooked.io()));
+        }
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+        defer journal.deinit(hooked.io());
+        for (0..step.records) |i| {
+            const directory: u32 = if (i == 0) step.directory else 0;
+            const syncs = hooked.syncs();
+            const directories = hooked.count(.sync_dir);
+            _ = try journal.append(hooked.io(), .fromRaw(@intCast(next)), created(@intCast(next), "n"));
+            next += 1;
+            try expect.equal(directories + directory, hooked.count(.sync_dir));
+            try expect.equal(syncs + 1 + directory, hooked.syncs());
+        }
+    }
+}
+
+test "a new journal's directory is synced into the one it is in, under .never too" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{ .sync = .never });
+    journal.deinit(hooked.io());
+    // The directory's name, and the first segment's in it.
+    try expect.equal(@as(u32, 2), hooked.count(.sync_dir));
+    const before = hooked.count(.sync_dir);
+    const again = try Journal.open(testing.allocator, hooked.io(), ws.path, .{ .sync = .never });
+    again.deinit(hooked.io());
+    try expect.equal(before, hooked.count(.sync_dir));
 }

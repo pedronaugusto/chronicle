@@ -142,11 +142,24 @@ says that everything before its commit is durable. So:
   before it is damage.
 - A stub has none: the rewrite that makes one syncs the segment.
 
-The log decides it from the newest record known to be durable (`Log.durable`). A sync
-moves that forward. An open starts it at the last record of the last sealed segment,
-since the newest may hold records that a process which has ended never synced, so the
-first record appended after an open carries `u` where there are records before it in its
-segment, and the sync that covers it covers them.
+The log decides it from the newest record known to be durable (`Log.durable`). One
+function moves that forward (`syncRecords`): it syncs the sealed segments not known to be
+durable, the newest segment's name, and the newest segment, in that order.
+
+**An open derives it from the records.** The newest whole record without `u` says that
+everything before its commit is durable, under whatever policy it was written, so the log
+starts there. What comes after may be what a process that has ended never synced; the
+first commit syncs it, sealed segments included. That newest record can be in an older
+segment only when the newest holds nothing but its header, or nothing but records with
+`u`. So a journal under `.always` syncs nothing for it but, while its newest segment has
+no such record past its first, that segment's name.
+
+The first record an open appends carries `u`, since nothing says whether the one before
+it was synced. A stub says nothing: its record's `u` went with its event.
+
+Not covered, since the files cannot say it: records written by 0.11, which carry no `u`
+whatever was before them; a journal copied by another program and not synced; and a sync
+that failed in a process that ended without `reconcile`. Each is taken for durable.
 
 **One rule for what is dropped.** Only a writer's open under `.drop`, only in the
 newest segment, and only once:
@@ -191,10 +204,13 @@ A crash between leaves an ordinary journal with some old segments still in it, w
 next `compact` removes. The root is that record's checksum, which stays in the header
 after the record is gone, as a kept record's `p` and a stub's `p` and `c` do.
 
-**A sealed segment's index says how it was sealed.** The `.idx` header has a CRC of its
-own and spare bytes that must be zero, and a flag for a segment sealed without a sync.
-A journal written under `.never` and opened under another policy syncs the segments so
-marked before its first commit, so that a record without `u` is true of them too.
+**An index keeps that record.** The `.idx` header (format 4) holds the first record of the
+newest commit without `u` in its segment, so an open that has to look at an older segment
+reads no records. It holds the checksum of the segment's last record too, which must be
+the root of the segment after it: after a power cut an older index can come back that is
+of other records, as many and as long. A CRC covers the header, and its spare bytes must
+be zero. An index that is lost, or not of these records, is built again from them, which
+gives the same answer for one read of the segment.
 
 ## Streams
 
