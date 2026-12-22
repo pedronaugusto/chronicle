@@ -265,6 +265,7 @@ fn syncWritten(log: *Self, io: Io, which: Which, level: airlock.Level) (airlock.
     if (!log.isDurable(behind(newest.base_seq))) log.durable = behind(newest.base_seq);
     if (which == .sealed) return;
     log.flushed = try syncFile(io, log.options.blocking, log.active.?.file.borrow().*, level);
+    log.head_unsynced = false;
     log.durable = newest.last_seq;
     log.vouched = true;
 }
@@ -514,6 +515,10 @@ durable: Seq,
 /// Whether the newest segment's name may be only in memory: made under
 /// `Options.sync = .never`, or found by an open, which cannot tell.
 name_unsynced: bool,
+/// Whether the newest segment's first line may be only in memory, in the same
+/// way. It says something of a segment with no records alone: a sync of a
+/// record is one of the line before it.
+head_unsynced: bool,
 /// Whether everything the last open found is known to have been synced: the
 /// index said so, or a sync of it has returned since. Until then the first
 /// record that is to be durable waits for one (`admit`).
@@ -655,6 +660,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .flushed = null,
         .durable = values.beginning,
         .name_unsynced = true,
+        .head_unsynced = true,
         .vouched = false,
         .sync_failed = false,
         .write_failed = false,
@@ -781,6 +787,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     log.pending.clearRetainingCapacity();
     log.durable = values.beginning;
     log.name_unsynced = true;
+    log.head_unsynced = true;
     log.vouched = false;
     try log.listSegments(io);
 
@@ -798,6 +805,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     if (log.active) |active| if (active.found_synced) {
         log.durable = log.lastSeq();
         log.name_unsynced = false;
+        log.head_unsynced = false;
         log.vouched = true;
         return;
     };
@@ -2977,10 +2985,18 @@ pub const Admitted = struct { rotation: Rotation, unsynced: bool };
 /// a segment where every commit says `u`, or that has none: it says no `u`
 /// then, and so proves what is before it. Were it to say `u`, a journal opened
 /// for one record at a time would never prove any, and damage to them would
-/// pass for a power cut. Nothing staged may be waiting.
+/// pass for a power cut. A segment with no records whose first line no sync is
+/// known to have covered is synced before any record at all, deferred or not.
+/// Nothing staged may be waiting.
 pub fn admit(log: *Self, io: Io, line_bytes: usize, unsynced: bool, sync_first: bool) Self.AppendError!Admitted {
     if (log.active == null) return error.ReadOnly;
     if (log.startsSegment(line_bytes)) return .{ .rotation = .rotate, .unsynced = log.options.sync == .never };
+    // No record follows a first line that may be only in memory: a power cut
+    // could keep the record and not the line that says what the file is.
+    if (log.head_unsynced and log.options.sync != .never and log.segments.items[log.segments.items.len - 1].count() == values.no_records) {
+        try log.syncRecords(io, .all, .full);
+        return .{ .rotation = .may_rotate, .unsynced = false };
+    }
     if (!unsynced or !sync_first or log.options.sync == .never or (log.vouched and log.active.?.builder.proof != null)) {
         return .{ .rotation = .stay, .unsynced = unsynced };
     }
@@ -3175,7 +3191,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
             .times = segment.times,
             .interval = active.builder.interval,
             .proof = active.builder.proof,
-            .synced = log.isDurable(segment.last_seq) and !log.name_unsynced,
+            .synced = log.isWholeDurable(),
             .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking);
@@ -3216,6 +3232,7 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Starte
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
     log.name_unsynced = true;
+    log.head_unsynced = true;
     // What a segment of this name that is gone left beside it would describe
     // this one too, once it is as long.
     log.removeIndexes(io, base_seq) catch |err| {
@@ -3225,6 +3242,7 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Starte
     };
     if (log.options.sync != .never) {
         _ = try syncFile(io, log.options.blocking, file, .full);
+        log.head_unsynced = false;
         try log.syncDir(io);
     }
     const header_bytes: Bytes = .fromRaw(writer.pos);
@@ -3986,6 +4004,12 @@ pub fn removeSnapshot(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirErro
     try log.syncDir(io);
 }
 
+/// Whether the newest segment is known to be durable as it stands: its records,
+/// its name and its first line. What its index says of it when it is sealed.
+fn isWholeDurable(log: *const Self) bool {
+    return log.isDurable(log.lastSeq()) and !log.name_unsynced and !log.head_unsynced;
+}
+
 /// Whether every record through `seq` is known to be durable.
 pub fn isDurable(log: *const Self, seq: Seq) bool {
     return !values.below(log.durable, seq);
@@ -4297,7 +4321,7 @@ pub fn finish(log: *Self, io: Io) Self.FinishError!void {
             .times = segment.times,
             .interval = active.builder.interval,
             .proof = active.builder.proof,
-            .synced = log.isDurable(segment.last_seq) and !log.name_unsynced,
+            .synced = log.isWholeDurable(),
             .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking) catch |err| {
@@ -4341,7 +4365,7 @@ pub fn deinit(log: *Self, io: Io) void {
             .times = segment.times,
             .interval = active.builder.interval,
             .proof = active.builder.proof,
-            .synced = log.isDurable(segment.last_seq) and !log.name_unsynced,
+            .synced = log.isWholeDurable(),
             .last_checksum = log.chain,
             .entries_checksum = active.builder.checksum.final(),
         }, log.options.sync, log.options.blocking) catch |err| {

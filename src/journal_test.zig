@@ -9986,6 +9986,47 @@ test "a last record that was synced is not dropped by an open with another index
     try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
 }
 
+test "an index does not say that a segment whose first line no sync covered was synced" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
+        defer journal.deinit(io);
+        const reader = try journal.tailer(io, "reports");
+        defer reader.deinit();
+        try reader.commit(io, .fromRaw(0));
+        // The directory's sync, and the segment's name with it.
+        try reader.forget(io);
+        try testing.expect(!quiescent(journal).log.name_unsynced);
+    }
+    try testing.expect(!try sealedSynced(&ws, 1));
+}
+
+test "no record follows a first line that may not be durable, a deferred one either" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    {
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+        defer journal.deinit(hooked.io());
+    }
+    // As a process killed before the line's sync leaves it.
+    try ws.root.deleteFile(io, try ws.index(1));
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+    defer journal.deinit(hooked.io());
+    var before = hooked.syncs();
+    _ = try journal.appendDeferred(hooked.io(), .fromRaw(1), created(1, "n"));
+    try testing.expect(hooked.syncs() > before);
+    before = hooked.syncs();
+    _ = try journal.appendDeferred(hooked.io(), .fromRaw(2), created(2, "n"));
+    try expect.equal(before, hooked.syncs());
+    var marks: [4]u8 = undefined;
+    try testing.expectEqualStrings(".u", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+}
+
 /// Whether the index of the segment `base` says the segment was synced.
 fn sealedSynced(ws: *Workspace, base: u64) !bool {
     return std.mem.readInt(u32, (try ws.read(try ws.index(base)))[52..56], .little) & 2 != 0;
