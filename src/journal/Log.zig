@@ -3175,7 +3175,7 @@ fn writeSegmentAgain(log: *Self, io: Io, segment: Segment, before: ?Segment) Ope
     defer scan.deinit(io);
     while (try scan.next(io)) |line| : (count = values.plus(count, .fromRaw(1))) {
         const record = try provenRecord(line);
-        if (record.seq != values.advance(segment.base_seq, count) catch return error.CorruptRecord) return error.DiscontinuousSeq;
+        if (record.seq != (values.advance(segment.base_seq, count) catch return error.CorruptRecord)) return error.DiscontinuousSeq;
         const link = (fieldsOf(line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
         if (link != chain) return error.BrokenChain;
         chain = record.c;
@@ -3374,46 +3374,12 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
     defer if (!transferred) file.close(io);
     segment.bytes = kept orelse .fromRaw(try file.length(io));
 
-    // A close seals the active segment's index with the exact length it
-    // describes, and an index that describes this file at this length was
-    // built from these bytes: the offsets are right, and the last record it
-    // names ends the file. One that says those bytes were synced says too that
-    // no power cut has taken any, which is what a scan would go and find out.
-    // So a clean restart takes it and the scan is skipped altogether, and one
-    // that does not say it, as `.never` leaves it, is not looked at.
     var synced = false;
     if (kept == null and segment.bytes != values.no_bytes) if (try log.readIndex(io, segment.*)) |indexed| if (indexed.synced) {
-        // The header line and the chain still have to be read, but that is
-        // one line and not the segment.
-        const head = try log.readSegmentHeader(io, segment.*);
-        segment.header_bytes = head.header_bytes;
-        segment.last_seq = indexed.last_seq;
-        segment.times = indexed.times;
-        // What was synced and does not read back is damage, not a record cut
-        // short: the open is refused, and no scan gets to drop it.
-        log.chain = try log.lastChecksum(io, segment.*, head.root);
-        // One of other records as many and as long is a cache a power cut
-        // brought back, and the segment is read as if there were none.
-        synced = log.chain == indexed.last_checksum;
-        if (synced) if (try log.resumeIndex(io, segment.*, indexed)) |taken| {
-            var resumed = taken;
-            var writer = file.writer(io, log.write_buf);
-            writer.pos = segment.bytes.raw();
+        if (try log.resumeSealed(io, segment, indexed, file, &synced)) |active| {
             transferred = true;
-            return .{
-                .file = .init(file),
-                .writer = writer,
-                .index_file = resumed.file.move(),
-                .index_writer = resumed.writer,
-                .preallocated = segment.bytes,
-                .builder = resumed.builder,
-                .found_synced = true,
-            };
-        };
-        // It cannot be carried on, as one with another interval cannot, and
-        // still nothing may be cut. Looked at before the index that says so is
-        // written over, for an open that is refused to be refused again.
-        if (synced) try (try log.scanSegment(io, segment.*, .newest, null)).uncut();
+            return active;
+        }
     };
 
     // Written over, an index of other records would be out of sight and still
@@ -3502,6 +3468,52 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
         .builder = builder,
         .found_synced = synced,
     };
+}
+
+/// `resumeActive` by the index a clean close left, or null when the segment is
+/// to be read; the file is the active segment's once it has returned one.
+///
+/// A close seals the active segment's index with the exact length it
+/// describes, and an index that describes this file at this length was
+/// built from these bytes: the offsets are right, and the last record it
+/// names ends the file. One that says those bytes were synced says too that
+/// no power cut has taken any, which is what a scan would go and find out.
+/// So a clean restart takes it and the scan is skipped altogether, and one
+/// that does not say it, as `.never` leaves it, is not looked at. `synced` is
+/// whether the index is of these records.
+fn resumeSealed(log: *Self, io: Io, segment: *Segment, indexed: Indexed, file: Io.File, synced: *bool) OpenError!?Active {
+    // The header line and the chain still have to be read, but that is
+    // one line and not the segment.
+    const head = try log.readSegmentHeader(io, segment.*);
+    segment.header_bytes = head.header_bytes;
+    segment.last_seq = indexed.last_seq;
+    segment.times = indexed.times;
+    // What was synced and does not read back is damage, not a record cut
+    // short: the open is refused, and no scan gets to drop it.
+    log.chain = try log.lastChecksum(io, segment.*, head.root);
+    // One of other records as many and as long is a cache a power cut
+    // brought back, and the segment is read as if there were none.
+    synced.* = log.chain == indexed.last_checksum;
+    if (!synced.*) return null;
+    if (try log.resumeIndex(io, segment.*, indexed)) |taken| {
+        var resumed = taken;
+        var writer = file.writer(io, log.write_buf);
+        writer.pos = segment.bytes.raw();
+        return .{
+            .file = .init(file),
+            .writer = writer,
+            .index_file = resumed.file.move(),
+            .index_writer = resumed.writer,
+            .preallocated = segment.bytes,
+            .builder = resumed.builder,
+            .found_synced = true,
+        };
+    }
+    // It cannot be carried on, as one with another interval cannot, and
+    // still nothing may be cut. Looked at before the index that says so is
+    // written over, for an open that is refused to be refused again.
+    try (try log.scanSegment(io, segment.*, .newest, null)).uncut();
+    return null;
 }
 
 /// The first line of a segment, which says what format its records are in and

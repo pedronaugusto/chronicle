@@ -163,7 +163,7 @@ pub const Operation = struct {
     /// is a stream index (`readsNoStreamIndex`), except by the compaction
     /// `.empty` makes after the crash.
     pub fn class(s: *const Operation, path: []const u8, bytes: []const u8) !?u64 {
-        const name = std.fs.path.basenamePosix(path);
+        const name = Io.Dir.path.basenamePosix(path);
         if (std.mem.startsWith(u8, name, Log.temp_prefix)) return 0;
         if (std.mem.endsWith(u8, name, Log.stream_index_extension)) return if (s.kind == .empty) null else 0;
         if (!std.mem.endsWith(u8, name, Log.index_extension)) return null;

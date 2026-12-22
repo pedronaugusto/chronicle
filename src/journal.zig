@@ -1104,7 +1104,7 @@ pub fn Journal(comptime Event: type) type {
                 // The id is a slice of the record's bytes, and the copy's of
                 // the copy's, where it sits at the same place.
                 if (record.stream) |in| {
-                    const from = in.id.ptr - record.bytes.ptr;
+                    const from = @intFromPtr(in.id.ptr) - @intFromPtr(record.bytes.ptr); // safe: the id is a slice of these bytes
                     copy.stream = .{ .id = copy.bytes[from..][0..in.id.len], .version = in.version };
                 }
                 // What a codec or a `migrate` hook made of the bytes is the
@@ -2946,15 +2946,13 @@ pub fn Journal(comptime Event: type) type {
             fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) OpenError!?HeldLine {
                 const gpa = walk.journal.gpa;
                 const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
-                if (parseHeader({}, bytes)) |header| {
-                    if (header.in_stream) |in| {
-                        if (header.seq == place.seq and in.version == place.version and
-                            std.mem.eql(u8, bytes[in.id.from..in.id.to], walk.streamId())) return .{ .bytes = bytes, .header = header };
-                    }
-                } else |_| {
-                    // Part of a line, or a damaged one: which of the two is
-                    // told by looking the record up again.
-                }
+                // Part of a line, or a damaged one, has no header: which of
+                // the two is told by looking the record up again.
+                const parsed = parseHeader({}, bytes) catch null;
+                if (parsed) |header| if (header.in_stream) |in| {
+                    if (header.seq == place.seq and in.version == place.version and
+                        std.mem.eql(u8, bytes[in.id.from..in.id.to], walk.streamId())) return .{ .bytes = bytes, .header = header };
+                };
                 gpa.free(bytes);
                 return null;
             }
