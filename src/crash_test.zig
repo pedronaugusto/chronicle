@@ -65,16 +65,24 @@ const Kind = enum {
     /// Two segments under `.never`, then a truncation inside the second under
     /// `.always`, and one record more.
     cut_back,
+    /// Three records under `.always`, a close, then a truncation after the
+    /// first, and one record as long as the two it cut: the index the close
+    /// sealed names the segment's length after it. A reader opens it before
+    /// any writer has. Under `.never` no open would take that index, and the
+    /// sync of the segment's name would make its removal durable.
+    same_length,
 
-    /// Up to which record is appended under each policy, one open each.
-    const Phase = struct { sync: chronicle.Sync, through: u64 };
+    /// Up to which record is appended under each policy, one open each, first
+    /// cutting after `cut`.
+    const Phase = struct { sync: chronicle.Sync, cut: ?u64 = null, through: u64 };
 
     fn phases(kind: Kind) ?[]const Phase {
         return switch (kind) {
             .renamed => &.{ .{ .sync = .always, .through = 3 }, .{ .sync = .never, .through = 4 }, .{ .sync = .always, .through = 5 } },
             .policies, .policies_unindexed => &.{ .{ .sync = .always, .through = 1 }, .{ .sync = .never, .through = 3 }, .{ .sync = .always, .through = 4 }, .{ .sync = .never, .through = 5 }, .{ .sync = .always, .through = 6 } },
             .one_each => &.{ .{ .sync = .always, .through = 1 }, .{ .sync = .always, .through = 2 }, .{ .sync = .always, .through = 3 }, .{ .sync = .always, .through = 4 }, .{ .sync = .always, .through = 5 } },
-            .cut_back => &.{ .{ .sync = .never, .through = 4 }, .{ .sync = .always, .through = 4 } },
+            .cut_back => &.{ .{ .sync = .never, .through = 4 }, .{ .sync = .always, .cut = 3, .through = 4 } },
+            .same_length => &.{ .{ .sync = .always, .through = 3 }, .{ .sync = .always, .cut = 1, .through = 2 } },
             else => null,
         };
     }
@@ -118,8 +126,18 @@ fn long(seq: u64) Event {
     return .{ .created = .{ .id = @intCast(seq), .name = name } };
 }
 
+/// The longest names `.same_length` tries, one of each letter
+/// (`Operation.of`).
+const longest_names: [26][128]u8 = letters: {
+    var all: [26][128]u8 = undefined;
+    for (&all, 0..) |*name, i| name.* = @splat('a' + i);
+    break :letters all;
+};
+
 pub const Operation = struct {
     kind: Kind,
+    /// The name in `.same_length`'s last record, from `of`.
+    name: []const u8 = "",
     h: ?*Seam = null,
     /// What a run allocates, over the simulation's allocator, made in
     /// `setUp`: a crash abandons its tasks with their defers unrun, so what
@@ -152,6 +170,33 @@ pub const Operation = struct {
         return if (try believed(bytes)) null else 0;
     }
 
+    /// The operation of `kind`. The record `.same_length` appends has a name
+    /// that leaves the segment as long as before the cut. It is found by
+    /// trying: a record's checksums are decimal, so a name one byte longer may
+    /// make the record as long as it was, or two bytes longer, and no name of
+    /// one letter need fit.
+    fn of(kind: Kind) !Operation {
+        if (kind != .same_length) return .{ .kind = kind };
+        for (&longest_names) |*longest| for (1..longest.len + 1) |bytes| {
+            const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+            defer sim.deinit();
+            var tried: Operation = .{ .kind = kind, .name = longest[0..bytes] };
+            try tried.setUp(sim);
+            defer tried.tearDown();
+            switch (sim.run(Operation.run, .{ &tried, sim.io() })) {
+                .finished => return .{ .kind = kind, .name = tried.name },
+                .failed => |err| if (err != error.LengthsDiffer) return err,
+                else => return error.LengthNotTried,
+            }
+        };
+        return error.NoNameFits;
+    }
+
+    /// The length of the one segment `.same_length` has.
+    fn segmentLength(io: Io) !u64 {
+        return (try Io.Dir.cwd().statFile(io, "log/00000000000000000001.log", .{})).size;
+    }
+
     pub fn setUp(s: *Operation, sim: *shakedown.Sim) !void {
         s.h = try Seam.create(sim.allocator(), sim.io(), .{ .trace = .off });
         s.arena = .init(sim.allocator());
@@ -164,7 +209,9 @@ pub const Operation = struct {
     /// unsynced is durable once an append under `.always` has returned.
     fn runPhases(s: *Operation, io: Io, phases: []const Kind.Phase) !void {
         var next: u64 = 1;
+        var length: u64 = 0;
         for (phases) |phase| {
+            if (s.kind == .same_length and phase.cut != null) length = try segmentLength(io);
             if (s.kind == .policies_unindexed) for ([_][]const u8{ "log/00000000000000000001.idx", "log/00000000000000000003.idx", "log/00000000000000000005.idx" }) |name| {
                 Io.Dir.cwd().deleteFile(io, name) catch |err| switch (err) {
                     error.FileNotFound => {},
@@ -177,19 +224,24 @@ pub const Operation = struct {
             if (phase.sync == .never) s.unsynced = true;
             const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
             defer journal.deinit(io);
-            if (s.kind == .cut_back and phase.sync == .always) {
-                try journal.truncateAfter(io, Seq.fromRaw(3));
+            if (phase.cut) |last| {
+                // Cut short, it may have dropped what it was asked to.
+                s.acknowledged = @min(s.acknowledged, last);
+                try journal.truncateAfter(io, Seq.fromRaw(last));
                 s.unsynced = false;
-                s.acknowledged = 3;
-                next = 4;
+                s.acknowledged = last;
+                next = last + 1;
             }
             while (next <= phase.through) : (next += 1) {
-                _ = try journal.append(io, .fromRaw(@intCast(next)), event(next));
+                const written = if (s.kind == .same_length and phase.cut != null) Event{ .created = .{ .id = @intCast(next), .name = s.name } } else event(next);
+                _ = try journal.append(io, .fromRaw(@intCast(next)), written);
                 if (phase.sync != .always) continue;
                 s.unsynced = false;
                 s.acknowledged = next;
             }
         }
+        // What the sweep is for: with another length it would try nothing.
+        if (s.kind == .same_length and try segmentLength(io) != length) return error.LengthsDiffer;
         s.finished = true;
     }
 
@@ -248,7 +300,7 @@ pub const Operation = struct {
         }
         switch (s.kind) {
             .appends, .group, .atomic, .deferred, .on_segment => {},
-            .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back => unreachable, // unreachable: returned above
+            .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back, .same_length => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
@@ -266,6 +318,8 @@ pub const Operation = struct {
     }
 
     fn recoverOn(s: *Operation, h: *Seam, gpa: std.mem.Allocator) !void {
+        // What was acknowledged is there for a reader, before any repair.
+        if (s.kind == .same_length and s.acknowledged != 0) try s.checkOn(h, gpa);
         const journal = Journal.open(gpa, h.io(), "log", options()) catch |err| return if (s.unsynced) {} else err;
         journal.deinit(h.io());
     }
@@ -389,7 +443,7 @@ fn everyCrash(kind: Kind) !void {
 /// The crash points of `shard` alone: a long operation's sweep runs as
 /// several tests, each well inside the runner's watchdog.
 fn everyCrashIn(kind: Kind, shard: shakedown.EveryCrashOptions.Shard) !void {
-    var ctx: Operation = .{ .kind = kind };
+    var ctx: Operation = try .of(kind);
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
     const result = shakedown.everyCrash(testing.allocator, &ctx, .{
@@ -503,7 +557,7 @@ test "a journal with no streams reads no stream index" {
         // seam, whose raw calls would then be the system's.
         const sim = try shakedown.Sim.init(gpa, .{ .fs = .{ .names = names }, .fault_part = .{ .trace = .all }, .watchdog = null });
         defer sim.deinit();
-        var ctx: Operation = .{ .kind = kind };
+        var ctx: Operation = try .of(kind);
         try ctx.setUp(sim);
         defer ctx.tearDown();
         const outcome = sim.run(All.run, .{ sim.io(), &ctx, gpa });
@@ -518,8 +572,11 @@ test "a journal with no streams reads no stream index" {
                 else => {},
             }
         }
-        // Every run but the shortest fills a segment, whose stream index is written.
-        if (kind != .cursor) try testing.expect(made > 0);
+        // A segment's stream index is written when it fills; two runs fill none.
+        expect.equal(kind != .cursor and kind != .same_length, made > 0) catch |err| {
+            std.debug.print("{t}: {d} stream indexes written\n", .{ kind, made });
+            return err;
+        };
     }
 }
 
@@ -545,6 +602,10 @@ test "every crash: records under .always, .never and .always in turn, with no in
 
 test "every crash: a truncation under .always of records written under .never" {
     try everyCrash(.cut_back);
+}
+
+test "every crash: a truncation, then a record as long as those it cut, read before a writer opens" {
+    try everyCrash(.same_length);
 }
 
 test "every crash: one record in each open" {
