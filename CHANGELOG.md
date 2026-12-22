@@ -13,7 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit was not durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, those of `.on_segment` and `.never`, and the first appended after an open. 0.11 reads a journal that has them.
+- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit, or the name of its segment, was not known to be durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, most of those of `.on_segment` and `.never`, and usually the first appended after an open. 0.11 reads a journal that has them. A segment where every record has one, as `.never` leaves it, is synced once before the first record another policy makes durable in it.
 
 ### Changed
 

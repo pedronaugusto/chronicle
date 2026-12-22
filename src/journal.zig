@@ -891,11 +891,20 @@ pub fn Journal(comptime Event: type) type {
             roomForKeys(s, &room);
             // Built before the write: a record the journal could not hold is a
             // record that must not reach the disk either.
-            const unsynced_before = !s.log.isDurable(s.seq);
-            const proof: ?Seq = if (unsynced_before) null else next;
-            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place, unsynced_before);
+            const unsynced = s.log.unsyncedBefore();
+            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place, unsynced);
             var held = false;
             defer if (!held) built.release();
+            const admitted = admitted: {
+                errdefer s.write_failed = true;
+                break :admitted try s.log.admit(io, built.bytes.len, unsynced, durability == .now);
+            };
+            if (admitted.unsynced != unsynced) {
+                const again = try self.encode(s, next, at, s.log.chainTip(), event, null, place, admitted.unsynced);
+                built.release();
+                built = again;
+            }
+            const proof: ?Seq = if (admitted.unsynced) null else next;
 
             // Reserve before writing: after the bytes are durable nothing may
             // fail, or the disk would hold a record memory does not.
@@ -904,9 +913,9 @@ pub fn Journal(comptime Event: type) type {
             {
                 errdefer s.write_failed = true;
                 switch (durability) {
-                    .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum, proof),
+                    .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation),
                     .deferred => {
-                        try s.log.stageLine(io, built.bytes, built.at, built.checksum, proof, .may_rotate);
+                        try s.log.stageLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation);
                         try s.log.commitDeferred();
                     },
                 }
@@ -982,7 +991,7 @@ pub fn Journal(comptime Event: type) type {
             roomForKeys(s, &room);
             // Of the records before the batch; one of a group has the ones
             // before it in the batch too, which its own sync has yet to cover.
-            const unsynced_before = !s.log.isDurable(before);
+            var unsynced_before = s.log.unsyncedBefore();
             var link = s.log.chainTip();
             const staged_from = s.log.mark();
             for (entries, 0..) |entry, i| {
@@ -993,14 +1002,28 @@ pub fn Journal(comptime Event: type) type {
                     s.unstage(io, staged_from);
                     return err;
                 };
-                link = item.checksum;
                 // A batch is never split across segments: only its first
-                // record may start a new one.
-                const rotation: Log.Rotation = if (batch != null and i != 0) .stay else .may_rotate;
+                // record may start a new one, and all of them say what it does.
+                const admitted: Log.Admitted = if (batch != null and i != 0) .{ .rotation = .stay, .unsynced = unsynced } else admitted: {
+                    errdefer {
+                        item.release();
+                        s.write_failed = true;
+                    }
+                    break :admitted try s.log.admit(io, item.bytes.len, unsynced, i == 0);
+                };
+                if (admitted.unsynced != unsynced) {
+                    item.release();
+                    item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, admitted.unsynced) catch |err| {
+                        s.unstage(io, staged_from);
+                        return err;
+                    };
+                }
+                if (i == 0) unsynced_before = admitted.unsynced;
+                link = item.checksum;
                 {
                     errdefer s.write_failed = true;
-                    const proof: ?Seq = if (unsynced) null else if (batch) |b| b.first else numbered;
-                    s.log.stageLine(io, item.bytes, item.at, item.checksum, proof, rotation) catch |err| {
+                    const proof: ?Seq = if (admitted.unsynced) null else if (batch) |b| b.first else numbered;
+                    s.log.stageLine(io, item.bytes, item.at, item.checksum, proof, admitted.rotation) catch |err| {
                         item.release();
                         return err;
                     };

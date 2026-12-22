@@ -197,7 +197,8 @@ pub const Sync = enum {
     ///
     /// Opened later under another policy, the journal finds what was never
     /// synced from what its records say, and the first commit syncs it. Records
-    /// written by 0.11 say nothing, and are taken for durable.
+    /// written by 0.11 say nothing, and are taken for durable, the name of a
+    /// segment they begin with them.
     never,
 };
 
@@ -747,9 +748,10 @@ fn load(log: *Self, io: Io) OpenError!void {
     // Under `Options.sync = .never` nothing asks, until a cursor or a snapshot
     // does and all of it is synced.
     log.durable = if (log.options.sync == .never or log.active == null) log.baseSeq() else try log.provenDurable(io);
-    // A record past the segment's first was written after a sync of the first,
-    // and of its name.
-    if (values.below(behind(log.segments.items[log.segments.items.len - 1].base_seq), log.durable)) log.name_unsynced = false;
+    // A commit without `u` in the newest segment says its name is durable too.
+    if (log.active) |active| if (active.builder.proof != null) {
+        log.name_unsynced = false;
+    };
 }
 
 /// The newest record the files say was durable: the one before the newest
@@ -1088,7 +1090,8 @@ const IndexHeader = struct {
     /// Bytes of segment between entries. A `u32` on the disk.
     interval: Bytes,
     /// The first record of the newest commit in the segment without `u`:
-    /// everything before it was durable as it was written. Null when every
+    /// everything before it, and the segment's name, was durable as it was
+    /// written. Null when every
     /// commit has one, or the segment holds none but stubs.
     proof: ?Seq,
     /// The checksum of the segment's last record, its root when it has none:
@@ -2776,8 +2779,8 @@ fn assertValid(log: *const Self) void {
 /// Returns only once the bytes are in the file and — unless `Options.sync`
 /// says otherwise — on the disk. It is `stageLine` and `commit`, which is what
 /// a batch does once around many records rather than once around each.
-pub fn appendLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, proof: ?Seq) Self.StageError!void {
-    try log.stageLine(io, bytes, at, checksum, proof, .may_rotate);
+pub fn appendLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, proof: ?Seq, rotation: Rotation) Self.StageError!void {
+    try log.stageLine(io, bytes, at, checksum, proof, rotation);
     try log.commit(io);
 }
 
@@ -2802,12 +2805,6 @@ pub fn chainTip(log: *const Self) u32 {
 /// limits that takes it: a record of an atomic batch after the first, since
 /// a batch is never split across segments, which is what lets an open find a
 /// torn one in the active segment alone.
-/// Start a segment at the next record staged that may start one, however
-/// little the active segment holds: its field indexes' memory is full.
-pub fn requestRotation(log: *Self) void {
-    log.rotate_requested = true;
-}
-
 ///
 /// `proof` is the first record of its commit when it has no `u`, null when it
 /// has one.
@@ -2818,11 +2815,8 @@ pub fn stageLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32,
     var segment = &log.segments.items[log.segments.items.len - 1];
 
     const needed: Bytes = .fromRaw(bytes.len + 1);
-    const over_bytes = values.below(log.options.max_segment_bytes, values.plus(segment.bytes, needed));
-    const over_records = if (log.options.max_segment_records) |limit| !values.below(segment.count(), limit) else false;
-    // An empty segment cannot be sealed: a request to start another waits for its first record.
     if (segment.count() == values.no_records) log.rotate_requested = false;
-    if (rotation == .may_rotate and segment.count() != values.no_records and (over_bytes or over_records or log.rotate_requested)) {
+    if (rotation == .rotate or (rotation == .may_rotate and log.startsSegment(bytes.len))) {
         // The rotation seals the segment being left, so the records staged
         // into it are durable before the new one is named. The chain carries
         // across it: a rotation is not a break in the records.
@@ -2855,8 +2849,56 @@ pub fn stageLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32,
     log.assertValid();
 }
 
-/// Whether `stageLine` may seal the active segment and start another first.
-pub const Rotation = enum { may_rotate, stay };
+/// Whether `stageLine` seals the active segment and starts another first:
+/// where the record would not fit, always, or never.
+pub const Rotation = enum { may_rotate, rotate, stay };
+
+/// Start a segment at the next record staged that may start one, however
+/// little the active segment holds: its field indexes' memory is full.
+pub fn requestRotation(log: *Self) void {
+    log.rotate_requested = true;
+}
+
+/// Whether a record of `line_bytes`, its newline not counted, is one the
+/// active segment has no room for. An empty segment cannot be sealed: a
+/// request to start another waits for its first record.
+fn startsSegment(log: *const Self, line_bytes: usize) bool {
+    const segment = log.segments.items[log.segments.items.len - 1];
+    if (segment.count() == values.no_records) return false;
+    if (log.rotate_requested) return true;
+    if (log.options.max_segment_records) |limit| if (!values.below(segment.count(), limit)) return true;
+    return values.below(log.options.max_segment_bytes, values.plus(segment.bytes, .fromRaw(line_bytes + 1)));
+}
+
+/// Whether the next commit has to say `u`: a record before it, or the name of
+/// the segment it goes into, is not known to be durable.
+pub fn unsyncedBefore(log: *const Self) bool {
+    return log.name_unsynced or !log.isDurable(log.lastSeq());
+}
+
+/// Where the next record goes, and whether it says `u` there.
+pub const Admitted = struct { rotation: Rotation, unsynced: bool };
+
+/// Decide both for a record of `line_bytes` that would say `u` if `unsynced`,
+/// before it is staged: one that starts a segment comes after the rotation's
+/// syncs, or under `Options.sync = .never` after none, its own segment's name
+/// included. The caller builds the record again where the answer differs, and
+/// stages it as told: a line's length changes with what it says.
+///
+/// `sync_first` is for a record on its own or the first of its batch, one that
+/// is to be durable: into a segment where every commit says `u`, or that has
+/// none, it goes after a sync of what is before it, so that it does not. The
+/// segment then says so for good, and later opens need not ask again. Nothing
+/// staged may be waiting.
+pub fn admit(log: *Self, io: Io, line_bytes: usize, unsynced: bool, sync_first: bool) Self.AppendError!Admitted {
+    if (log.active == null) return error.ReadOnly;
+    if (log.startsSegment(line_bytes)) return .{ .rotation = .rotate, .unsynced = log.options.sync == .never };
+    if (!unsynced or !sync_first or log.options.sync == .never or log.active.?.builder.proof != null) {
+        return .{ .rotation = .stay, .unsynced = unsynced };
+    }
+    try log.syncRecords(io, .all, .full);
+    return .{ .rotation = .may_rotate, .unsynced = false };
+}
 
 /// Put everything `stageLine` has written into the file, and — under
 /// `Options.sync = .always` — on the disk.

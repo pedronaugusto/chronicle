@@ -3220,9 +3220,9 @@ test "a missing index is rebuilt and a stale one is not trusted" {
     // The timestamps rise, which is the bit that lets a lookup by time
     // bisect rather than read every entry.
     try expect.equal(@as(u32, 1), std.mem.readInt(u32, rebuilt[52..56], .little));
-    // Written under `.never`: the first record of the segment after it was
-    // the last that came after nothing unsynced, so this one's first.
-    try expect.equal(@as(u64, 1), std.mem.readInt(u64, rebuilt[56..64], .little));
+    // Written under `.never`, where every record says that something before
+    // it, or its segment's name, was not durable.
+    try expect.equal(@as(u64, 0), std.mem.readInt(u64, rebuilt[56..64], .little));
     try expect.equal(try lastSum(try ws.read(try ws.segment(1))), std.mem.readInt(u32, rebuilt[64..68], .little));
     // The spare bytes are zero, and the last two words are the checksums of
     // the header and of the entries.
@@ -8981,9 +8981,9 @@ test "a record says when a record before its commit was not durable yet" {
         defer journal.deinit(io);
         for (1..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
         try testing.expectEqualStrings(".uu", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
-        // The first of a segment is built before the rotation that syncs
-        // what is before it, and says the less it knew.
-        try testing.expectEqualStrings("uu", try unsyncedMarks(try ws.read(try ws.segment(4)), &marks));
+        // The first of a segment comes after the rotation that syncs what is
+        // before it.
+        try testing.expectEqualStrings(".u", try unsyncedMarks(try ws.read(try ws.segment(4)), &marks));
     }
     {
         // What another process left may be in the file and nowhere else.
@@ -9309,7 +9309,7 @@ test "an open takes for durable what is before the newest commit without u, wher
         try expectDurable(&ws, &.{1}, 1);
     }
     {
-        // Three segments under `.never`: the only one is the very first.
+        // Three segments under `.never`: there is none.
         var ws = try Workspace.init("never");
         defer ws.deinit();
         {
@@ -9384,46 +9384,65 @@ test "an index of other records as many and as long is not believed" {
         try ws.write(try ws.index(1), index);
 
         try expect.equal(Seq.fromRaw(0), try durableAt(io, &ws));
-        try expect.equal(@as(u64, 1), std.mem.readInt(u64, (try ws.read(try ws.index(1)))[56..64], .little));
+        try expect.equal(@as(u64, 0), std.mem.readInt(u64, (try ws.read(try ws.index(1)))[56..64], .little));
     }
 }
 
-test "an open under .always syncs nothing but its records, or its segment's name once besides" {
+/// One record appended in an open of its own under `.always`: how many syncs
+/// it took, and how many of them were of the directory.
+fn appendAlone(hooked: *Seam, ws: *Workspace, id: u32) ![2]u32 {
+    const io = hooked.io();
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    const before = [2]u32{ hooked.syncs(), hooked.count(.sync_dir) };
+    _ = try journal.append(io, .fromRaw(id), created(id, "n"));
+    return .{ hooked.syncs() - before[0], hooked.count(.sync_dir) - before[1] };
+}
+
+test "one append in each open costs one sync, and one of what is before it once in a segment that proves nothing" {
+    const Before = enum { nothing, never, header };
+    for ([_]Before{ .nothing, .never, .header }) |before| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const hooked = try Seam.create(testing.allocator, testing.io, .{});
+        defer hooked.destroy();
+        const io = hooked.io();
+        if (before != .nothing) {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = if (before == .never) .never else .always });
+            defer journal.deinit(io);
+            for (1..3) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "n"));
+            if (before == .header) try journal.compact(io, Seq.fromRaw(2));
+        }
+        for (3..8) |id| {
+            // The segment and its name, before the first record goes in.
+            const first = before != .nothing and id == 3;
+            const cost = try appendAlone(hooked, &ws, @intCast(id));
+            try expect.equal(@as(u32, if (first) 3 else 1), cost[0]);
+            try expect.equal(@as(u32, if (first) 1 else 0), cost[1]);
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        _ = try journal.verify(io);
+    }
+}
+
+test "the first record of a segment says whether the segment's name is durable" {
     const io = testing.io;
-    var ws = try Workspace.init("log");
-    defer ws.deinit();
-    const hooked = try Seam.create(testing.allocator, io, .{});
-    defer hooked.destroy();
-    // How many records each open appends, and whether its first has the
-    // directory synced: until a record past the segment's first carries no
-    // `u`, nothing says that the segment's name is durable. An open's first
-    // record always carries one, so one record an open never says it.
-    const Step = struct { compact: bool = false, records: u64, directory: u32 };
-    var next: u64 = 1;
-    for ([_]Step{
-        .{ .records = 1, .directory = 0 },
-        .{ .records = 1, .directory = 1 },
-        .{ .records = 2, .directory = 1 },
-        .{ .records = 1, .directory = 0 },
-        .{ .records = 1, .directory = 0 },
-        .{ .records = 1, .directory = 1, .compact = true },
-    }) |step| {
-        if (step.compact) {
-            const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
-            defer journal.deinit(hooked.io());
-            try journal.compact(hooked.io(), try journal.lastSeq(hooked.io()));
-        }
-        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
-        defer journal.deinit(hooked.io());
-        for (0..step.records) |i| {
-            const directory: u32 = if (i == 0) step.directory else 0;
-            const syncs = hooked.syncs();
-            const directories = hooked.count(.sync_dir);
-            _ = try journal.append(hooked.io(), .fromRaw(@intCast(next)), created(@intCast(next), "n"));
-            next += 1;
-            try expect.equal(directories + directory, hooked.count(.sync_dir));
-            try expect.equal(syncs + 1 + directory, hooked.syncs());
-        }
+    var marks: [8]u8 = undefined;
+    for ([_]chronicle.Sync{ .never, .always }, [_][]const u8{ "u", "." }) |sync, first| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        var options = small(2, 1024);
+        options.sync = sync;
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        for (1..3) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "n"));
+        const reader = try journal.tailer(io, "reports");
+        defer reader.deinit();
+        // Every record is durable, and the name of the segment they are in.
+        try reader.commit(io, .fromRaw(2));
+        _ = try journal.append(io, .fromRaw(3), created(3, "n"));
+        try testing.expectEqualStrings(first, try unsyncedMarks(try ws.read(try ws.segment(3)), &marks));
     }
 }
 

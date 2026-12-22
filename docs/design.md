@@ -129,15 +129,18 @@ whole records after it. An open has to tell that from damage to records that wer
 synced, and the records say which it is.
 
 **A record says when what is before it was not durable.** It carries `"u":1`, inside
-its checksum, when some record before its commit was not known to be durable as it was
-written; its commit is the record itself, or its atomic batch. A record without `u`
-says that everything before its commit is durable. So:
+its checksum, when some record before its commit, or the name of the segment it is in, was
+not known to be durable as it was written; its commit is the record itself, or its atomic
+batch. A record without `u` says that everything before its commit is durable. So:
 
 - A record appended on its own under `.always`, and an atomic batch after a synced
   record, carry nothing.
 - The records of a `.group` batch after its first, the records after an
-  `appendDeferred`, and those of `.on_segment` and `.never` after the first unsynced one
-  carry it.
+  `appendDeferred`, those of `.on_segment` after the first of a segment, and nearly all of
+  `.never` carry it.
+- The first record of a segment comes after the rotation, which syncs what is before it
+  and the new name, or under `.never` neither. So whether a record starts a segment is
+  settled before what it says (`Log.admit`), and once: `u` changes how long its line is.
 - A record written before `u` existed has none and is read the same way: a hole
   before it is damage.
 - A stub has none: the rewrite that makes one syncs the segment.
@@ -151,15 +154,23 @@ everything before its commit is durable, under whatever policy it was written, s
 starts there. What comes after may be what a process that has ended never synced; the
 first commit syncs it, sealed segments included. That newest record can be in an older
 segment only when the newest holds nothing but its header, or nothing but records with
-`u`. So a journal under `.always` syncs nothing for it but, while its newest segment has
-no such record past its first, that segment's name.
+`u`. Into such a segment the first record that is to be durable goes after a sync of what
+is before it, under every policy but `.never`, and carries none: one sync in the segment's
+life, where each later open would have to ask again.
 
-The first record an open appends carries `u`, since nothing says whether the one before
-it was synced. A stub says nothing: its record's `u` went with its event.
+In any other segment the first record an open appends carries `u`, since nothing says
+whether the one before it was synced, and costs no sync but its own. A stub says nothing:
+its record's `u` went with its event.
 
-Not covered, since the files cannot say it: records written by 0.11, which carry no `u`
-whatever was before them; a journal copied by another program and not synced; and a sync
-that failed in a process that ended without `reconcile`. Each is taken for durable.
+Not covered, since the files cannot say it, and each taken for durable:
+
+- Records written by 0.11, which carry no `u` whatever was before them, and the name of a
+  segment 0.11 began.
+- A journal copied by another program and not synced.
+- A sync that failed in a process that ended without `reconcile`.
+- The name of a segment after a sync of the directory failed. A file's bytes can be written
+  again; a name cannot. After such a failure the journal cannot prove that a segment's name
+  reached the disk, even when a later sync succeeds.
 
 **One rule for what is dropped.** Only a writer's open under `.drop`, only in the
 newest segment, and only once:

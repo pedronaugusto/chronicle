@@ -100,7 +100,8 @@ power cut a `.never` journal may not open; `.on_segment` is the cheap policy who
 always does. A `.never` journal opened later under another policy has what was never synced
 made durable by its first commit. That is read from the records, so it does not hold for
 those written by 0.11, nor for a journal copied by another program without a sync:
-`backup` makes a copy that is durable.
+`backup` makes a copy that is durable. After a sync of the directory fails, the journal
+cannot prove that a segment's name reached the disk, even when a later sync succeeds.
 
 Durable writes are [airlock](https://github.com/pedronaugusto/airlock)'s: `fcntl(F_FULLFSYNC)`
 on macOS, `fsync` on Linux and `NtFlushBuffersFile` on Windows, with the data-only sync
