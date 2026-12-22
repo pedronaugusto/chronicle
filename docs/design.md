@@ -143,8 +143,10 @@ says that everything before its commit is durable. So:
 - A stub has none: the rewrite that makes one syncs the segment.
 
 The log decides it from the newest record known to be durable (`Log.durable`). A sync
-moves that forward; an open starts it at what the records at the tail prove, never at
-the last record, since the file may hold records no sync covered.
+moves that forward. An open starts it at the last record of the last sealed segment,
+since the newest may hold records that a process which has ended never synced, so the
+first record appended after an open carries `u` where there are records before it in its
+segment, and the sync that covers it covers them.
 
 **One rule for what is dropped.** Only a writer's open under `.drop`, only in the
 newest segment, and only once:

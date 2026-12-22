@@ -6,14 +6,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- A journal whose last `compact` kept nothing and was cut short under 0.11 or earlier, and which no version has opened since, is refused with `BrokenChain`: the empty segment it left has a root that links to nothing, as damage does. Open the journal once with 0.11 before upgrading, which finishes that compaction and loses nothing.
+- A newest segment of 96 bytes or more with no header line in it is `UnsupportedFormat`, all zeros or not, a journal's only segment too: its header was synced before anything followed it. After a power cut a `.never` journal can meet this.
+
+### Added
+
+- A record carries `"u":1`, before `"c"` and inside its checksum, when a record before its commit was not durable as it was written: the records of a `.group` batch after its first, those after an `appendDeferred`, those of `.on_segment` and `.never`, and the first appended after an open. 0.10 and 0.11 read a journal that has them.
+
 ### Fixed
 
-- An open removes older segments only when the files prove a compaction replaced them: the segment after them holds nothing but its header line, or is a rewrite that ends in the same record, checksum and all. Anything else where two segments meet is damage and is refused, `BrokenChain` for a root that does not link and `ChecksumMismatch` for a last record that does not match its checksum, with every file left as it was.
-- A new segment whose first line did not reach the disk, wholly or at all, is a rotation that did not happen, whether its file is empty, cut inside that line or all zeros: a writer's open drops it and goes on after the last record of the segment before it, a reader's open reads up to there, and `.on_truncated = .fail` answers `TruncatedRecord`, as for a journal's only segment. They were refused with `UnsupportedFormat` when an older segment existed.
+- An open drops an unfinished commit by one rule, whatever made it: the newest segment is cut at its first hole, a line with a zero byte in it however long, and an `.atomic` batch the cut falls inside goes whole. So a `.group` batch, deferred records and those of `.on_segment` open as the prefix that reached the disk. A hole that a later record says was synced is damage and is refused, as is a changed record anywhere but at the very end, with the files left as they were.
+- Nothing is removed because two segments do not link: a root that is not the checksum of the last record before it is `BrokenChain`, and the segment is named in a logged warning. An older segment is replaced only by a rewrite that ends in the same record, checksum and all.
+- A `compact` that keeps nothing goes on from the checksum of the last record, and syncs the segment it leaves before it names the new one. Cut short, it leaves a journal with its older segments still in it, each whole, and the next `compact` finishes it.
+- A new segment whose first line did not reach the disk, a file shorter than that line can be, is a rotation that did not happen: a writer's open drops it and goes on after the last record of the segment before it, a reader's open reads up to there, and `.on_truncated = .fail` answers `TruncatedRecord`.
+- A refused batch whose bytes had reached the file is taken back durably, and so is an unfinished line an open drops, so that a power cut cannot bring either back in place of the records written next.
 - A `compact`, `truncateAfter` or writer's `refresh` that stops part-way latches the journal as a failed append does: `status` says `persistence_failed`, appends answer `PersistenceFailed`, `dropSegmentsBefore`, `snapshot` and `backup` answer `WriteFailed`, and `reconcile` reads the files again and goes on. `finish` answers `WriteFailed` when there is no segment open to finish, where it reported success.
 - A `dropSegmentsBefore` that fails after removing a segment leaves the journal without that segment rather than looking for its file, and the removal is synced before another segment goes. One a failed `truncateAfter` or `compact` left unsynced is synced before `reconcile` lets the journal go on.
-- An `.atomic` batch a power cut left with a hole in it, whole records on both sides, is dropped whole by a writer's open as one cut short is, under the same `Options.on_truncated`. It was refused as damage. With a record after the batch it still is.
-- A log that ends inside an `.atomic` batch, at a line that reads as a record and does not match its checksum, opens without the batch, where the open panicked.
 - `compact` and `dropSegmentsBefore` that cannot write the `truncations` file leave the streams' truncation points as they were, in memory as in the file: the records are still read, and the next cut writes the points before it removes anything, so a stream's version never goes back.
 - A stream read (`readStream`) gives every record the stream held when it began and still holds, wherever a compaction since has put it: a record is taken for the read's own by its sequence number, its stream and its version, and one that has moved is looked up again. `next` after an error reads the same record again, and a record that is damaged is `error.CorruptRecord`, where it was passed over.
 - `copySince` copies any event the journal holds, as it is in memory: one whose codec or `migrate` hook made bytes that are not UTF-8, or a value larger than its line, is copied like any other, and only memory can run out. (It copied through strand's checked `core.cloneLeaky`, which holds plain bytes to be text.)

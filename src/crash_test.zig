@@ -36,8 +36,17 @@ const Kind = enum {
     appends,
     /// Three records in one group commit, then the rest one at a time.
     group,
+    /// One record, three in one atomic batch, then the rest one at a time.
+    atomic,
+    /// Three records published before they are durable, then the rest one at
+    /// a time.
+    deferred,
+    /// One record at a time, made durable by the rotations alone.
+    on_segment,
     /// Every record, then a compaction keeping those after the fourth.
     compact,
+    /// Every record, then a compaction keeping none.
+    empty,
     /// Every record, then a truncation after the third.
     truncate,
     /// Two records published before they are durable, then a named reader's
@@ -60,6 +69,13 @@ fn options() Journal.Options {
 
 fn event(seq: u64) Event {
     return .{ .created = .{ .id = @intCast(seq), .name = "n" } };
+}
+
+/// An event whose record is most of a sector, so that a commit of three has
+/// sectors to lose in its middle.
+fn long(seq: u64) Event {
+    const name = comptime &@as([300]u8, @splat('n'));
+    return .{ .created = .{ .id = @intCast(seq), .name = name } };
 }
 
 pub const Operation = struct {
@@ -90,7 +106,9 @@ pub const Operation = struct {
     pub fn run(s: *Operation, base: Io) !void {
         _ = base;
         const io = s.h.?.io();
-        const journal = try Journal.open(s.arena.allocator(), io, "log", options());
+        var opened = options();
+        if (s.kind == .on_segment) opened.sync = .on_segment;
+        const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
         defer journal.deinit(io);
         if (s.kind == .cursor) {
             for (1..3) |seq| _ = try journal.appendDeferred(io, .fromRaw(@intCast(seq)), event(seq));
@@ -103,21 +121,39 @@ pub const Operation = struct {
             return;
         }
         var next: u64 = 1;
-        if (s.kind == .group) {
-            var entries: [3]Journal.Entry = undefined;
-            for (&entries, 1..) |*entry, seq| entry.* = .{ .at = .fromRaw(@intCast(seq)), .event = event(seq) };
-            _ = try journal.appendAll(io, &entries, .group);
-            next = 4;
-            s.acknowledged = 3;
+        switch (s.kind) {
+            .group, .atomic => {
+                if (s.kind == .atomic) {
+                    _ = try journal.append(io, .fromRaw(1), event(1));
+                    s.acknowledged = 1;
+                    next = 2;
+                }
+                var entries: [3]Journal.Entry = undefined;
+                for (&entries, next..) |*entry, seq| entry.* = .{ .at = .fromRaw(@intCast(seq)), .event = long(seq) };
+                _ = try journal.appendAll(io, &entries, if (s.kind == .atomic) .atomic else .group);
+                next += 3;
+                s.acknowledged = next - 1;
+            },
+            .deferred => while (next < 4) : (next += 1) {
+                _ = try journal.appendDeferred(io, .fromRaw(@intCast(next)), long(next));
+            },
+            else => {},
         }
         while (next <= appended) : (next += 1) {
+            if (s.kind == .on_segment) {
+                _ = try journal.append(io, .fromRaw(@intCast(next)), long(next));
+                // The rotation every three records makes those before it durable.
+                if (next % 3 == 1) s.acknowledged = next - 1;
+                continue;
+            }
             _ = try journal.append(io, .fromRaw(@intCast(next)), event(next));
             s.acknowledged = next;
         }
         switch (s.kind) {
-            .appends, .group => {},
+            .appends, .group, .atomic, .deferred, .on_segment => {},
             .cursor => unreachable, // unreachable: returned above
             .compact => try journal.compact(io, Seq.fromRaw(4)),
+            .empty => try journal.compact(io, Seq.fromRaw(appended)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
         }
         s.finished = true;
@@ -151,6 +187,8 @@ pub const Operation = struct {
             } else if (last.compare(.fromRaw(@min(3, s.acknowledged))) == .lt) return error.AcknowledgedLost,
             else => if (last.compare(.fromRaw(s.acknowledged)) == .lt) return error.AcknowledgedLost,
         }
+        // An atomic batch is there whole or not at all.
+        if (s.kind == .atomic and (last.eql(.fromRaw(2)) or last.eql(.fromRaw(3)))) return error.BatchInPart;
         if (s.kind == .cursor) {
             // A cursor past the records left would step over the next ones.
             const reader = try journal.tailer(hooked, "reader");
@@ -170,6 +208,8 @@ pub const Operation = struct {
                 // and perhaps before; nothing else goes.
                 const first_ok = switch (s.kind) {
                     .compact => if (s.finished) seq.eql(.fromRaw(5)) else seq.eql(.fromRaw(1)) or seq.eql(.fromRaw(5)),
+                    // The oldest segments go first, each whole.
+                    .empty => !s.finished and (seq.eql(.fromRaw(1)) or seq.eql(.fromRaw(4)) or seq.eql(.fromRaw(7))),
                     else => seq.eql(.fromRaw(1)),
                 };
                 if (!first_ok) return error.HistoryLost;
@@ -180,7 +220,11 @@ pub const Operation = struct {
             expected = try seq.successor();
         }
         if (!last.eql(.fromRaw(0))) {
-            const e = expected orelse return error.RecordsMissing;
+            const e = expected orelse {
+                // The sequence goes on past records a compaction dropped.
+                if (s.kind == .empty and last.eql(.fromRaw(appended))) return;
+                return error.RecordsMissing;
+            };
             if (!e.eql(try last.successor())) return error.RecordsMissing;
         }
     }
@@ -223,6 +267,22 @@ test "every crash: a cursor committed over records not yet durable" {
 
 test "every crash: a group commit, then appends" {
     try everyCrash(.group);
+}
+
+test "every crash: an atomic batch over several sectors, then appends" {
+    try everyCrash(.atomic);
+}
+
+test "every crash: records published before they are durable, then appends" {
+    try everyCrash(.deferred);
+}
+
+test "every crash: records a rotation alone makes durable" {
+    try everyCrash(.on_segment);
+}
+
+test "every crash: a compaction that keeps nothing" {
+    try everyCrash(.empty);
 }
 
 // A compaction's sweep is the longest: about 3,500 crash states, half of

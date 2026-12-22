@@ -151,24 +151,23 @@ fn parseSegmentHeader(_: void, line: []const u8) error{UnsupportedFormat}!Segmen
     };
 }
 
-/// What `open` does with a final record the previous writer did not finish:
-/// a line with no newline, or -- after a power cut, which need not keep a
-/// file's pages in order -- a final line whose newline reached the disk and
-/// whose bytes did not all follow it: it holds the zeros of space never
-/// written, or reads as a record whose checksum does not match. An atomic
-/// batch is committed by one sync, so a line like that anywhere in the batch
-/// the log ends with is the batch not finished, though whole records follow it.
+/// What to do with a commit the previous writer did not finish, at the end of
+/// the newest segment: a line with no newline, a line with a hole in it (zeros
+/// where a page never reached the disk) and everything after it, or a last line
+/// that does not match its checksum. An atomic batch the cut falls inside goes
+/// whole.
+///
+/// A hole that a later record says was synced is damage, and so is any other
+/// change before the last line: both are refused under either option.
 pub const OnTruncated = enum {
     /// Leave the file exactly as found and refuse it: `error.TruncatedRecord`
-    /// for a line with no newline, and the error reading the record gives
-    /// for one that is not whole: `error.CorruptRecord` where what is missing
-    /// leaves no JSON object (zeros, usually), `error.ChecksumMismatch` where
-    /// it does.
+    /// for a line with no newline or an atomic batch without its end,
+    /// `error.CorruptRecord` for a hole and `error.ChecksumMismatch` for a last
+    /// line that is not the one written.
     fail,
-    /// Drop the unfinished bytes and shorten the segment to the last whole
-    /// record, so the next append is well formed. Only the final record of
-    /// the newest segment is ever dropped, or the final atomic batch, whole;
-    /// damage anywhere else is refused.
+    /// Drop what was not finished and shorten the segment to the last whole
+    /// commit before it, or the last whole record of a group, so the next
+    /// append is well formed. `status().dropped_bytes` counts it.
     /// A newest segment whose own first line was not finished holds no
     /// record, and goes whole.
     drop,
@@ -189,7 +188,10 @@ pub const Sync = enum {
     /// those, an appended record has reached the operating system only.
     on_segment,
     /// Never from an append, a seal or a close. The bytes reach the operating
-    /// system and it writes them back when it chooses.
+    /// system and it writes them back when it chooses. A process that dies
+    /// loses nothing by it; after a power cut the journal may not open, since
+    /// a sealed segment, or the first line of the newest, may not have reached
+    /// the disk. `.on_segment` is the cheap policy whose journal always opens.
     never,
 };
 
@@ -852,14 +854,9 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
         const later = log.segments.items[i + 1];
         const next_base = values.successor(earlier.last_seq) catch null;
         if (next_base != null and next_base.? == later.base_seq) {
-            // Compacting everything publishes an empty segment with a fresh
-            // root before unlinking the old prefix. A crash in between looks
-            // sequence-contiguous, but its root deliberately does not link to
-            // the former active segment. That empty marker supersedes every
-            // segment before it. A segment holding anything after its header
-            // is no marker: every compaction removes the prefix before a
-            // record goes into the new segment, so a root that does not link
-            // there is damage.
+            // A segment's root is the checksum of the last record before it,
+            // across a rotation and across a compaction that keeps nothing
+            // alike. One that is not is damage, and nothing goes because of it.
             if (later.count() == values.no_records) {
                 var measured_later = later;
                 measured_later.bytes = try log.fileLength(io, &segmentName(segment_extension, later.base_seq));
@@ -867,8 +864,7 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
                 // published, and an empty one there has lost its records.
                 if (i + 2 == log.segments.items.len) if (try log.unstarted(io, measured_later)) |written| {
                     // The name was created but its header was not published.
-                    // Treat the rotation or empty compaction as not having
-                    // happened; the preceding segment is still authoritative.
+                    // The rotation or the compaction did not happen.
                     if (log.options.access == .write) {
                         // Bytes of a line nobody finished, as `resumeActive`
                         // finds them in a journal's only segment.
@@ -883,15 +879,8 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
                 const earlier_head = try log.readSegmentHeader(io, earlier);
                 const previous = try log.lastChecksum(io, earlier, earlier_head.root);
                 if (later_head.root != previous) {
-                    const newest = i + 2 == log.segments.items.len;
-                    if (!newest or later_head.header_bytes != measured_later.bytes) return error.BrokenChain;
-                    if (log.options.access == .write) {
-                        for (log.segments.items[0 .. i + 1]) |segment| try log.pending.append(log.gpa, .{ .drop = segment.base_seq });
-                    }
-                    var remove = i + 1;
-                    while (remove != 0) : (remove -= 1) _ = log.segments.orderedRemove(0);
-                    i = 0;
-                    continue;
+                    std.log.warn("segment {s} does not link to the one before it", .{&segmentName(segment_extension, later.base_seq)});
+                    return error.BrokenChain;
                 }
             }
             i += 1;
@@ -913,12 +902,15 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
     }
 }
 
+/// The bytes a header line is written into, more than one can take. The line is
+/// synced before a record or reserved space follows it, so a file at least this
+/// long with no line in it did not come from a creation cut short.
+const longest_header: Bytes = .fromRaw(96);
+
 /// How many bytes somebody wrote of a segment whose creation did not finish,
-/// or null for one that was started. Its header line is synced before
-/// anything follows it, so a file with no whole one holds no record: it has
-/// no more bytes than a header line can take, or its length reached the disk
-/// and nothing else did, and it is all zeros. A longer file with no newline
-/// where the header ends is something else, and not this question's to judge.
+/// or null for one that was started: it holds no whole line, and is shorter
+/// than the line that says what it is can be. A longer one, all zeros or not,
+/// is something else, and not this question's to judge.
 fn unstarted(log: *Self, io: Io, segment: Segment) OpenError!?Bytes {
     const file = try log.dir.borrow().openFile(io, &segmentName(segment_extension, segment.base_seq), .{});
     defer file.close(io);
@@ -926,13 +918,11 @@ fn unstarted(log: *Self, io: Io, segment: Segment) OpenError!?Bytes {
 }
 
 fn unstartedFrom(io: Io, file: Io.File, length: Bytes) OpenError!?Bytes {
-    var head: [96]u8 = undefined;
-    const want = @min(head.len, values.limit(length));
-    const read = try file.readPositionalAll(io, head[0..want], 0);
+    if (!values.below(length, longest_header)) return null;
+    var head: [longest_header.raw()]u8 = undefined;
+    const read = try file.readPositionalAll(io, head[0..values.limit(length)], 0);
     if (std.mem.findScalar(u8, head[0..read], '\n') != null) return null;
-    const written = try writtenBetween(io, file, values.no_bytes, length);
-    if (read == head.len and written != values.no_bytes) return null;
-    return written;
+    return try writtenBetween(io, file, values.no_bytes, length);
 }
 
 /// Fill in what a sealed segment holds: its last sequence number, from its
@@ -968,7 +958,7 @@ fn describeSealed(log: *Self, io: Io, segment: *Segment) OpenError!void {
         // compaction replacement before its zero reservation is trimmed. The
         // zeros are not a record and are safe to discard; nonzero partial
         // bytes in a sealed segment remain corruption.
-        const scanned = try log.scanSegment(io, segment.*, null);
+        const scanned = try log.scanSegment(io, segment.*, .sealed, null);
         if (scanned.partial_bytes != values.no_bytes) return error.TruncatedRecord;
         if (log.options.access == .write) {
             try log.pending.append(log.gpa, .{ .trim = .{ .base_seq = segment.base_seq, .bytes = scanned.complete_bytes } });
@@ -1417,7 +1407,7 @@ fn rebuildIndex(log: *Self, io: Io, segment: Segment) OpenError!void {
     var builder: Builder = .init(segment.base_seq, log.options.index_interval_bytes);
     try writer.interface.writeAll(&placeholderHeader(segment.base_seq, log.options.index_interval_bytes));
     var sink: IndexSink = .{ .builder = &builder, .writer = &writer };
-    const scanned = try log.scanSegment(io, segment, &sink);
+    const scanned = try log.scanSegment(io, segment, .sealed, &sink);
     try writer.interface.flush();
     try sealIndex(io, file, .{
         .segment_bytes = segment.bytes,
@@ -1703,61 +1693,140 @@ const Scanned = struct {
     chain: u32,
     /// Where the records start: the length of the header line.
     header_bytes: Bytes,
-    /// What `lines`, `complete_bytes` and `chain` were before the atomic
-    /// batch the segment's records end inside, when its last record is not
-    /// there. Only the active segment can end so; see `withoutOpenBatch`.
-    before_batch: ?BeforeBatch = null,
-    /// Where the last complete line starts, when it is a record that is not
-    /// whole (`torn`). The newline after it reached the disk and some of
-    /// the bytes before it did not, which a power cut can leave, since the
-    /// pages of a file need not reach the disk in order. When the last lines
-    /// are whole and of an atomic batch with such a line in it, where that
-    /// batch starts: its records reached the disk by one sync or not at all.
-    torn_final: ?Bytes = null,
+    /// How the segment ends, which is asked of the newest one: every other
+    /// was synced whole before the one after it was named.
+    end: End = .whole,
 
-    const BeforeBatch = struct { lines: Records, complete_bytes: Bytes, chain: u32 };
+    /// The segment as it was at a line of it: what is left when it is cut
+    /// there.
+    const At = struct { lines: Records, complete_bytes: Bytes, chain: u32 };
 
-    /// The atomic batch the whole records seen last are in: where its first
-    /// line starts, and whether a line of it is torn.
-    const Run = struct { batch: envelopes.Batch, start: Bytes, torn: bool };
+    /// What a commit that did not finish leaves (docs/design.md, "What an
+    /// unfinished commit leaves, and what an open drops").
+    const End = union(enum) {
+        /// At a line that is whole, or at damage that no cut would mend and
+        /// a read refuses. `partial_bytes` may follow it.
+        whole,
+        /// Inside an atomic batch whose last record is not there: where the
+        /// batch began. A writer may be part-way through it.
+        unfinished: At,
+        /// With a hole, a line with a zero byte in it, that nothing after it
+        /// proves was ever synced: where the commit it is in began.
+        holed: At,
+        /// With one line that reads as a record and is not the one its
+        /// checksum was taken of, the last in the file: as for a hole.
+        torn: At,
+        /// With something to cut, and damage a power cut does not leave
+        /// before the cut or proof after it that the place was synced.
+        damaged: error{ CorruptRecord, ChecksumMismatch },
+    };
 
-    /// The first torn line no whole record has followed yet, and the record
-    /// that belongs there. The newlines of the ones after it may be missing
-    /// too, so how many records it stands for is not known.
-    const Gap = struct { seq: Seq, start: Bytes };
+    /// The segment as everybody but a writer that may drop the end of it
+    /// reads it: without an atomic batch still being written, and refused
+    /// where a commit was cut short.
+    fn settled(scanned: Scanned) error{ CorruptRecord, ChecksumMismatch }!Scanned {
+        switch (scanned.end) {
+            .whole => return scanned,
+            .unfinished => |at| {
+                // `times` still spans the batch; a wider range skips nothing
+                // it should not.
+                var before = scanned;
+                before.lines = at.lines;
+                before.complete_bytes = at.complete_bytes;
+                before.chain = at.chain;
+                before.end = .whole;
+                return before;
+            },
+            .holed => return error.CorruptRecord,
+            .torn => return error.ChecksumMismatch,
+            .damaged => |err| return err,
+        }
+    }
+};
 
-    /// The run once the whole record `fields`, whose line starts at `start`,
-    /// is read behind `run` and `gap`. Null for a record in no batch, and for
-    /// one whose batch did not start with the run or the gap: what is torn
-    /// there is not that batch's alone.
-    fn runAt(run: ?Run, gap: ?Gap, fields: envelopes.Fields, start: Bytes) ?Run {
-        const batch = fields.batchOf() orelse return null;
-        const found = fields.stamp() orelse return null;
-        if (run) |r| if (r.batch.first == batch.first and r.batch.last == batch.last) {
-            return .{ .batch = batch, .start = r.start, .torn = r.torn or gap != null };
-        };
-        if (found.seq == batch.first) return .{ .batch = batch, .start = start, .torn = false };
-        const missing = gap orelse return null;
-        if (missing.seq != batch.first) return null;
-        return .{ .batch = batch, .start = missing.start, .torn = true };
+/// The end of a segment as its lines are read in order: which one a cut
+/// would be at, and whether anything forbids it.
+const Ending = struct {
+    /// The atomic batch the whole records seen last are in, and the segment
+    /// as it was before it.
+    batch: ?struct { last: Seq, before: Scanned.At } = null,
+    /// The first hole, and what was wrong with the line before it.
+    hole: ?struct { seq: Seq, at: Scanned.At, behind: ?Damage } = null,
+    /// Whether a whole record after the hole says its place was synced.
+    proved: bool = false,
+    /// The lines no whole record has followed yet that are not whole and
+    /// hold no zero byte, which no power cut leaves.
+    unwhole: ?struct { at: Scanned.At, damage: Damage, alone: bool } = null,
+
+    const Damage = error{ CorruptRecord, ChecksumMismatch };
+
+    /// One more line, null for one too long to be a record: `seq` is the
+    /// record that belongs there and `at` the segment before it.
+    fn line(ending: *Ending, text: ?Unparsed, fields: ?envelopes.Fields, seq: Seq, at: Scanned.At) void {
+        // A cut inside an atomic batch goes back to the batch's first record.
+        const from = if (ending.batch) |b| b.before else at;
+        const judged = judge(text, fields);
+        if (ending.hole) |hole| {
+            // What is between the hole and here was written after it, so
+            // only what a record says of the hole itself counts.
+            if (judged == .whole and !judged.whole.unsynced_before and hole.seq.compare(commitOf(judged.whole)) == .lt) ending.proved = true;
+            return;
+        }
+        switch (judged) {
+            .holed => ending.hole = .{ .seq = seq, .at = from, .behind = if (ending.unwhole) |u| u.damage else null },
+            .damaged => |damage| ending.unwhole = if (ending.unwhole) |u|
+                .{ .at = u.at, .damage = u.damage, .alone = false }
+            else
+                .{ .at = from, .damage = damage, .alone = true },
+            .whole => |head| {
+                ending.unwhole = null;
+                const in = head.batch orelse {
+                    ending.batch = null;
+                    return;
+                };
+                if (head.seq == in.last) {
+                    ending.batch = null;
+                } else if (ending.batch == null or ending.batch.?.last != in.last) {
+                    ending.batch = .{ .last = in.last, .before = at };
+                }
+            },
+        }
     }
 
-    /// The active segment as far as its last whole batch: an open batch is
-    /// counted with the torn line after it, in `partial_bytes`, and the
-    /// rest is as it was before the batch began. `times` still spans the
-    /// batch; a wider range skips nothing it should not.
-    fn withoutOpenBatch(scanned: Scanned) Scanned {
-        const before = scanned.before_batch orelse return scanned;
-        var cut = scanned;
-        cut.lines = before.lines;
-        cut.complete_bytes = before.complete_bytes;
-        cut.chain = before.chain;
-        cut.partial_bytes = values.plus(cut.partial_bytes, values.minus(scanned.complete_bytes, before.complete_bytes));
-        // A torn line of the open batch goes with the batch.
-        if (cut.torn_final) |start| if (values.below(before.complete_bytes, start)) {
-            cut.torn_final = before.complete_bytes;
-        };
-        return cut;
+    /// The first record of the commit `head` was written in.
+    fn commitOf(head: envelopes.Head) Seq {
+        return if (head.batch) |b| b.first else head.seq;
+    }
+
+    const Judged = union(enum) { whole: envelopes.Head, holed, damaged: Damage };
+
+    fn judge(text: ?Unparsed, fields: ?envelopes.Fields) Judged {
+        // A record this package writes holds no zero byte: JSON escapes
+        // every control character. A page that was never written is zeros.
+        const bytes = (text orelse return .holed).readForParse();
+        if (std.mem.findScalar(u8, bytes, 0) != null) return .holed;
+        const members = fields orelse return .{ .damaged = error.CorruptRecord };
+        const trailer = members.trailer orelse return .{ .damaged = error.CorruptRecord };
+        if (Crc32c.hash(trailer.covered) != trailer.sum) return .{ .damaged = error.ChecksumMismatch };
+        return .{ .whole = members.head() catch return .{ .damaged = error.CorruptRecord } };
+    }
+
+    /// How the segment ends, `partial` bytes after its last newline.
+    fn end(ending: Ending, partial: Bytes) Scanned.End {
+        if (ending.hole) |hole| {
+            if (ending.proved) return .{ .damaged = error.CorruptRecord };
+            if (hole.behind) |damage| return .{ .damaged = damage };
+            return .{ .holed = hole.at };
+        }
+        if (ending.unwhole) |u| {
+            const last = u.alone and partial == values.no_bytes;
+            if (last and u.damage == error.ChecksumMismatch) return .{ .torn = u.at };
+            // Damage and nothing to cut is a read's to refuse.
+            if (last and ending.batch == null) return .whole;
+            return .{ .damaged = u.damage };
+        }
+        if (ending.batch) |b| return .{ .unfinished = b.before };
+        return .whole;
     }
 };
 
@@ -1787,7 +1856,11 @@ fn allocateReadBuffer(log: *const Self) Allocator.Error![]u8 {
 /// Walk a segment's lines, optionally writing each line's offset and
 /// timestamp to an index being built. Memory is one read buffer and one line:
 /// nothing grows with the segment.
-fn scanSegment(log: *Self, io: Io, segment: Segment, index: ?*IndexSink) OpenError!Scanned {
+///
+/// `.newest` may hold a commit that did not finish, and a hole in one can take
+/// newlines with it: a line there too long to be a record is a hole when it
+/// has a zero byte in it. In a `.sealed` one it is refused.
+fn scanSegment(log: *Self, io: Io, segment: Segment, place: enum { sealed, newest }, index: ?*IndexSink) OpenError!Scanned {
     log.segment_scans += 1;
     var scanned: Scanned = .{
         .lines = values.no_records,
@@ -1813,31 +1886,39 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, index: ?*IndexSink) OpenErr
 
     var at_header = true;
     var timed = true;
-    // The atomic batch the records seen last are in, and what the segment
-    // was before it: the end of the segment if the batch never closes.
-    var batch: ?struct { last: Seq, before: Scanned.BeforeBatch } = null;
-    var run: ?Scanned.Run = null;
-    var gap: ?Scanned.Gap = null;
+    var ending: Ending = .{};
     while (true) {
         // A segment read through a buffer reads the file once a buffer:
         // a cancel is taken at each line, not only at those reads.
         try io.checkCancel();
-        const line = (lines.next() catch |err| switch (err) {
+        var start: Bytes = undefined;
+        var end: Bytes = undefined;
+        // Null for a line too long to be a record, with a hole in it.
+        var text: ?Unparsed = null;
+        if (lines.next()) |next| {
+            const line = next orelse break;
+            start = .fromRaw(line.offset);
+            end = values.plus(start, .fromRaw(line.line.len + 1));
+            text = .init(line.line);
+        } else |err| switch (err) {
             // Past what a record may be, and the segment ends inside it: the
             // tail after the last newline, measured below.
-            error.LineTooLong => if (lines.unfinished) break else return error.RecordTooLarge,
+            error.LineTooLong => {
+                if (lines.unfinished) break;
+                if (place == .sealed) return error.RecordTooLarge;
+                if (at_header) return error.UnsupportedFormat;
+                start = .fromRaw(lines.offset);
+                end = try holeEnd(io, file, start, segment.bytes) orelse return error.RecordTooLarge;
+            },
             error.ReadFailed => return reader.err.?,
             error.OutOfMemory => return error.OutOfMemory,
             error.ControlByte, error.MissingSeparator => aegis.assert.never("the framing rejects no control byte and has no separator"),
-        }) orelse break;
-        const start: Bytes = .fromRaw(line.offset);
-        const end = values.plus(start, .fromRaw(line.line.len + 1));
-        const text: Unparsed = .init(line.line);
+        }
         if (at_header) {
             // The first line says what format the rest of the file is in
             // and what the first record's back-link has to be. A file
             // whose first line is not one is refused rather than read.
-            const header = try text.parse({}, parseSegmentHeader);
+            const header = try text.?.parse({}, parseSegmentHeader);
             if (!readable(header.version) or header.base_seq != segment.base_seq) {
                 return error.UnsupportedFormat;
             }
@@ -1846,25 +1927,10 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, index: ?*IndexSink) OpenErr
             at_header = false;
         } else {
             // Each line is read once, for everything the scan asks of it.
-            const fields = fieldsOf(text);
+            const fields = if (text) |bytes| fieldsOf(bytes) else null;
             const found = if (fields) |members| envelopeFrom(members) else null;
-            if (found) |envelope| {
-                const in = fields.?.batchOf();
-                if (batch) |inside| {
-                    if (in == null or in.?.last != inside.last) batch = null;
-                }
-                if (in) |b| {
-                    if (envelope.seq == b.last) {
-                        batch = null;
-                    } else if (batch == null) {
-                        batch = .{ .last = b.last, .before = .{
-                            .lines = scanned.lines,
-                            .complete_bytes = scanned.complete_bytes,
-                            .chain = scanned.chain,
-                        } };
-                    }
-                }
-            } else batch = null;
+            const seq = values.advance(segment.base_seq, scanned.lines) catch return error.CorruptRecord;
+            ending.line(text, fields, seq, .{ .lines = scanned.lines, .complete_bytes = scanned.complete_bytes, .chain = scanned.chain });
             const at: ?Time = if (found) |envelope| envelope.at else null;
             if (at) |stamp| scanned.times.widen(stamp) else {
                 timed = false;
@@ -1872,48 +1938,42 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, index: ?*IndexSink) OpenErr
             if (found) |envelope| {
                 if (envelope.c) |value| scanned.chain = value;
             }
-            if (index) |sink| {
-                const seq = values.advance(segment.base_seq, scanned.lines) catch return error.CorruptRecord;
-                try sink.record(seq, start, at orelse .fromRaw(0));
-            }
-            if (torn(text, fields)) {
-                const seq = values.advance(segment.base_seq, scanned.lines) catch return error.CorruptRecord;
-                if (gap == null) gap = .{ .seq = seq, .start = start };
-                scanned.torn_final = start;
-            } else {
-                run = if (fields) |members| Scanned.runAt(run, gap, members, start) else null;
-                gap = null;
-                scanned.torn_final = null;
-                if (run) |r| if (r.torn) {
-                    scanned.torn_final = r.start;
-                };
-            }
+            if (index) |sink| try sink.record(seq, start, at orelse .fromRaw(0));
             scanned.lines = values.plus(scanned.lines, .fromRaw(1));
         }
         scanned.complete_bytes = end;
     }
-    if (batch) |inside| scanned.before_batch = inside.before;
     // What is left after the last newline: how much of it somebody wrote,
     // up to the last byte that is not zero. A record this package writes
     // can hold no zero byte -- JSON escapes every control character --
     // so a run of zeros at the end of a segment is space that was reserved
     // and never written into, and the writer simply carries on there.
     scanned.partial_bytes = try writtenBetween(io, file, scanned.complete_bytes, segment.bytes);
+    scanned.end = ending.end(scanned.partial_bytes);
     // One record with no readable timestamp and the pair says nothing, because
     // a range that does not cover every record cannot be used to skip one.
     if (!timed) scanned.times = .unknown;
     return scanned;
 }
 
-/// Whether a line is a record whose bytes did not all reach the disk: it
-/// holds a zero byte, which no record this package writes can hold, or it
-/// reads as a record (`fields`) whose checksum the rest does not match. A
-/// line that is whole but is not a record is not torn: it is damage, and
-/// refused wherever it is.
-fn torn(text: Unparsed, fields: ?envelopes.Fields) bool {
-    if (std.mem.findScalar(u8, text.readForParse(), 0) != null) return true;
-    const t = (fields orelse return false).trailer orelse return false;
-    return Crc32c.hash(t.covered) != t.sum;
+/// Where the line of `file` that begins at `from` ends, its newline included,
+/// when it has a zero byte in it, and null when it has none: a block at a time,
+/// since the line is longer than a record may be.
+fn holeEnd(io: Io, file: Io.File, from: Bytes, to: Bytes) OpenError!?Bytes {
+    var block: [16 * 1024]u8 = undefined;
+    var holed = false;
+    var at = from;
+    while (values.below(at, to)) {
+        const want = @min(block.len, values.limit(values.minus(to, at)));
+        const read = try file.readPositionalAll(io, block[0..want], at.raw());
+        if (read == 0) break;
+        const newline = std.mem.findScalar(u8, block[0..read], '\n');
+        const line = block[0 .. newline orelse read];
+        if (std.mem.findScalar(u8, line, 0) != null) holed = true;
+        if (newline) |n| return if (holed) values.plus(at, .fromRaw(n + 1)) else null;
+        at = values.plus(at, .fromRaw(read));
+    }
+    return null;
 }
 
 /// How many of the bytes of `file` from `from` to `to` somebody wrote: up to
@@ -2759,6 +2819,9 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
         } else {
             try active.file.borrow().setLength(io, at.segment.bytes.raw());
         }
+        // Or a power cut could bring back a line of the batch refused in the
+        // place of one of the records written next.
+        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, active.file.borrow().*, .full);
     }
     active.writer.pos = at.segment.bytes.raw();
     if (values.below(at.index_length, .fromRaw(active.index_writer.pos))) {
@@ -2838,7 +2901,7 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Starte
     errdefer file.close(io);
 
     var writer = file.writer(io, log.write_buf);
-    var buffer: [96]u8 = undefined;
+    var buffer: [longest_header.raw()]u8 = undefined;
     const header: SegmentHeader = .{ .version = log_format, .base_seq = base_seq, .root = root };
     try writer.interface.writeAll(header.line(&buffer));
     try writer.interface.writeByte('\n');
@@ -2914,7 +2977,7 @@ fn openActive(log: *Self, io: Io) OpenError!void {
             };
             return;
         }
-        const scanned = (try log.scanSegment(io, segment.*, null)).withoutOpenBatch();
+        const scanned = try (try log.scanSegment(io, segment.*, .newest, null)).settled();
         // A reader never shortens a file: bytes after the last newline are a
         // writer mid-append, not damage, and so is a batch it has not
         // finished.
@@ -2991,59 +3054,57 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment) OpenError!?Active {
     var builder: Builder = .init(segment.base_seq, log.options.index_interval_bytes);
     var sink: IndexSink = .{ .builder = &builder, .writer = &index_writer };
 
-    const scanned = (try log.scanSegment(io, segment.*, &sink)).withoutOpenBatch();
+    const scanned = try log.scanSegment(io, segment.*, .newest, &sink);
     if (scanned.complete_bytes == values.no_bytes) {
         // Not one whole line: the file was created and the line that says
         // what it is never reached the disk. It is written again, and
-        // whatever fragment was there is what was dropped.
+        // whatever fragment was there is what was dropped. A file longer
+        // than that line was synced with it, and has lost more.
+        if (!values.below(segment.bytes, longest_header)) return error.UnsupportedFormat;
         if (log.options.on_truncated == .fail) return error.TruncatedRecord;
         log.dropped_bytes = scanned.partial_bytes;
         return null;
     }
 
-    if (scanned.torn_final) |start| if (log.options.on_truncated == .drop) {
-        // A final record whose newline reached the disk and whose bytes did
-        // not all follow it, or a final atomic batch with a line like that in
-        // it: torn like one with no newline, and cut the same way. The
-        // segment, as it then is, is read again.
-        const dropped = values.plus(values.minus(scanned.complete_bytes, start), scanned.partial_bytes);
-        try file.setLength(io, start.raw());
+    const cut_at: ?Scanned.At = switch (scanned.end) {
+        .whole => null,
+        .unfinished, .holed, .torn => |at| at,
+        .damaged => |err| return err,
+    };
+    if (log.options.on_truncated == .fail) switch (scanned.end) {
+        .whole => if (scanned.partial_bytes != values.no_bytes) return error.TruncatedRecord,
+        .unfinished => return error.TruncatedRecord,
+        .holed => return error.CorruptRecord,
+        .torn => return error.ChecksumMismatch,
+        .damaged => |err| return err,
+    };
+    if (cut_at) |at| {
+        // The commit that did not finish goes, whole for an atomic batch and
+        // from its first hole for any other. The index just built names what
+        // was dropped, so the segment, as it now is, is read again: it ends in
+        // a whole record, and there is nothing more to cut.
+        try file.setLength(io, at.complete_bytes.raw());
         if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);
-        segment.bytes = start;
+        segment.bytes = at.complete_bytes;
         file.close(io);
         index_file.close(io);
         transferred = true;
-        log.dropped_bytes = values.no_bytes;
         const again = try log.resumeActive(io, segment);
-        log.dropped_bytes = values.plus(log.dropped_bytes, dropped);
+        log.dropped_bytes = values.plus(values.minus(scanned.complete_bytes, at.complete_bytes), scanned.partial_bytes);
         return again;
-    };
+    }
 
     // Space reserved and never written into is not a record the writer did
     // not finish: the writer carries on into it, and nothing was dropped.
     var preallocated = segment.bytes;
-    if (scanned.partial_bytes != values.no_bytes) switch (log.options.on_truncated) {
-        .fail => return error.TruncatedRecord,
-        .drop => {
-            log.dropped_bytes = scanned.partial_bytes;
-            try file.setLength(io, scanned.complete_bytes.raw());
-            preallocated = scanned.complete_bytes;
-            if (scanned.before_batch != null) {
-                // The index just built names records of the batch that was
-                // dropped: the segment, as it now is, is read again for one
-                // that does not. Once, after a crash inside a batch.
-                if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);
-                segment.bytes = scanned.complete_bytes;
-                const dropped = log.dropped_bytes;
-                file.close(io);
-                index_file.close(io);
-                transferred = true;
-                const again = try log.resumeActive(io, segment);
-                log.dropped_bytes = dropped;
-                return again;
-            }
-        },
-    };
+    if (scanned.partial_bytes != values.no_bytes) {
+        log.dropped_bytes = scanned.partial_bytes;
+        try file.setLength(io, scanned.complete_bytes.raw());
+        // Or a power cut could bring the fragment back under what is
+        // appended in its place.
+        if (log.options.sync != .never) _ = try syncFile(io, log.options.blocking, file, .full);
+        preallocated = scanned.complete_bytes;
+    }
     segment.bytes = scanned.complete_bytes;
     try index_writer.interface.flush();
     segment.last_seq = values.lastOf(segment.base_seq, scanned.lines) orelse return error.CorruptRecord;
@@ -3311,7 +3372,8 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         try log.dropSegment(io, segment.base_seq);
     }
 
-    if (offset != holder.bytes) {
+    const cuts = offset != holder.bytes;
+    if (cuts) {
         // The stream and field indexes describe the segment by its first
         // record and its length, and appends after the cut can bring it back
         // to that length with other records: they go first, so that no crash
@@ -3333,6 +3395,8 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
     }
     try log.load(io);
     try log.settle(io);
+    // The segment cut was synced whole, and is the newest there is.
+    if (cuts and log.options.sync != .never) log.durable = log.lastSeq();
 }
 
 /// The byte offset inside `segment` at which the record after `seq` begins,
@@ -3381,17 +3445,20 @@ pub fn compact(log: *Self, io: Io, keep_after_seq: Seq) Self.CompactError!void {
         try log.rewriteSegment(io, segment, keep_from);
     } else if (!aligned) {
         // The cut is past the newest record: every segment goes, and an empty
-        // one named for the record that comes next carries the sequence. Its
-        // chain starts again, because no record in it links to one before it.
+        // one named for the record that comes next carries the sequence and
+        // the chain, as a rotation's does. So the segment being left is made
+        // durable first, as a rotation makes it: a crash before the last
+        // unlink leaves a log with old segments still in it, each whole.
         const chain = log.chain;
+        log.rearranging = true;
         try log.trimPreallocation(io);
+        if (log.options.sync != .never) try log.syncActiveFile(io, .full);
         log.closeActive(io);
-        const started = try log.startSegment(io, keep_from, freshRoot(io));
+        const started = try log.startSegment(io, keep_from, chain);
         var active = started.active;
         defer active.file.deinit(io);
         defer active.index_file.deinit(io);
         try active.writer.interface.flush();
-        log.chain = chain;
     }
 
     if (aligned) {
@@ -3442,7 +3509,7 @@ pub fn redactSegment(
     // Before the publish this removes the temporary; after it, nothing.
     defer pending.discard(io);
     const writer = pending.writer(io, log.write_buf);
-    var buffer: [96]u8 = undefined;
+    var buffer: [longest_header.raw()]u8 = undefined;
     const header: SegmentHeader = .{ .version = stub_format, .base_seq = base_seq, .root = head.root };
     try writer.writeAll(header.line(&buffer));
     try writer.writeByte('\n');
@@ -3722,7 +3789,7 @@ pub fn backup(log: *Self, io: Io, dest_path: []const u8) Self.BackupError!Seq {
     last.bytes = try log.fileLength(io, &name);
     // A batch the writer has not finished is not copied: the backup ends
     // where its last whole batch does.
-    const scanned = (try log.scanSegment(io, last, null)).withoutOpenBatch();
+    const scanned = try (try log.scanSegment(io, last, .newest, null)).settled();
     if (!try log.copyFile(io, &copies, &name, scanned.complete_bytes)) return error.FileNotFound;
 
     try copies.finish(io);

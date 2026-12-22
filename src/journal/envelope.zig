@@ -1,7 +1,8 @@
 //! A record's envelope, read through its members.
 //!
 //! This package writes a record as `{"seq":…,"at":…,"v":…,"p":…,"ev":…,
-//! "c":…}`, and reads one in any spelling JSON allows: the members in any
+//! "c":…}`, with `"u":1` before `c` where a record before its commit was not
+//! durable yet, and reads one in any spelling JSON allows: the members in any
 //! order, whitespace anywhere, names escaped. Every reader of a line — the
 //! scan at open, a replay, a backup — reads it once through strand's member
 //! iterator (`read`), which checks the line is one JSON object and hands
@@ -81,6 +82,10 @@ pub const Head = struct {
     batch: ?Batch = null,
     /// Its stream, or null for a record in none.
     in_stream: ?InStream = null,
+    /// Whether some record before this one's commit (itself, or its atomic
+    /// batch) was not known to be durable when it was written. False says
+    /// every one of them was, which is what a hole before it is judged by.
+    unsynced_before: bool = false,
     /// Whether this is the stub of a record whose stream was truncated past
     /// it: its place in the sequence and in its stream, without its event.
     removed: bool = false,
@@ -113,6 +118,7 @@ pub const Fields = struct {
     sv: ?[]const u8 = null,
     x: ?[]const u8 = null,
     sc: ?[]const u8 = null,
+    u: ?[]const u8 = null,
     /// Where `s`'s value sits in the line, its quotes included.
     s_at: ?Span = null,
     ev: ?Span = null,
@@ -148,13 +154,15 @@ pub const Fields = struct {
         // has its event and no `sc`.
         const removed = fields.x != null;
         if (removed) {
-            if (integerOf(u8, fields.x.?) != 1 or in_stream == null or fields.ev != null or fields.sc == null) return error.Corrupt;
+            if (integerOf(u8, fields.x.?) != 1 or in_stream == null or fields.ev != null or fields.sc == null or fields.u != null) return error.Corrupt;
         } else if (fields.sc != null) return error.Corrupt;
+        if (fields.u) |u| if (integerOf(u8, u) != 1) return error.Corrupt;
         return .{
             .seq = seq,
             .batch = batch,
             .in_stream = in_stream,
             .removed = removed,
+            .unsynced_before = fields.u != null,
             .at = .fromRaw(integerOf(i64, fields.at orelse return error.Corrupt) orelse return error.Corrupt),
             .v = integerOf(u32, fields.v orelse return error.Corrupt) orelse return error.Corrupt,
             .p = integerOf(u32, fields.p orelse return error.Corrupt) orelse return error.Corrupt,
@@ -212,7 +220,7 @@ pub fn read(_: void, line: []const u8) NotRecord!Fields {
     while (members.next() catch return error.NotRecord) |member| {
         before_last = last;
         last = member;
-        const names = .{ "seq", "at", "v", "p", "bf", "bl", "s", "sv", "x", "sc" };
+        const names = .{ "seq", "at", "v", "p", "bf", "bl", "s", "sv", "x", "sc", "u" };
         const index = member.which(&(names ++ .{ "ev", "c" })) orelse continue;
         switch (index) {
             inline 0...names.len - 1 => |i| {
@@ -346,4 +354,20 @@ test "a record of an atomic batch names a batch it can be in" {
         try expect.failure(error.Corrupt, headOf(bad));
         try expect.equal(@as(?Batch, null), (try read({}, bad)).batchOf());
     }
+}
+
+test "a record says when a record before its commit was not durable" {
+    const line = "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{},\"u\":1,\"c\":9}";
+    const fields = try read({}, line);
+    try testing.expect((try fields.head()).unsynced_before);
+    // Inside the checksum.
+    try testing.expectEqualStrings("{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{},\"u\":1", fields.trailer.?.covered);
+    try testing.expect(!(try headOf("{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{\"u\":1},\"c\":9}")).unsynced_before);
+    for ([_][]const u8{
+        "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{},\"u\":0}",
+        "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{},\"u\":true}",
+        // A stub carries none: the rewrite that made it was synced.
+        "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"s\":\"a\",\"sv\":1,\"x\":1,\"u\":1,\"sc\":3,\"c\":9}",
+    }) |bad| try expect.failure(error.Corrupt, headOf(bad));
+    try expect.failure(error.NotRecord, headOf("{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"u\":1,\"ev\":{},\"u\":1}"));
 }

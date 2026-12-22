@@ -573,12 +573,10 @@ pub fn Journal(comptime Event: type) type {
         /// there, and read back the newest records.
         ///
         /// The sequence number continues from the last record, so a restart
-        /// never reuses a number. A final record the previous writer did not
-        /// finish -- one with no newline, or one whose newline reached the
-        /// disk without all of its bytes, or a final atomic batch with such a
-        /// record in it, which goes whole -- is handled per
-        /// `Options.on_truncated`; with the default it is dropped, the
-        /// segment is shortened to the last whole record, and
+        /// never reuses a number. A commit the previous writer did not finish
+        /// -- cut short, or with a hole in it where a page never reached the
+        /// disk -- is handled per `Options.on_truncated`; with the default it
+        /// is dropped from there, an atomic batch whole, and
         /// the byte count is reported by `status(io).dropped_bytes`, so the next `append` writes
         /// a well-formed line.
         ///
@@ -679,10 +677,11 @@ pub fn Journal(comptime Event: type) type {
         /// What it promises is what `.on_segment` promises for every
         /// record: a process crash, a kill included, loses nothing, since
         /// the operating system has the bytes; a power cut may lose the
-        /// deferred records written since the last flush. Only those: the
-        /// file is written in order and a flush is of the whole file, so a
-        /// record that is durable has every record before it durable too,
-        /// and what a power cut can take is a suffix, never a gap.
+        /// deferred records written since the last flush. Only those, and
+        /// from the first it did not leave whole on: each says that it was
+        /// written over records not yet durable (`"u"`, before `"c"`), so an
+        /// open tells them from damage, and what a power cut takes is a
+        /// suffix, never a gap.
         ///
         /// Under `.on_segment` and `.never` it is `append`.
         ///
@@ -700,16 +699,16 @@ pub fn Journal(comptime Event: type) type {
         /// rather than a thousand. What a crash inside the batch leaves is
         /// what `commit` says:
         ///
-        /// * `.group` — a **prefix** of the batch, with a torn final line at
-        ///   worst, which is the shape a crash inside a single `append` leaves
-        ///   and is repaired the same way.
+        /// * `.group` — a **prefix** of the batch: an open drops it from the
+        ///   first record that did not reach the disk whole, whichever ones
+        ///   after it did.
         /// * `.atomic` — the whole batch or none of it. Every record of a
         ///   batch of more than one names the batch's first and last sequence
         ///   numbers (`"bf"` and `"bl"`, before `"ev"`), the batch is kept in
         ///   one segment, past `Options.max_segment_bytes` if it has to be,
         ///   and an open that finds the log ending inside a batch, or with one
-        ///   that has a torn line anywhere in it, drops the batch whole, as
-        ///   it drops a torn line: `Options.on_truncated` says whether it
+        ///   that has a hole in it, drops the batch whole:
+        ///   `Options.on_truncated` says whether it
         ///   may. A reader beside the writer reads a batch
         ///   only once its last record is there, and a replay checks that
         ///   every batch it walks is whole. Old journals, and records written
@@ -800,7 +799,8 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// Make `stream`'s records below version `before` unreadable, now
-        /// and durably: what a request to delete a person's data needs.
+        /// and durably: what a request to delete a person's data needs, but
+        /// for each record's checksum, which stays in the files.
         /// `readStream` starts at `before`; the stream keeps its version.
         /// The next `compact` takes their events out of the files, leaving
         /// each one's place: a global `replay` steps over them from then,

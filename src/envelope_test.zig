@@ -23,7 +23,7 @@ fn generateLine(s: *shakedown.Source, buf: []u8) []u8 {
         " , \"s\\u0065q\" : ", "\t",         ",\"c\" :",   ",\"bf\":",                                ",\"bl\":", "{\"x\":1}", "[1,{\"y\":[]}]",
         "\"s\\u0070\"",        "null",       " ",          "-",                                       "0",        "00",        "9223372036854775807",
         "9223372036854775808", "4294967295", "4294967296", "{\"created\":{\"id\":1,\"name\":\"x\"}}", "\"p\":",   "\"seq\":",  "1.0",
-        "1e3",
+        "1e3",                 ",\"u\":",
     };
     var end: usize = 0;
     while (s.more(24)) {
@@ -49,7 +49,7 @@ fn generateLine(s: *shakedown.Source, buf: []u8) []u8 {
     return buf[0..end];
 }
 
-const names = [_][]const u8{ "seq", "at", "v", "p", "bf", "bl", "ev", "c" };
+const names = [_][]const u8{ "seq", "at", "v", "p", "bf", "bl", "u", "ev", "c" };
 
 /// What `read` promises, said through the parser: a line is a record's
 /// members exactly where it is one JSON object naming none of the envelope's
@@ -76,7 +76,7 @@ fn checkEnvelope(line: []const u8) !void {
         if (count > 1) return expect.failure(error.NotRecord, fields);
     }
     const found = try fields;
-    for (members) |member| inline for (names[0..6]) |name| if (std.mem.eql(u8, member.key, name)) {
+    for (members) |member| inline for (names[0..7]) |name| if (std.mem.eql(u8, member.key, name)) {
         try expect.equalDeep(member.value, try json.parseLeaky(json.Value, a, @field(found, name).?, any, .{}));
     };
     for (members) |member| if (std.mem.eql(u8, member.key, "ev")) {
@@ -99,8 +99,8 @@ fn checkEnvelope(line: []const u8) !void {
     // reads as itself.
     const head = found.head() catch return;
     const batch = if (head.batch) |b| try a.print(",\"bf\":{d},\"bl\":{d}", .{ b.first, b.last }) else "";
-    const prefix = try a.print("{{\"seq\":{d},\"at\":{d},\"v\":{d},\"p\":{d}{s},\"ev\":{s}", .{
-        head.seq, head.at, head.v, head.p, batch, line[head.ev.from..head.ev.to],
+    const prefix = try a.print("{{\"seq\":{d},\"at\":{d},\"v\":{d},\"p\":{d}{s},\"ev\":{s}{s}", .{
+        head.seq, head.at, head.v, head.p, batch, line[head.ev.from..head.ev.to], if (head.unsynced_before) ",\"u\":1" else "",
     });
     const written = try a.print("{s},\"c\":{d}}}", .{ prefix, if (found.trailer) |t| t.c else 7 });
     const again = try read({}, written);
@@ -110,6 +110,7 @@ fn checkEnvelope(line: []const u8) !void {
     try expect.equal(head.v, other.v);
     try expect.equal(head.p, other.p);
     try expect.equal(head.batch, other.batch);
+    try expect.equal(head.unsynced_before, other.unsynced_before);
     try testing.expectEqualStrings(line[head.ev.from..head.ev.to], written[other.ev.from..other.ev.to]);
     try testing.expectEqualStrings(prefix, again.trailer.?.covered);
     try expect.equal(head.batch, again.batchOf());

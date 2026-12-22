@@ -10,6 +10,9 @@
   integers, advance without gaps, and link each CRC32C checksum to the preceding
   record or segment root. Atomic batch bounds contain the record's sequence and
   remain within one segment. Envelope spans stay within the covered bytes.
+- A record without `"u":1` says that every record before its commit was durable as it
+  was written. An open cuts the newest segment at most once, never before a place such
+  a record proves, and never removes a segment because a root does not link.
 - Sequence numbers (`Seq`), byte counts (`Bytes`) and record counts (`Records`) are
   distinct aegis types; arithmetic on them is checked in every build, and a number
   from outside the process is range-checked where it enters (a segment name from 1

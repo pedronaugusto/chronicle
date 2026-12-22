@@ -95,7 +95,9 @@ beside the writer read an atomic batch only once it is whole. `appendIf` and
 and otherwise return `error.WrongExpectedSeq` with the newest sequence number.
 `appendDeferred` publishes before durability and requires a later flush. The
 `.on_segment` policy syncs at sealing and at `finish`; `.never` leaves record writeback to the
-operating system. Structural replacement flushes still apply under both policies.
+operating system. Structural replacement flushes still apply under both policies. After a
+power cut a `.never` journal may not open; `.on_segment` is the cheap policy whose journal
+always does.
 
 Durable writes are [airlock](https://github.com/pedronaugusto/airlock)'s: `fcntl(F_FULLFSYNC)`
 on macOS, `fsync` on Linux and `NtFlushBuffersFile` on Windows, with the data-only sync
@@ -113,10 +115,11 @@ temporary beside its name, a clone where the filesystem shares extents, and make
 durable together, a writeout of each and one flush of the device on macOS and Windows,
 before renaming each over its name.
 
-Opening repairs an unfinished final record by default: a line with no newline, or one
-whose newline reached the disk without all of its bytes, as a power cut can leave it.
-A final `.atomic` batch with a line like that anywhere in it is dropped whole.
-`.on_truncated = .fail` refuses either. Damage before that is always refused.
+Opening drops a commit that did not finish: the records of one sync are cut from the first
+that did not reach the disk whole, an `.atomic` batch is dropped whole, and
+`status().dropped_bytes` counts it. `.on_truncated = .fail` refuses instead. A record
+written over records not yet durable says so, so damage to records that were synced is
+told from what a power cut takes, and is always refused.
 Quick verification checks the active segment and older segment headers; full
 verification checks the history. Failed persistence blocks later appends until
 `reconcile` determines whether the attempted write survived. Schema versions newer than

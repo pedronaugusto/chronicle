@@ -830,7 +830,8 @@ test "a damaged record before the final one is refused, not dropped" {
     var ws = try Workspace.init("log");
     defer ws.deinit();
     {
-        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
+        // Each synced before the next was written, which the next one says.
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .always });
         defer journal.deinit(io);
         for (1..4) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "a record long enough to tear"));
     }
@@ -4353,36 +4354,57 @@ test "a compaction interrupted after its rename takes the older segments with it
     try expect.equal(Seq.fromRaw(13), try journal.append(io, .fromRaw(13), created(13, "n")));
 }
 
-test "an interrupted empty compaction drops the old prefix marker" {
+test "a compaction that keeps nothing, cut short, leaves the records it had not dropped" {
     const io = testing.io;
+    // The segments still there when the crash came: all of them, and the
+    // newest of them alone.
+    for ([_]u64{ 1, 3 }) |oldest| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            for (1..5) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+        }
+        const first = try ws.read(try ws.segment(1));
+        const second = try ws.read(try ws.segment(3));
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+            defer journal.deinit(io);
+            try journal.compact(io, Seq.fromRaw(4));
+        }
+        if (oldest == 1) try ws.write(try ws.segment(1), first);
+        try ws.write(try ws.segment(3), second);
+
+        const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(oldest), try journal.oldestSeq(io));
+        try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(5 - oldest), try journal.verify(io));
+        // Asked again, it finishes, and the chain goes on across it.
+        try journal.compact(io, Seq.fromRaw(4));
+        try testing.expect(!ws.exists(try ws.segment(1)));
+        try testing.expect(!ws.exists(try ws.segment(3)));
+        try expect.equal(Seq.fromRaw(5), try journal.append(io, .fromRaw(5), created(5, "after")));
+        try expect.equal(Records.fromRaw(1), try journal.verify(io));
+    }
+}
+
+test "an empty newest segment that does not link to the one before it is refused, and nothing goes" {
     var ws = try Workspace.init("log");
     defer ws.deinit();
-
     var old: Handwritten = try .init(1, 17);
     defer old.deinit();
     for (1..5) |seq| try old.record(seq, @intCast(seq), 1,
         \\{"removed":{"id":1}}
     );
     try ws.write(try ws.segment(1), old.written());
-
-    // The on-disk instant after compact publishes the empty segment carrying
-    // the next sequence, but before it unlinks the history it supersedes.
+    // What 0.11 left when a compaction that kept nothing was cut short, and
+    // what a changed digit in a root leaves: they look the same.
     var empty: Handwritten = try .init(5, old.link +% 1);
     defer empty.deinit();
     try ws.write(try ws.segment(5), empty.written());
-
-    {
-        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
-        defer journal.deinit(io);
-        try expect.equal(Seq.fromRaw(5), (try journal.oldestSeq(io)));
-        try testing.expect(!ws.exists(try ws.segment(1)));
-        try expect.equal(Seq.fromRaw(5), try journal.append(io, .fromRaw(5), created(5, "after")));
-    }
-
-    const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
-    defer reopened.deinit(io);
-    try expect.equal(Seq.fromRaw(5), try reopened.lastSeq(io));
-    try expect.equal(Records.fromRaw(1), try reopened.verify(io));
+    try expectRefusedWhole(&ws, &.{ 1, 5 }, 1024, error.BrokenChain);
 }
 
 /// Change the last digit of the number `bytes` holds at `at` to another: the
@@ -5139,7 +5161,7 @@ test "an empty segment in the middle of the log is damage, not a rotation to und
 
 test "a new segment whose first line did not reach the disk is a rotation undone" {
     const io = testing.io;
-    const zeros: [8192]u8 = @splat(0);
+    const zeros: [95]u8 = @splat(0);
     // The line cut short, its length without its bytes, and both at once.
     const begun = [_]struct { bytes: []const u8, written: u64 }{
         .{ .bytes = "", .written = 0 },
@@ -5200,9 +5222,21 @@ test "a newest segment too long to be a header line, with none in it, is refused
         defer journal.deinit(io);
         for (1..5) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
     }
-    const stray: [200]u8 = @splat('x');
-    try ws.write(try ws.segment(5), &stray);
-    try expectRefusedWhole(&ws, &.{ 1, 3, 5 }, 1024, error.UnsupportedFormat);
+    // Zeros are no different: the header line is synced before any space is
+    // reserved after it, so a file of them has lost what was synced.
+    for ([_]u8{ 'x', 0 }) |byte| {
+        const stray: [8192]u8 = @splat(byte);
+        for ([_]usize{ 96, stray.len }) |len| {
+            try ws.write(try ws.segment(5), stray[0..len]);
+            try expectRefusedWhole(&ws, &.{ 1, 3, 5 }, 1024, error.UnsupportedFormat);
+        }
+    }
+    // Nor is a journal's only segment.
+    var only = try Workspace.init("only");
+    defer only.deinit();
+    const zeros: [4096]u8 = @splat(0);
+    try only.write(try only.segment(1), &zeros);
+    try expectRefusedWhole(&only, &.{1}, 1024, error.UnsupportedFormat);
 }
 
 /// How many descriptors this process has open, for a test that holds an open
@@ -5595,6 +5629,10 @@ fn expectWrittenRecord(comptime E: type, record: chronicle.Journal(E).Record, ve
         .ev = record.event,
     }, .{});
     want.writer.end -= 1;
+    // Whether the records before it were durable is the log's to say.
+    var tail: [32]u8 = undefined;
+    const with_u = try std.mem.print(&tail, ",\"u\":1,\"c\":{s}", .{record.bytes[std.mem.findLast(u8, record.bytes, ",\"c\":").? + ",\"c\":".len ..]});
+    if (std.mem.endsWith(u8, record.bytes, with_u)) try want.writer.writeAll(",\"u\":1");
     const sum = chronicle.checksum(want.written());
     try want.writer.print(",\"c\":{d}}}", .{sum});
     try testing.expectEqualStrings(want.written(), record.bytes);
@@ -7001,6 +7039,10 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
     {
         defer journal.deinit(io);
         const oldest = try journal.oldestSeq(io);
+        // Nothing was compacted or dropped, so the log still begins at its
+        // first record, whatever the damage made the files look like and
+        // whether or not the rest of it reads.
+        try expect.equal(Seq.fromRaw(1), oldest);
         const walk = try journal.replay(io, Seq.fromRaw(0));
         defer walk.deinit(io);
         var seq: u64 = if (scalar.predecessor(oldest)) |prior| prior.raw() else 0;
@@ -7018,9 +7060,6 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
         }
         if (read_whole) {
             try expect.equal(Seq.fromRaw(seq), try journal.lastSeq(io));
-            // Nothing was compacted or dropped, so the log still begins at
-            // its first record, whatever the damage made the files look like.
-            try expect.equal(Seq.fromRaw(1), oldest);
             // A cut or a change at `offset` leaves every record that ends
             // before it as it was, and a log that reads cleanly reads them.
             var intact: u64 = damaged_base - 1;
@@ -8759,6 +8798,199 @@ test "an atomic batch with a hole in it and a record after it is refused, not dr
         try expect.failure(error.CorruptRecord, Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = on_truncated }));
         try testing.expectEqualSlices(u8, log.bytes, try ws.read(try ws.segment(1)));
         try ws.write(try ws.index(1), "");
+    }
+}
+
+/// Whether each record of the segment `bytes` says that a record before its
+/// commit was not durable: one letter each, `u` for one that does.
+fn unsyncedMarks(bytes: []const u8, out: []u8) ![]u8 {
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    _ = lines.next();
+    var n: usize = 0;
+    while (lines.next()) |line| : (n += 1) out[n] = if (std.mem.find(u8, line, ",\"u\":1,\"c\":") != null) 'u' else '.';
+    return out[0..n];
+}
+
+test "a record says when a record before its commit was not durable yet" {
+    const io = testing.io;
+    var marks: [32]u8 = undefined;
+    const batch = atomicEntries();
+    {
+        var ws = try Workspace.init("always");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .always });
+            defer journal.deinit(io);
+            // Synced one by one, and by the batch.
+            _ = try journal.append(io, .fromRaw(1), created(1, "n"));
+            _ = try journal.append(io, .fromRaw(2), created(2, "n"));
+            _ = try journal.appendAll(io, &batch, .atomic);
+            // A group's records after its first, whose sync they share.
+            _ = try journal.appendAll(io, &batch, .group);
+            // Two records deferred: the second and the batch after them.
+            _ = try journal.appendDeferred(io, .fromRaw(9), created(9, "n"));
+            _ = try journal.appendDeferred(io, .fromRaw(10), created(10, "n"));
+            _ = try journal.appendAll(io, &batch, .atomic);
+            _ = try journal.append(io, .fromRaw(14), created(14, "n"));
+        }
+        try testing.expectEqualStrings("......uu.uuuu.", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+    }
+    {
+        // Synced by a rotation alone.
+        var ws = try Workspace.init("segments");
+        defer ws.deinit();
+        var options = small(3, 1024);
+        options.sync = .on_segment;
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        for (1..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+        try testing.expectEqualStrings(".uu", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+        // The first of a segment is built before the rotation that syncs
+        // what is before it, and says the less it knew.
+        try testing.expectEqualStrings("uu", try unsyncedMarks(try ws.read(try ws.segment(4)), &marks));
+    }
+    {
+        // What another process left may be in the file and nowhere else.
+        var ws = try Workspace.init("reopened");
+        defer ws.deinit();
+        for (1..4) |i| {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .always });
+            defer journal.deinit(io);
+            _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+            _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+        }
+        try testing.expectEqualStrings("..u.u.", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+    }
+}
+
+/// How records 3 to 8 of `unsyncedLog` were written, after two that were
+/// synced: under one sync that had not come when the power went.
+const Unsynced = enum { group, deferred, on_segment };
+
+fn unsyncedLog(ws: *Workspace, how: Unsynced, followed: bool) !struct { bytes: []u8, from: usize, to: usize } {
+    const io = testing.io;
+    const long: [200]u8 = @splat('n');
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = if (how == .on_segment) .on_segment else .always });
+        defer journal.deinit(io);
+        for (1..3) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), &long));
+        var batch: [6]Journal.Entry = undefined;
+        for (&batch, 3..) |*entry, i| entry.* = .{ .at = .fromRaw(@intCast(i)), .event = created(@intCast(i), &long) };
+        switch (how) {
+            .group => _ = try journal.appendAll(io, &batch, .group),
+            .deferred => for (batch) |entry| {
+                _ = try journal.appendDeferred(io, entry.at, entry.event);
+            },
+            .on_segment => for (batch) |entry| {
+                _ = try journal.append(io, entry.at, entry.event);
+            },
+        }
+        if (followed) {
+            // The first makes everything before it durable; the second says so.
+            for (9..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "after"));
+        }
+    }
+    const bytes = try ws.read(try ws.segment(1));
+    const from = std.mem.find(u8, bytes, "{\"seq\":3,").?;
+    const to = std.mem.find(u8, bytes, "{\"seq\":9,") orelse bytes.len;
+    return .{ .bytes = bytes, .from = from, .to = to };
+}
+
+test "records under one sync, with any of their sectors missing, open as the prefix before the hole" {
+    const io = testing.io;
+    const sector = 512;
+    for ([_]Unsynced{ .group, .deferred, .on_segment }) |how| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const log = try unsyncedLog(&ws, how, false);
+        var at = log.from - log.from % sector;
+        while (at < log.to) : (at += sector) for ([_]usize{ 1, 2 }) |sectors| {
+            var each = try Workspace.init("hole");
+            defer each.deinit();
+            const hole = @max(at, log.from);
+            const holed = try each.arena.allocator().dupe(u8, log.bytes);
+            @memset(holed[hole..@min(at + sectors * sector, log.to)], 0);
+            try each.write(try each.segment(1), holed);
+            // The records that end before the hole, the header line aside.
+            const kept = std.mem.count(u8, log.bytes[0..hole], "\n") - 1;
+
+            // A line that lost its newline is longer than a record may be.
+            for ([_]u64{ 300, 1 << 20 }) |max_record_bytes| {
+                try each.write(try each.segment(1), holed);
+                each.root.deleteFile(io, try each.index(1)) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+                const options: Journal.Options = .{ .max_record_bytes = Bytes.fromRaw(max_record_bytes) };
+                {
+                    var keep = options;
+                    keep.on_truncated = .fail;
+                    if (Journal.open(testing.allocator, io, each.path, keep)) |journal| {
+                        journal.deinit(io);
+                        return error.TestExpectedError;
+                    } else |err| try testing.expect(err == error.CorruptRecord or err == error.TruncatedRecord);
+                    try testing.expectEqualSlices(u8, holed, try each.read(try each.segment(1)));
+                }
+                {
+                    const journal = try Journal.open(testing.allocator, io, each.path, options);
+                    defer journal.deinit(io);
+                    try expect.equal(Seq.fromRaw(kept), try journal.lastSeq(io));
+                    try testing.expect((try journal.status(io)).dropped_bytes != Bytes.fromRaw(0) or @min(at + sectors * sector, log.to) == log.to);
+                    _ = try journal.append(io, .fromRaw(9), created(9, "after"));
+                }
+                const reopened = try Journal.open(testing.allocator, io, each.path, .{ .on_truncated = .fail, .verify = .full });
+                defer reopened.deinit(io);
+                try expect.equal(Records.fromRaw(kept + 1), try reopened.verify(io));
+            }
+        };
+    }
+}
+
+test "a hole a later record proves was synced is refused, and the file left" {
+    const io = testing.io;
+    for ([_]Unsynced{ .group, .deferred }) |how| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const log = try unsyncedLog(&ws, how, true);
+        const middle = log.from + (log.to - log.from) / 2;
+        @memset(log.bytes[middle..][0..512], 0);
+        try ws.write(try ws.segment(1), log.bytes);
+        try ws.root.deleteFile(io, try ws.index(1));
+        try expectRefusedWhole(&ws, &.{1}, 0, error.CorruptRecord);
+    }
+}
+
+test "one changed record at the end is dropped, and two are refused" {
+    const io = testing.io;
+    for ([_][]const []const u8{ &.{"five"}, &.{ "four", "five" } }) |changed| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const log = try batchedLog(&ws, .group);
+        for (changed) |name| log.bytes[std.mem.find(u8, log.bytes, name).?] = 'F';
+        try ws.write(try ws.segment(1), log.bytes);
+        try ws.root.deleteFile(io, try ws.index(1));
+        if (changed.len == 2) {
+            try expectRefusedWhole(&ws, &.{1}, 0, error.ChecksumMismatch);
+            continue;
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
+    }
+}
+
+test "a record changed inside the batch the log ends with is refused, not dropped with the batch" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const log = try batchedLog(&ws, .atomic);
+    // The batch is all there. No power cut changes a letter.
+    log.bytes[std.mem.find(u8, log.bytes, "four").?] = 'F';
+    try ws.write(try ws.segment(1), log.bytes);
+    try ws.root.deleteFile(io, try ws.index(1));
+    for ([_]chronicle.OnTruncated{ .fail, .drop }) |on_truncated| {
+        try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = on_truncated, .verify = .full }));
+        try testing.expectEqualSlices(u8, log.bytes, try ws.read(try ws.segment(1)));
     }
 }
 

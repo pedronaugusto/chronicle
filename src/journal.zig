@@ -891,7 +891,7 @@ pub fn Journal(comptime Event: type) type {
             roomForKeys(s, &room);
             // Built before the write: a record the journal could not hold is a
             // record that must not reach the disk either.
-            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place);
+            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place, !s.log.isDurable(s.seq));
             var held = false;
             defer if (!held) built.release();
 
@@ -978,12 +978,15 @@ pub fn Journal(comptime Event: type) type {
                 room.add(s, &keys);
             }
             roomForKeys(s, &room);
+            // Of the records before the batch; one of a group has the ones
+            // before it in the batch too, which its own sync has yet to cover.
+            const unsynced_before = !s.log.isDurable(before);
             var link = s.log.chainTip();
             const staged_from = s.log.mark();
             for (entries, 0..) |entry, i| {
                 const numbered = values.advance(before, .fromRaw(i + 1)) catch aegis.assert.never("the last of them, `last`, was numbered above");
                 const place: ?StreamAt = if (streamed) .{ .id = in.stream.bytes, .version = run.head.advance(.fromRaw(i + 1)) catch aegis.assert.never("the last of them, `run.last`, was placed above") } else null;
-                var item = self.encode(s, numbered, entry.at, link, entry.event, batch, place) catch |err| {
+                var item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, unsynced_before or (batch == null and i != 0)) catch |err| {
                     s.unstage(io, staged_from);
                     return err;
                 };
@@ -2597,7 +2600,7 @@ pub fn Journal(comptime Event: type) type {
         /// would produce: an `Event` whose slices point at a stack buffer is
         /// safe to append. Where nothing will, that parse would build a record
         /// and drop it unread, so it is not done.
-        fn encode(self: *Self, s: *State, seq: Seq, at: Time, back_link: u32, event: Event, batch: ?envelope.Batch, place: ?StreamAt) AppendError!Built {
+        fn encode(self: *Self, s: *State, seq: Seq, at: Time, back_link: u32, event: Event, batch: ?envelope.Batch, place: ?StreamAt, unsynced_before: bool) AppendError!Built {
             // A record numbered outside what a reader accepts would be durable
             // before anything noticed, so these hold in every build.
             aegis.assert.invariant(seq != values.beginning, "a record is numbered from one");
@@ -2629,6 +2632,10 @@ pub fn Journal(comptime Event: type) type {
                 out.clearRetainingCapacity();
             }
             var record = try self.openLine(&encoding, seq, at, back_link, event, batch, place);
+            // Whether what is before this record's commit was durable, which
+            // tells an open a commit a power cut took from damage to one that
+            // was synced (docs/design.md).
+            if (unsynced_before) record.member("u", @as(u8, 1)) catch return error.OutOfMemory;
             // The checksum covers everything the record says except the
             // checksum itself: the object so far, before `,"c":<crc>}` closes
             // it.
