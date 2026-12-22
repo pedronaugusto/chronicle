@@ -63,7 +63,7 @@ pub const furthest: Bytes = .fromRaw(std.math.maxInt(u64));
 pub const no_bytes: Bytes = .fromRaw(0);
 pub const no_records: Records = .fromRaw(0);
 
-/// The place before the first record: what `replay` and `subscribeFrom` take
+/// The place before the first record: what `replay` and `subscribe` take
 /// to read everything the log holds.
 pub const beginning: Seq = .fromRaw(0);
 

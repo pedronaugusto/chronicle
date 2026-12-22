@@ -60,28 +60,31 @@ fn replayState(comptime E: type, walk: *chronicle.Journal(E).Replay) *implementa
 /// equal whether the records came off the disk or arrived live, which is what
 /// several tests below check.
 const Registry = struct {
-    live: u32 = 0,
-    events: u32 = 0,
-    unknown: u32 = 0,
-    names: u64 = 0,
-    last: u64 = 0,
+    totals: Totals = .{},
+    sink: Journal.Sink = .{ .applyFn = apply },
 
-    fn sink(self: *Registry) Journal.Sink {
-        return .{ .ctx = self, .f = apply };
-    }
+    /// What a snapshot holds, and what two folds are compared by.
+    const Totals = struct {
+        live: u32 = 0,
+        events: u32 = 0,
+        unknown: u32 = 0,
+        names: u64 = 0,
+        last: u64 = 0,
+    };
 
-    fn apply(ctx: *anyopaque, record: Journal.Record) void {
-        const self: *Registry = @ptrCast(@alignCast(ctx));
-        self.events += 1;
-        self.last = record.seq.raw();
+    fn apply(sink: *Journal.Sink, _: Io, record: Journal.Record) Journal.SinkError!void {
+        const self: *Registry = @fieldParentPtr("sink", sink);
+        const totals = &self.totals;
+        totals.events += 1;
+        totals.last = record.seq.raw();
         switch (record.event) {
             .created => |e| {
-                self.live += 1;
-                self.names ^= std.hash.Wyhash.hash(e.id, e.name);
+                totals.live += 1;
+                totals.names ^= std.hash.Wyhash.hash(e.id, e.name);
             },
-            .renamed => |e| self.names ^= std.hash.Wyhash.hash(e.id, e.name),
-            .removed => self.live -= 1,
-            .unknown => self.unknown += 1,
+            .renamed => |e| totals.names ^= std.hash.Wyhash.hash(e.id, e.name),
+            .removed => totals.live -= 1,
+            .unknown => totals.unknown += 1,
         }
     }
 };
@@ -538,7 +541,7 @@ test "appendAll writes every entry and numbers them in order" {
     var folded: Registry = .{};
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
-    try journal.subscribe(io, folded.sink());
+    try journal.subscribe(io, &.{&folded.sink}, chronicle.beginning);
 
     // An empty batch writes nothing and says where the log got to.
     try expect.equal(Seq.fromRaw(0), (try journal.appendAll(io, &.{}, .{})).seq);
@@ -555,9 +558,9 @@ test "appendAll writes every entry and numbers them in order" {
     try expect.equal(Seq.fromRaw(4), try journal.lastSeq(io));
 
     // Every record went to the sinks, in order, as if appended one at a time.
-    try expect.equal(@as(u32, 4), folded.events);
-    try expect.equal(@as(u64, 4), folded.last);
-    try expect.equal(@as(u32, 1), folded.live);
+    try expect.equal(@as(u32, 4), folded.totals.events);
+    try expect.equal(@as(u64, 4), folded.totals.last);
+    try expect.equal(@as(u32, 1), folded.totals.live);
 
     // And the lines are on the disk with their own timestamps and checksums.
     const on_disk = try ws.read(try ws.segment(1));
@@ -1505,7 +1508,7 @@ test "reconcile hands a sink the record that survived a failed write" {
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
     var fold: Sequenced = .{};
-    try journal.subscribe(io, fold.sink());
+    try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
     _ = try journal.append(io, .fromRaw(1), created(1, "one"), .{});
 
     // The record reaches the file and the answer saying so is lost.
@@ -1538,7 +1541,7 @@ test "a reconcile that runs out of memory is made again, and each sink has every
         const journal = try Journal.open(failing.allocator(), io, ws.path, .{ .sync = .never, .tail_records = .fromRaw(0) });
         defer journal.deinit(io);
         var fold: Sequenced = .{};
-        try journal.subscribe(io, fold.sink());
+        try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
         _ = try journal.append(io, .fromRaw(1), created(1, "one"), .{});
 
         // The record reaches the file and the answer saying so is lost.
@@ -1583,7 +1586,7 @@ test "a sink a reader subscribes is handed the records the reader knows, and ref
     // In the segment the reader has open, and past the newest it knows.
     try fill(io, writer, 4, 6, "after");
     var fold: Sequenced = .{};
-    try reader.subscribe(io, fold.sink());
+    try reader.subscribe(io, &.{&fold.sink}, chronicle.beginning);
     try expect.equal(@as(u64, 3), fold.last);
     try reader.refresh(io);
     try testing.expect(fold.ok);
@@ -1612,7 +1615,7 @@ fn followsWriter(comptime by: enum { refresh, backup }) !void {
     const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
     defer reader.deinit(io);
     var fold: Sequenced = .{};
-    try reader.subscribe(io, fold.sink());
+    try reader.subscribe(io, &.{&fold.sink}, chronicle.beginning);
 
     var returned: aegis.Atomic(Flag) = .init(.down);
     const wait = struct {
@@ -1661,7 +1664,7 @@ fn writeThroughCancels(io: Io, journal: *Journal, fold: *Registry) !void {
         .{ .at = .fromRaw(3), .event = created(3, "three") },
     }, .{})).seq);
     try testing.expect(!(try journal.status(io)).persistence_failed);
-    try expect.equal(@as(u32, 3), fold.events);
+    try expect.equal(@as(u32, 3), fold.totals.events);
     try journal.snapshot(io, "state");
     try journal.truncateAfter(io, Seq.fromRaw(2));
     try journal.compact(io, Seq.fromRaw(1));
@@ -1683,7 +1686,7 @@ test "a cancel that lands on a write is not a failed write" {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
         var fold: Registry = .{};
-        try journal.subscribe(io, fold.sink());
+        try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
 
         // Every write from here is where a cancel would land. Each record
         // still goes down whole, the journal is not latched, and the sink
@@ -1714,14 +1717,14 @@ test "a deferred record is published at once and made durable with the next flus
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
     var fold: Registry = .{};
-    try journal.subscribe(io, fold.sink());
+    try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
 
     const syncs = quiescent(journal).log.record_syncs;
     try expect.equal(Seq.fromRaw(1), (try journal.append(io, .fromRaw(1), created(1, "one"), .{ .durability = .deferred })).seq);
     try expect.equal(Seq.fromRaw(2), (try journal.append(io, .fromRaw(2), created(2, "two"), .{ .durability = .deferred })).seq);
     // Published at once: the fold has both, and a reader of the files
     // beside the writer finds them there.
-    try expect.equal(@as(u32, 2), fold.events);
+    try expect.equal(@as(u32, 2), fold.totals.events);
     try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
     {
         const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
@@ -1733,7 +1736,7 @@ test "a deferred record is published at once and made durable with the next flus
     try expect.equal(syncs, quiescent(journal).log.record_syncs);
     try expect.equal(Seq.fromRaw(3), (try journal.append(io, .fromRaw(3), created(3, "three"), .{})).seq);
     try expect.equal(syncs + 1, quiescent(journal).log.record_syncs);
-    try expect.equal(@as(u32, 3), fold.events);
+    try expect.equal(@as(u32, 3), fold.totals.events);
 }
 
 test "every fsync policy writes a log that opens with the same records" {
@@ -1908,7 +1911,7 @@ test "reconcile writes the records a failed sync may have lost again before it a
     const journal = try Journal.open(testing.allocator, io, ws.path, .{});
     defer journal.deinit(io);
     var fold: Sequenced = .{};
-    try journal.subscribe(io, fold.sink());
+    try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
     _ = try journal.append(io, .fromRaw(1), created(1, "one"), .{});
 
     const no_sync = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
@@ -2542,7 +2545,7 @@ test "a fold built from the disk equals the fold built live" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, .{});
         defer journal.deinit(io);
-        try journal.subscribe(io, live.sink());
+        try journal.subscribe(io, &.{&live.sink}, chronicle.beginning);
         _ = try journal.append(io, .fromRaw(1), created(1, "alpha"), .{});
         _ = try journal.append(io, .fromRaw(2), created(2, "beta"), .{});
         _ = try journal.append(io, .fromRaw(3), .{ .renamed = .{ .id = 1, .name = "gamma" } }, .{});
@@ -2552,15 +2555,15 @@ test "a fold built from the disk equals the fold built live" {
     var replayed: Registry = .{};
     const reopened = try Journal.open(testing.allocator, io, ws.path, .{});
     defer reopened.deinit(io);
-    try reopened.subscribe(io, replayed.sink());
+    try reopened.subscribe(io, &.{&replayed.sink}, chronicle.beginning);
 
-    try expect.equal(@as(u32, 4), replayed.events);
-    try expect.equal(live, replayed);
+    try expect.equal(@as(u32, 4), replayed.totals.events);
+    try expect.equal(live.totals, replayed.totals);
 
     // And a sink keeps seeing records after it has caught up.
     _ = try reopened.append(io, .fromRaw(5), created(3, "delta"), .{});
-    try expect.equal(@as(u32, 5), replayed.events);
-    try expect.equal(@as(u32, 2), replayed.live);
+    try expect.equal(@as(u32, 5), replayed.totals.events);
+    try expect.equal(@as(u32, 2), replayed.totals.live);
 }
 
 test "one pass feeds every fold, and equals the folds fed one at a time" {
@@ -2573,24 +2576,24 @@ test "one pass feeds every fold, and equals the folds fed one at a time" {
     for (1..301) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
 
     var one_at_a_time: [5]Registry = @splat(.{});
-    for (&one_at_a_time) |*fold| try journal.subscribe(io, fold.sink());
+    for (&one_at_a_time) |*fold| try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
 
     var together: [5]Registry = @splat(.{});
-    var sinks: [5]Journal.Sink = undefined;
-    for (&together, &sinks) |*fold, *sink| sink.* = fold.sink();
-    try journal.subscribeAll(io, &sinks);
+    var sinks: [5]*Journal.Sink = undefined;
+    for (&together, &sinks) |*fold, *sink| sink.* = &fold.sink;
+    try journal.subscribe(io, &sinks, chronicle.beginning);
 
     for (&together, &one_at_a_time) |shared, separate| {
-        try expect.equal(separate, shared);
-        try expect.equal(@as(u32, 300), shared.events);
+        try expect.equal(separate.totals, shared.totals);
+        try expect.equal(@as(u32, 300), shared.totals.events);
     }
 
     // And every fold, however it was registered, takes the records that come
     // after it.
     _ = try journal.append(io, .fromRaw(301), created(301, "n"), .{});
     for (&together, &one_at_a_time) |shared, separate| {
-        try expect.equal(@as(u64, 301), shared.last);
-        try expect.equal(@as(u64, 301), separate.last);
+        try expect.equal(@as(u64, 301), shared.totals.last);
+        try expect.equal(@as(u64, 301), separate.totals.last);
     }
 }
 
@@ -2604,17 +2607,20 @@ test "a fold can be dropped, and stops being called" {
 
     var leaving: Registry = .{};
     var staying: Registry = .{};
-    try journal.subscribe(io, leaving.sink());
-    try journal.subscribe(io, staying.sink());
+    try journal.subscribe(io, &.{&leaving.sink}, chronicle.beginning);
+    try journal.subscribe(io, &.{&staying.sink}, chronicle.beginning);
 
     _ = try journal.append(io, .fromRaw(1), created(1, "one"), .{});
-    try testing.expect(try journal.unsubscribe(io, leaving.sink()));
+    journal.unsubscribe(io, &leaving.sink);
     _ = try journal.append(io, .fromRaw(2), created(2, "two"), .{});
 
-    try expect.equal(@as(u64, 1), leaving.last);
-    try expect.equal(@as(u64, 2), staying.last);
-    // A fold that is not registered is not one that can be dropped.
-    try testing.expect(!try journal.unsubscribe(io, leaving.sink()));
+    try expect.equal(@as(u64, 1), leaving.totals.last);
+    try expect.equal(@as(u64, 2), staying.totals.last);
+    // Dropping one that is not registered does nothing to the others.
+    journal.unsubscribe(io, &leaving.sink);
+    _ = try journal.append(io, .fromRaw(3), created(3, "three"), .{});
+    try expect.equal(@as(u64, 1), leaving.totals.last);
+    try expect.equal(@as(u64, 3), staying.totals.last);
 }
 
 test "a record appended beside a shared subscribe lands in every fold exactly once" {
@@ -2639,13 +2645,13 @@ test "a record appended beside a shared subscribe lands in every fold exactly on
     }.f;
 
     var folds: [4]Sequenced = @splat(.{});
-    var sinks: [4]Journal.Sink = undefined;
-    for (&folds, &sinks) |*fold, *sink| sink.* = fold.sink();
+    var sinks: [4]*Journal.Sink = undefined;
+    for (&folds, &sinks) |*fold, *sink| sink.* = &fold.sink;
 
     var group: Io.Group = .init;
     defer group.cancel(io);
     try group.concurrent(io, appender, .{ io, journal });
-    try journal.subscribeAll(io, &sinks);
+    try journal.subscribe(io, &sinks, chronicle.beginning);
     try group.await(io);
 
     for (&folds) |fold| {
@@ -2665,13 +2671,10 @@ const Sequenced = struct {
     seen: u64 = 0,
     last: u64 = 0,
     ok: bool = true,
+    sink: Journal.Sink = .{ .applyFn = apply },
 
-    fn sink(self: *Sequenced) Journal.Sink {
-        return .{ .ctx = self, .f = apply };
-    }
-
-    fn apply(ctx: *anyopaque, record: Journal.Record) void {
-        const self: *Sequenced = @ptrCast(@alignCast(ctx));
+    fn apply(sink: *Journal.Sink, _: Io, record: Journal.Record) Journal.SinkError!void {
+        const self: *Sequenced = @fieldParentPtr("sink", sink);
         if (record.seq != Seq.fromRaw(self.last + 1)) self.ok = false;
         self.last = record.seq.raw();
         self.seen += 1;
@@ -3089,23 +3092,23 @@ test "subscribe folds a history longer than the tail, streaming from the disk" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(7, 3));
         defer journal.deinit(io);
-        try journal.subscribe(io, live.sink());
+        try journal.subscribe(io, &.{&live.sink}, chronicle.beginning);
         for (1..51) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
     }
 
     var replayed: Registry = .{};
     const reopened = try Journal.open(testing.allocator, io, ws.path, small(7, 3));
     defer reopened.deinit(io);
-    try reopened.subscribe(io, replayed.sink());
+    try reopened.subscribe(io, &.{&replayed.sink}, chronicle.beginning);
 
-    try expect.equal(@as(u32, 50), replayed.events);
-    try expect.equal(@as(u64, 50), replayed.last);
-    try expect.equal(live, replayed);
+    try expect.equal(@as(u32, 50), replayed.totals.events);
+    try expect.equal(@as(u64, 50), replayed.totals.last);
+    try expect.equal(live.totals, replayed.totals);
 
     // No record twice at the seam between the disk and the tail.
     var from_forty: Registry = .{};
-    try reopened.subscribeFrom(io, from_forty.sink(), Seq.fromRaw(40));
-    try expect.equal(@as(u32, 10), from_forty.events);
+    try reopened.subscribe(io, &.{&from_forty.sink}, Seq.fromRaw(40));
+    try expect.equal(@as(u32, 10), from_forty.totals.events);
 }
 
 /// An event that writes and cannot read back: written as a string, read as
@@ -3234,7 +3237,7 @@ test "a journal with no tail still appends, and a sink still gets every record" 
     // to append: what the sink is handed is parsed out of the bytes that were
     // written, not out of the caller's memory.
     var fold: LastName = .{};
-    try journal.subscribe(io, fold.sink());
+    try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
     var name: [8]u8 = "onstackk".*;
     _ = try journal.append(io, .fromRaw(11), created(11, &name), .{});
     @memset(&name, 'z');
@@ -3249,13 +3252,10 @@ const LastName = struct {
     name: [64]u8 = undefined,
     length: usize = 0,
     seen: u32 = 0,
+    sink: Journal.Sink = .{ .applyFn = apply },
 
-    fn sink(self: *LastName) Journal.Sink {
-        return .{ .ctx = self, .f = apply };
-    }
-
-    fn apply(ctx: *anyopaque, record: Journal.Record) void {
-        const self: *LastName = @ptrCast(@alignCast(ctx));
+    fn apply(sink: *Journal.Sink, _: Io, record: Journal.Record) Journal.SinkError!void {
+        const self: *LastName = @fieldParentPtr("sink", sink);
         self.seen += 1;
         const found = switch (record.event) {
             .created => |e| e.name,
@@ -4516,13 +4516,13 @@ test "a snapshot plus the records after it folds to the whole log" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
         defer journal.deinit(io);
-        try journal.subscribe(io, whole.sink());
+        try journal.subscribe(io, &.{&whole.sink}, chronicle.beginning);
         for (1..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
 
         // Halfway through, write the fold out and drop what it already covers.
         var half: Registry = .{};
-        try journal.subscribeFrom(io, half.sink(), Seq.fromRaw(0));
-        try journal.snapshot(io, std.mem.asBytes(&half));
+        try journal.subscribe(io, &.{&half.sink}, Seq.fromRaw(0));
+        try journal.snapshot(io, std.mem.asBytes(&half.totals));
         try journal.compact(io, try journal.lastSeq(io));
 
         for (11..16) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
@@ -4534,10 +4534,10 @@ test "a snapshot plus the records after it folds to the whole log" {
     const snapshot = (try reopened.loadSnapshot(testing.allocator, io)) orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
     try expect.equal(Seq.fromRaw(10), snapshot.seq);
-    var restored: Registry = std.mem.bytesToValue(Registry, snapshot.state[0..@sizeOf(Registry)]);
-    try reopened.subscribeFrom(io, restored.sink(), snapshot.seq);
+    var restored: Registry = .{ .totals = std.mem.bytesToValue(Registry.Totals, snapshot.state[0..@sizeOf(Registry.Totals)]) };
+    try reopened.subscribe(io, &.{&restored.sink}, snapshot.seq);
 
-    try expect.equal(whole, restored);
+    try expect.equal(whole.totals, restored.totals);
     try expect.equal(Seq.fromRaw(15), try reopened.lastSeq(io));
 }
 
@@ -4553,7 +4553,7 @@ test "a fold restored to a cursor older than the log's history is told" {
     try expect.equal(Seq.fromRaw(7), try journal.oldestSeq(io));
 
     var stale: Sequenced = .{ .last = 2 };
-    try expect.failure(error.HistoryDropped, journal.subscribeFrom(io, stale.sink(), Seq.fromRaw(2)));
+    try expect.failure(error.HistoryDropped, journal.subscribe(io, &.{&stale.sink}, Seq.fromRaw(2)));
     try expect.equal(@as(u64, 0), stale.seen);
     // Nothing was registered: an append reaches no sink.
     _ = try journal.append(io, .fromRaw(11), created(11, "n"), .{});
@@ -4561,13 +4561,16 @@ test "a fold restored to a cursor older than the log's history is told" {
 
     // From just before the oldest record, nothing is missed.
     var exact: Sequenced = .{ .last = 6 };
-    try journal.subscribeFrom(io, exact.sink(), Seq.fromRaw(6));
+    try journal.subscribe(io, &.{&exact.sink}, Seq.fromRaw(6));
     try testing.expect(exact.ok);
     try expect.equal(@as(u64, 11), exact.last);
-    // And zero is everything the log holds.
+    // And an empty fold is told that the start is gone, unless it asks for
+    // what is left.
     var everything: Registry = .{};
-    try journal.subscribe(io, everything.sink());
-    try expect.equal(@as(u32, 5), everything.events);
+    try expect.failure(error.HistoryDropped, journal.subscribe(io, &.{&everything.sink}, chronicle.beginning));
+    try expect.equal(@as(u32, 0), everything.totals.events);
+    try journal.subscribe(io, &.{&everything.sink}, try (try journal.oldestSeq(io)).predecessor());
+    try expect.equal(@as(u32, 5), everything.totals.events);
 }
 
 test "a snapshot newer than a truncated log is not restored" {
@@ -5129,9 +5132,9 @@ test "a backup is a whole journal, snapshot and indexes and all" {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
         defer journal.deinit(io);
-        try journal.subscribe(io, whole.sink());
+        try journal.subscribe(io, &.{&whole.sink}, chronicle.beginning);
         for (1..12) |i| _ = try journal.append(io, .fromRaw(@intCast(i * 10)), created(@intCast(i), "n"), .{});
-        try journal.snapshot(io, std.mem.asBytes(&whole));
+        try journal.snapshot(io, std.mem.asBytes(&whole.totals));
         _ = try journal.append(io, .fromRaw(120), created(12, "after the snapshot"), .{});
 
         copied = try journal.backup(io, copy_path);
@@ -5183,8 +5186,8 @@ test "a backup is a whole journal, snapshot and indexes and all" {
     try expect.equal(@as(usize, 3), (try copy.segmentCount(io)));
 
     var refolded: Registry = .{};
-    try copy.subscribe(io, refolded.sink());
-    try expect.equal(whole, refolded);
+    try copy.subscribe(io, &.{&refolded.sink}, chronicle.beginning);
+    try expect.equal(whole.totals, refolded.totals);
 
     // And the copy goes on from where it was cut.
     try expect.equal(Seq.fromRaw(13), (try copy.append(io, .fromRaw(130), created(13, "onwards"), .{})).seq);
@@ -6579,9 +6582,9 @@ test "two hundred thousand records open and replay within bounded memory" {
 
     // And a fold over the whole of it still holds one record at a time.
     var counted: Registry = .{};
-    try journal.subscribe(io, counted.sink());
-    try expect.equal(@as(u64, count), counted.last);
-    try expect.equal(@as(u32, count), counted.events);
+    try journal.subscribe(io, &.{&counted.sink}, chronicle.beginning);
+    try expect.equal(@as(u64, count), counted.totals.last);
+    try expect.equal(@as(u32, count), counted.totals.events);
 }
 
 //========================================================================
@@ -7323,13 +7326,10 @@ fn generateName(s: *shakedown.Source, buf: []u8) []u8 {
 const Digest = struct {
     hash: std.hash.Wyhash = .init(0),
     records: u64 = 0,
+    sink: Journal.Sink = .{ .applyFn = applySink },
 
-    fn sink(self: *Digest) Journal.Sink {
-        return .{ .ctx = self, .f = applySink };
-    }
-
-    fn applySink(ctx: *anyopaque, record: Journal.Record) void {
-        const self: *Digest = @ptrCast(@alignCast(ctx));
+    fn applySink(sink: *Journal.Sink, _: Io, record: Journal.Record) Journal.SinkError!void {
+        const self: *Digest = @fieldParentPtr("sink", sink);
         self.apply(record.seq.raw(), record.at.raw(), record.event);
     }
 
@@ -7412,7 +7412,7 @@ fn fuzzRoundTrip(_: void, c: *shakedown.Case) anyerror!void {
     {
         const journal = try Journal.open(testing.allocator, io, ws.path, options);
         defer journal.deinit(io);
-        try journal.subscribe(io, live.sink());
+        try journal.subscribe(io, &.{&live.sink}, chronicle.beginning);
 
         var batch: [4]Journal.Entry = undefined;
         while (appended.items.len < 24 and s.more(7)) {
@@ -7460,7 +7460,7 @@ fn fuzzRoundTrip(_: void, c: *shakedown.Case) anyerror!void {
     const cursor = gen.intRange(s, usize, 0, (appended.items.len + 1) - 1);
     _ = try expectReplayed(journal, cursor, appended.items, lines.items);
     var reopened: Digest = .{};
-    try journal.subscribeFrom(io, reopened.sink(), Seq.fromRaw(0));
+    try journal.subscribe(io, &.{&reopened.sink}, Seq.fromRaw(0));
     try expect.equal(expected.final(), reopened.final());
 }
 
@@ -7952,14 +7952,11 @@ pub const CountedEvent = struct {
     const J = chronicle.Journal(CountedEvent);
     const Fold = struct {
         seen: u64 = 0,
-        fn sink(fold: *Fold) J.Sink {
-            return .{ .ctx = fold, .f = struct {
-                fn accept(ctx: *anyopaque, record: J.Record) void {
-                    const f: *Fold = @ptrCast(@alignCast(ctx));
-                    aegis.assert.invariant(record.seq == Seq.fromRaw(f.seen + 1), "records arrive in seq order");
-                    f.seen = record.seq.raw();
-                }
-            }.accept };
+        sink: J.Sink = .{ .applyFn = accept },
+        fn accept(sink: *J.Sink, _: Io, record: J.Record) J.SinkError!void {
+            const fold: *Fold = @fieldParentPtr("sink", sink);
+            aegis.assert.invariant(record.seq == Seq.fromRaw(fold.seen + 1), "records arrive in seq order");
+            fold.seen = record.seq.raw();
         }
     };
 };
@@ -7976,14 +7973,14 @@ test "five folds over one pass parse each event once" {
     for (0..count / entries.len) |_| _ = try journal.appendAll(io, &entries, .{});
     var one: CountedEvent.Fold = .{};
     const before = CountedEvent.parses;
-    try journal.subscribe(io, one.sink());
+    try journal.subscribe(io, &.{&one.sink}, chronicle.beginning);
     try expect.equal(before + count, CountedEvent.parses);
     try expect.equal(@as(u64, count), one.seen);
     var five: [5]CountedEvent.Fold = @splat(.{});
-    var sinks: [5]J.Sink = undefined;
-    for (&five, &sinks) |*fold, *sink| sink.* = fold.sink();
+    var sinks: [5]*J.Sink = undefined;
+    for (&five, &sinks) |*fold, *sink| sink.* = &fold.sink;
     const parsed = CountedEvent.parses;
-    try journal.subscribeAll(io, &sinks);
+    try journal.subscribe(io, &sinks, chronicle.beginning);
     try expect.equal(parsed + count, CountedEvent.parses);
     for (five) |fold| try expect.equal(@as(u64, count), fold.seen);
 }
@@ -8005,7 +8002,7 @@ test "an append nobody keeps encodes once and a replay parses once" {
     try expect.equal(parses, CountedEvent.parses);
     try expect.equal(writes + count, CountedEvent.writes);
     var counted: CountedEvent.Fold = .{};
-    try journal.subscribe(io, counted.sink());
+    try journal.subscribe(io, &.{&counted.sink}, chronicle.beginning);
     try expect.equal(parses + count, CountedEvent.parses);
     try expect.equal(@as(u64, count), counted.seen);
 }
@@ -8166,7 +8163,7 @@ test "a refresh that runs out of memory leaves every tail record owned and count
         const reader = try Journal.open(failing.allocator(), io, ws.path, .{ .access = .read });
         defer reader.deinit(io);
         var fold: Sequenced = .{};
-        try reader.subscribe(io, fold.sink());
+        try reader.subscribe(io, &.{&fold.sink}, chronicle.beginning);
         try fill(io, writer, 1, 20, "external");
         failing.fail_index = failing.alloc_index + offset;
         reader.refresh(io) catch |err| {

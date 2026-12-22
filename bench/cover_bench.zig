@@ -253,16 +253,14 @@ fn seqAt(io: Io, gpa: std.mem.Allocator, data: []const u8) !void {
 
 const Fold = struct {
     seen: u64 = 0,
-    fn sink(fold: *Fold) J.Sink {
-        return .{ .ctx = fold, .f = accept };
-    }
-    fn accept(ctx: *anyopaque, record: J.Record) void {
-        const fold: *Fold = @ptrCast(@alignCast(ctx)); // safe: the sink's context is the live Fold it was made from.
+    sink: J.Sink = .{ .applyFn = accept },
+    fn accept(sink: *J.Sink, _: Io, record: J.Record) J.SinkError!void {
+        const fold: *Fold = @fieldParentPtr("sink", sink);
         fold.seen += record.event.value;
     }
 };
 
-/// `subscribeFrom` and `subscribeAllFrom` over the last 100,000 records (2 in a smoke run): the
+/// `subscribe` of one fold and of five over the last 100,000 records (2 in a smoke run): the
 /// last tenth of the journal `fill` writes.
 fn subscribeFrom(io: Io, gpa: std.mem.Allocator, data: []const u8) !void {
     const journal = try J.open(gpa, io, data, options(.never, .read));
@@ -273,18 +271,18 @@ fn subscribeFrom(io: Io, gpa: std.mem.Allocator, data: []const u8) !void {
     {
         var one: Fold = .{};
         const started = now(io);
-        try journal.subscribeFrom(io, one.sink(), from);
+        try journal.subscribe(io, &.{&one.sink}, from);
         const elapsed = since(io, started);
-        _ = try journal.unsubscribe(io, one.sink());
+        journal.unsubscribe(io, &one.sink);
         try rate("subscribe-from", items, elapsed);
         try check("subscribe-from", "seen", one.seen);
     }
     {
         var five: [5]Fold = @splat(.{});
-        var sinks: [5]J.Sink = undefined;
-        for (&five, &sinks) |*fold, *s| s.* = fold.sink();
+        var sinks: [5]*J.Sink = undefined;
+        for (&five, &sinks) |*fold, *s| s.* = &fold.sink;
         const started = now(io);
-        try journal.subscribeAllFrom(io, &sinks, from);
+        try journal.subscribe(io, &sinks, from);
         const elapsed = since(io, started);
         var seen: u64 = 0;
         for (five) |fold| seen += fold.seen;

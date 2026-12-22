@@ -145,6 +145,10 @@ pub fn Journal(comptime Event: type) type {
         /// instant as a signal for the cancel, so a reader stopped as a
         /// record arrives is stopped.
         changed: aegis.Condition,
+        /// Signaled under the lock when a `recover` gives back the sinks it
+        /// had, and waited on by whoever has to call one of them next, or
+        /// never again.
+        recovered: aegis.Condition,
 
         /// The active segment's field indexes, built as records are appended
         /// and written beside it when it seals. Stale when they may not hold
@@ -215,7 +219,7 @@ pub fn Journal(comptime Event: type) type {
             /// copies it. Reused, so once it has held a record that long such an
             /// append allocates nothing.
             line: std.ArrayList(u8),
-            /// The sinks, and how far each record has been handed on.
+            /// The sinks, and how far each of them has got.
             subscriptions: Subscriptions,
             /// Bumped by `nudge`: a wake with no record behind it.
             nudges: u64,
@@ -257,11 +261,8 @@ pub fn Journal(comptime Event: type) type {
             /// until the guard it came from is released.
             fn tailSince(s: *const State, cursor: Seq) TailWindow {
                 const items = s.tail.entries.items;
-                if (items.len == 0) return .{ .records = items, .complete = !values.below(cursor, s.seq) };
-                const first = items[0].record.seq;
-                // The tail starts one record after `tail_base`; a cursor behind
-                // that has fallen off the front of it.
-                if (values.below(cursor, values.predecessor(first) orelse values.beginning)) return .{ .records = items, .complete = false };
+                // A cursor behind that has fallen off the front of the tail.
+                if (values.below(cursor, s.tailReach())) return .{ .records = items, .complete = false };
                 // The records the cursor has already passed: found by number,
                 // since a removed record's stub leaves a gap in the tail.
                 const skip = std.sort.partitionPoint(OwnedRecord, items, cursor, struct {
@@ -270,6 +271,26 @@ pub fn Journal(comptime Event: type) type {
                     }
                 }.atOrBefore);
                 return .{ .records = items[skip..], .complete = true };
+            }
+
+            /// The lowest cursor the tail holds every record after.
+            fn tailReach(s: *const State) Seq {
+                const items = s.tail.entries.items;
+                if (items.len == 0) return s.seq;
+                return values.predecessor(items[0].record.seq) orelse values.beginning;
+            }
+
+            /// Hand each registered sink the records it has not had, from the
+            /// tail: the ones just appended, and behind them those it failed
+            /// at before. A sink the tail does not reach back to is left for
+            /// `recover`. No sink's failure is an append's.
+            fn feed(s: *State, io: Io) void {
+                const places = s.subscriptions.places.items;
+                const from = Subscriptions.begin(places, s.tailReach(), s.seq) orelse return;
+                for (s.tailSince(from).records) |owned| {
+                    if (Subscriptions.hand(places, io, owned.record) == .by_none) return;
+                }
+                Subscriptions.passed(places, s.seq);
             }
 
             fn clearTail(s: *State) void {
@@ -316,7 +337,7 @@ pub fn Journal(comptime Event: type) type {
             /// Whether no records between the cursor and the newest sequence
             /// known at the time of the copy are missing. False means the
             /// tail no longer reaches back that far: use `replay` or
-            /// `subscribeFrom` to read the disk.
+            /// `follow` to read the disk.
             complete: bool,
             // Managed JSON containers retain this allocator's context. The
             // batch is allocated before its arena hands out any storage.
@@ -411,6 +432,8 @@ pub fn Journal(comptime Event: type) type {
 
         const Subscriptions = subscriptions.Subscriptions(Record);
         pub const Sink = Subscriptions.Sink;
+
+        pub const SinkError = subscriptions.SinkError;
 
         pub const MigrateError = error{ OutOfMemory, Unmigratable };
 
@@ -664,7 +687,9 @@ pub fn Journal(comptime Event: type) type {
 
         pub const SeekError = RefreshError;
 
-        pub const SubscribeError = ReplayError || Io.Cancelable || error{HistoryDropped};
+        pub const SubscribeError = ReplayError || Io.Cancelable || SinkError || error{HistoryDropped};
+
+        pub const RecoverError = SubscribeError || error{HistoryRewritten};
 
         pub const SnapshotError = Allocator.Error || Log.SnapshotError || error{SnapshotTooLarge};
 
@@ -799,6 +824,7 @@ pub fn Journal(comptime Event: type) type {
                     .indexes = .init(gpa, options),
                 }),
                 .changed = .initLimit(std.math.maxInt(usize)),
+                .recovered = .initLimit(std.math.maxInt(usize)),
             };
             {
                 // No other task has the journal yet.
@@ -959,6 +985,7 @@ pub fn Journal(comptime Event: type) type {
             self.noteKeys(s, io, &keys, next, built.bytes.len);
 
             held = self.publish(s, built);
+            s.feed(io);
             self.wake(io);
             // Last, so that a sink reading this record was reading memory that
             // still existed.
@@ -1073,7 +1100,7 @@ pub fn Journal(comptime Event: type) type {
             }
             // A batch of records nothing keeps still moved the sequence.
             s.seq = last;
-            s.subscriptions.reached(last);
+            s.feed(io);
             self.wake(io);
             self.trimTail(s);
             return .{ .seq = last, .version = version };
@@ -1093,8 +1120,8 @@ pub fn Journal(comptime Event: type) type {
             if (!s.log.write_failed) return s.seq;
 
             try self.readAgain(s, io, .after_failure);
-            // Last: appends go on only once every sink has the records before
-            // them.
+            // Last: appends go on only once the records before them have been
+            // read and handed on.
             s.log.write_failed = false;
             return s.seq;
         }
@@ -2042,9 +2069,9 @@ pub fn Journal(comptime Event: type) type {
 
         /// The journal's view of its files taken again from the disk:
         /// `refresh`, `reconcile` and a reader's `backup`. Whatever part of
-        /// it fails, one made again does the rest: a sink is handed each
-        /// record once, and a waiter is woken as soon as the newest record
-        /// moves. `.after_failure`, the records a sync may have lost are
+        /// it fails, one made again does the rest: a sink takes each record
+        /// once, and a waiter is woken as soon as the newest record moves.
+        /// `.after_failure`, the records a sync may have lost are
         /// made durable before anybody is told of them.
         fn readAgain(self: *Self, s: *State, io: Io, how: enum { as_it_is, after_failure }) RefreshError!void {
             // Before anything can fail: what the book says of the active
@@ -2060,7 +2087,8 @@ pub fn Journal(comptime Event: type) type {
             // is below it, so a cut the segments show has its point here.
             if (self.config.access == .read) try self.loadTruncations(s, io);
             try self.fillTail(s, io);
-            try self.caughtUp(s, io);
+            // The records found, and what a sink missed before them.
+            try self.deliver(s, io, s.subscriptions.places.items, .all_fail);
         }
 
         pub fn segmentCount(self: *Self, io: Io) Io.Cancelable!usize {
@@ -2099,6 +2127,9 @@ pub fn Journal(comptime Event: type) type {
             /// network mount on macOS, which declines `F_FULLFSYNC`. Null
             /// before a sync.
             flushed: ?Flush,
+            /// Sinks that are behind the newest record or void because a call
+            /// failed or a record they had was cut.
+            stale_sinks: usize,
         };
 
         pub fn status(self: *Self, io: Io) Io.Cancelable!Status {
@@ -2109,6 +2140,7 @@ pub fn Journal(comptime Event: type) type {
                 .persistence_failed = s.log.write_failed,
                 .dropped_bytes = s.log.dropped_bytes,
                 .flushed = s.log.flushed,
+                .stale_sinks = s.subscriptions.staleCount(s.seq),
             };
         }
 
@@ -2147,79 +2179,135 @@ pub fn Journal(comptime Event: type) type {
             };
         }
 
-        pub fn subscribe(self: *Self, io: Io, sink: Sink) SubscribeError!void {
-            return self.subscribeAllFrom(io, &.{sink}, values.beginning);
-        }
-
-        pub fn subscribeFrom(self: *Self, io: Io, sink: Sink, cursor: Seq) SubscribeError!void {
-            return self.subscribeAllFrom(io, &.{sink}, cursor);
-        }
-
-        pub fn subscribeAll(self: *Self, io: Io, sinks: []const Sink) SubscribeError!void {
-            return self.subscribeAllFrom(io, sinks, values.beginning);
-        }
-
-        pub fn subscribeAllFrom(self: *Self, io: Io, sinks: []const Sink, cursor: Seq) SubscribeError!void {
+        pub fn subscribe(self: *Self, io: Io, sinks: []const *Sink, from: Seq) SubscribeError!void {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
-            // A fold restored to `cursor` needs the record after it. Zero
-            // asks for whatever the log holds, which is no promise to miss.
-            if (cursor != values.beginning and values.below(cursor, s.log.baseSeq())) return error.HistoryDropped;
-            // The sinks already here share one place in the sequence with
-            // the new ones from now on, so they are brought to it first.
-            try self.caughtUp(s, io);
-            // The registered copies, not the caller's slice: a sink that is
-            // handed records here must be the same sink the next `append`
-            // finds, whatever the caller does with its own array.
-            const registered = try s.subscriptions.register(self.gpa, sinks);
-            errdefer s.subscriptions.withdraw(registered.len);
-
-            var delivered = cursor;
-            try self.deliver(s, io, registered, &delivered);
+            // A fold that holds the records up to `from` needs the one after
+            // it, and one that holds none needs the first there ever was.
+            if (values.below(from, s.log.baseSeq())) return error.HistoryDropped;
+            const places = try self.gpa.alloc(Subscriptions.Place, sinks.len);
+            defer self.gpa.free(places);
+            s.subscriptions.fresh(sinks, from, places);
+            try s.subscriptions.reserve(self.gpa, places.len);
+            try self.deliver(s, io, places, .one_fails);
+            if (Subscriptions.firstFailure(places)) |err| switch (err) {
+                error.OutOfMemory, error.Failed => |e| return e,
+                error.HistoryDropped, error.HistoryRewritten => aegis.assert.never("a sink not registered yet fails only at a record"),
+            };
+            s.subscriptions.register(places);
         }
 
-        /// Hand `sinks` every record after `delivered` up to the newest: from
-        /// the tail where it reaches back that far, from the disk where it
-        /// does not. `delivered` moves with each record handed on, so after a
-        /// failure it says where to go on from. A log that does not hold
-        /// every record up to the newest is `error.DiscontinuousSeq`.
-        fn deliver(self: *Self, s: *State, io: Io, sinks: []const Sink, delivered: *Seq) ReplayError!void {
-            if (!values.below(delivered.*, s.seq)) return;
-            if (sinks.len != 0) {
-                if (!s.tailSince(delivered.*).complete) {
-                    var walk: Replay = undefined;
-                    try self.replayFrom(s, io, delivered.*, .{ .may_write = true }, &walk);
-                    defer walk.deinit(io);
-                    while (try walk.next(io)) |record| {
-                        // A reader's files may already hold records past the
-                        // newest it knows; they arrive with its next refresh.
-                        if (values.below(s.seq, record.seq)) break;
-                        Subscriptions.hand(sinks, record);
-                        delivered.* = record.seq;
-                    }
-                    // Past the records that are gone, too: removed ones the
-                    // walk stepped over, and those cut from the log's front.
-                    delivered.* = values.lesser(values.greater(walk.position().cursor, s.log.baseSeq()), s.seq);
+        pub fn recover(self: *Self, io: Io, sinks: []const *Sink) RecoverError!void {
+            const places = taken: {
+                var guard = try self.state.acquire(io);
+                defer guard.deinit(io);
+                // Two calls of one sink never overlap.
+                while (guard.value().subscriptions.anyHeld(sinks)) {
+                    guard.wait(&self.recovered, io, .none) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        error.Timeout, error.WaiterLimit => unreachable, // unreachable: `.none` has no deadline, and `recovered` has no limit
+                    };
                 }
-                const window = s.tailSince(delivered.*);
-                if (!window.complete) return error.DiscontinuousSeq;
-                for (window.records) |owned| Subscriptions.hand(sinks, owned.record);
+                const s = guard.value();
+                const stale = s.subscriptions.staleAmong(sinks, s.seq);
+                if (stale == 0) return;
+                const places = try self.gpa.alloc(Subscriptions.Place, stale);
+                s.subscriptions.take(sinks, s.log.baseSeq(), s.seq, places);
+                break :taken places;
+            };
+            defer self.gpa.free(places);
+            var held = true;
+            defer if (held) {
+                var guard = self.state.acquireUncancelable(io);
+                defer guard.deinit(io);
+                self.giveBack(guard.value(), io, places);
+            };
+            while (true) {
+                // Without the lock: a fold may load the snapshot to start from.
+                Subscriptions.reset(places, io);
+                var guard = try self.state.acquire(io);
+                defer guard.deinit(io);
+                const s = guard.value();
+                // What one started from was cut meanwhile. Each turn is a
+                // truncation.
+                if (s.subscriptions.overtaken(places)) continue;
+                Subscriptions.judge(places, s.log.baseSeq());
+                const read = self.deliver(s, io, places, .all_fail);
+                // In the same hold of the lock as the last record: an append
+                // hands the next one to a sink that is the journal's again.
+                self.giveBack(s, io, places);
+                held = false;
+                try read;
+                if (Subscriptions.firstFailure(places)) |err| return err;
+                return;
             }
-            delivered.* = s.seq;
         }
 
-        /// Hand the registered sinks the records found in the files that they
-        /// have not had, so a fold misses none of them.
-        fn caughtUp(self: *Self, s: *State, io: Io) ReplayError!void {
-            try self.deliver(s, io, s.subscriptions.sinks.items, &s.subscriptions.delivered);
+        /// The sinks a `recover` took are called by whoever has the lock
+        /// again.
+        fn giveBack(self: *Self, s: *State, io: Io, places: []const Subscriptions.Place) void {
+            s.subscriptions.giveBack(places);
+            self.recovered.broadcast(io);
         }
 
-        pub fn unsubscribe(self: *Self, io: Io, sink: Sink) Io.Cancelable!bool {
-            var guard = try self.state.acquire(io);
+        /// How long a delivery goes on once a sink has failed.
+        const Until = enum {
+            /// No longer: the sinks are registered together or not at all.
+            one_fails,
+            /// As long as another takes the records.
+            all_fail,
+
+            fn isOver(until: Until, taken: Subscriptions.Taken) bool {
+                return switch (taken) {
+                    .by_all => false,
+                    .by_some => until == .one_fails,
+                    .by_none => true,
+                };
+            }
+        };
+
+        /// Hand each of `places` every record after its own position up to
+        /// the newest, in one pass: from the tail where that reaches back far
+        /// enough for all of them, from the disk where it does not. One whose
+        /// next record is gone, or that holds nothing to go on from, takes
+        /// none. A place moves with each record its sink took, so after a
+        /// failure to read it says where to go on from; a sink's own failure
+        /// is left in its place. A log that does not hold every record up to
+        /// the newest is `error.DiscontinuousSeq`.
+        fn deliver(self: *Self, s: *State, io: Io, places: []Subscriptions.Place, until: Until) ReplayError!void {
+            var from = Subscriptions.begin(places, s.log.baseSeq(), s.seq) orelse return;
+            if (!s.tailSince(from).complete) {
+                var walk: Replay = undefined;
+                try self.replayFrom(s, io, from, .{ .may_write = true }, &walk);
+                defer walk.deinit(io);
+                while (try walk.next(io)) |record| {
+                    // A reader's files may already hold records past the
+                    // newest it knows; they arrive with its next refresh.
+                    if (values.below(s.seq, record.seq)) break;
+                    if (until.isOver(Subscriptions.hand(places, io, record))) return;
+                }
+                // Past the removed records the walk stepped over, too.
+                from = values.lesser(walk.position().cursor, s.seq);
+                Subscriptions.passed(places, from);
+            }
+            const window = s.tailSince(from);
+            if (!window.complete) return error.DiscontinuousSeq;
+            for (window.records) |owned| {
+                if (until.isOver(Subscriptions.hand(places, io, owned.record))) return;
+            }
+            Subscriptions.passed(places, s.seq);
+        }
+
+        pub fn unsubscribe(self: *Self, io: Io, sink: *Sink) void {
+            var guard = self.state.acquireUncancelable(io);
             defer guard.deinit(io);
-            const s = guard.value();
-            return s.subscriptions.remove(sink);
+            while (guard.value().subscriptions.isHeld(sink)) {
+                guard.waitUncancelable(&self.recovered, io, .none) catch |err| switch (err) {
+                    error.Timeout, error.WaiterLimit => unreachable, // unreachable: `.none` has no deadline, and `recovered` has no limit
+                };
+            }
+            guard.value().subscriptions.remove(sink);
         }
 
         pub const Tailer = struct {
@@ -2820,19 +2908,16 @@ pub fn Journal(comptime Event: type) type {
             };
         }
 
-        /// Take a record the disk now holds into the tail and hand it to every
-        /// sink, and report whether the tail took ownership of its arena.
+        /// Take a record the disk now holds into the tail, from which `feed`
+        /// hands it to the sinks, and report whether the tail took ownership
+        /// of its arena.
         ///
         /// Nothing here may fail: the capacity was reserved before the write,
         /// because the disk must never hold a record memory does not.
         fn publish(self: *Self, s: *State, item: Built) bool {
             s.seq = item.seq;
-            // Every sink is handed it below, and nothing there can fail.
-            s.subscriptions.reached(item.seq);
             if (!self.keepsRecords(s)) return false;
-            const record = item.record.?;
-            s.tail.appendAssumeCapacity(.{ .record = record, .arena = item.arena.? });
-            Subscriptions.hand(s.subscriptions.sinks.items, record);
+            s.tail.appendAssumeCapacity(.{ .record = item.record.?, .arena = item.arena.? });
             return true;
         }
 
@@ -2841,10 +2926,10 @@ pub fn Journal(comptime Event: type) type {
         fn fillTail(self: *Self, s: *State, io: Io) RefreshError!void {
             const newest = s.log.lastSeq();
             if (newest != s.seq) {
+                // A sink that had one of the records cut is stale from here
+                // on: the number it stands at will be another record's.
+                if (values.below(newest, s.seq)) s.subscriptions.cutTo(newest);
                 s.seq = newest;
-                // The numbers a truncation frees are handed out again, and a
-                // record that takes one is new to every sink.
-                s.subscriptions.cutTo(newest);
                 // Here, where the number moves: a waiter is owed the wake
                 // whatever becomes of the tail.
                 self.wake(io);

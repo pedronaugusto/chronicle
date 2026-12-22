@@ -255,7 +255,7 @@ pub fn Journal(comptime Event: type) type {
 
             /// Whether no records between the cursor and the newest sequence
             /// known at the time of the copy are missing. False means the tail
-            /// no longer reaches back that far: use `replay` or `subscribeFrom`.
+            /// no longer reaches back that far: use `replay` or `follow`.
             pub fn complete(batch: *const Batch) bool {
                 return batch.inner().complete;
             }
@@ -272,13 +272,47 @@ pub fn Journal(comptime Event: type) type {
         /// One record for `appendAll`: what `append` takes as two arguments.
         pub const Entry = State.Entry;
 
-        /// A fold, called once per record: for the records the journal replays
-        /// when it subscribes, and then for each one appended, in sequence
-        /// order, with the journal's lock held.
+        /// A fold's place in the journal, embedded in the fold and found again
+        /// with `@fieldParentPtr`. It does not move and is not freed from
+        /// `subscribe` until `unsubscribe` returns, or until the journal's
+        /// `deinit`.
         ///
-        /// The callback must not call back into the journal, and must not
-        /// retain the `Record` or anything inside it past the call.
+        ///     const Count = struct {
+        ///         records: u64 = 0,
+        ///         sink: Ledger.Sink = .{ .applyFn = apply },
+        ///
+        ///         fn apply(sink: *Ledger.Sink, _: std.Io, _: Ledger.Record) Ledger.SinkError!void {
+        ///             const self: *Count = @fieldParentPtr("sink", sink);
+        ///             self.records += 1;
+        ///         }
+        ///     };
+        ///
+        /// `applyFn` is called once per record, in sequence order: for the
+        /// records the journal holds when the sink is subscribed, and then for
+        /// each one appended. The journal's lock is held, so it must never
+        /// call the journal, and it must not retain the `Record` or anything
+        /// inside it past the call.
+        ///
+        /// It may fail, and the record stands: the sink is then stale, which
+        /// `status` counts and `recover` puts right. A fold with no `resetFn`
+        /// is handed the same record again with the next append; one with a
+        /// `resetFn` is not called until `recover` has it start again.
+        ///
+        /// `resetFn` is called without the lock, and may call `loadSnapshot`,
+        /// restore the fold from it and return its `seq`. It must not
+        /// subscribe, unsubscribe or recover a sink.
+        ///
+        /// Calls for one sink never overlap, and a cancel waits until one has
+        /// returned.
+        ///
+        /// The `Sink` holds the addresses of functions, so a fold it is
+        /// embedded in is not to be written to a snapshot as its bytes: keep
+        /// what the fold adds up to in a struct of its own, and write that.
         pub const Sink = State.Sink;
+
+        /// What a sink may fail with. `Failed` is any reason but memory; what
+        /// it was is the fold's to keep.
+        pub const SinkError = State.SinkError;
 
         /// What a `migrate` hook may fail with. `Unmigratable` means the hook
         /// knows the version and refuses it; it reaches the caller unchanged.
@@ -308,7 +342,7 @@ pub fn Journal(comptime Event: type) type {
         /// `state` is the byte string that was passed to `snapshot`, and `seq`
         /// is the journal's newest sequence number at that moment: fold `state`
         /// into your state and then replay only the records after `seq`, which
-        /// is what `subscribeFrom` and `copySince` take.
+        /// is what `subscribe` and `copySince` take.
         ///
         /// `state` is the caller's, from the allocator `loadSnapshot` was
         /// given; release it with `Snapshot.deinit` when the fold has been
@@ -507,13 +541,18 @@ pub fn Journal(comptime Event: type) type {
         /// active segment sealed early for its indexes' memory.
         pub const IndexStatus = State.IndexStatus;
 
-        /// Errors from `subscribe` and `subscribeFrom`, which replay the
-        /// records a cursor has missed before they register the sink:
-        /// `ReplayError`, `Canceled`, and `HistoryDropped` — the cursor is
-        /// older than the oldest record the log still holds, because a
-        /// `compact` or `dropSegmentsBefore` removed the records after it.
-        /// Nothing was registered.
+        /// Errors from `subscribe`, which replays the records after `from`
+        /// before it registers the sinks: `ReplayError`, `Canceled`, a sink's
+        /// own, and `HistoryDropped`, where a `compact` or a
+        /// `dropSegmentsBefore` removed records after `from`. Nothing was
+        /// registered.
         pub const SubscribeError = State.SubscribeError;
+
+        /// Errors from `recover`: `subscribe`'s, and `HistoryRewritten`, a
+        /// `truncateAfter` cut a record that a sink with no `resetFn` had.
+        /// `HistoryDropped` says that records after a stale sink's position,
+        /// or after the one its `resetFn` returned, were removed.
+        pub const RecoverError = State.RecoverError;
 
         /// Errors from `snapshot`. `WriteFailed` also when a change to the
         /// files stopped part-way: `reconcile` first.
@@ -700,6 +739,9 @@ pub fn Journal(comptime Event: type) type {
         /// keeps neither does not build that record at all; see
         /// `Options.verify_round_trip`.
         ///
+        /// A sink's failure is not the append's: the record is committed, and
+        /// `status` counts the sink as stale until it has the record.
+        ///
         /// Nothing is published to memory unless the durability operation
         /// succeeds. If a write, flush or `fsync` fails, no sink is called and
         /// later appends return `error.PersistenceFailed`. A complete record
@@ -856,8 +898,9 @@ pub fn Journal(comptime Event: type) type {
         /// its new segment was in place is finished by this; a `truncateAfter`
         /// that stopped is asked for again after it. A record that survived is
         /// handed to every subscribed sink and wakes every `waitPast`, as
-        /// an append would have. A call that fails leaves the latch, and the
-        /// next goes on from where it stopped.
+        /// an append would have; a sink's failure does not fail the call. A
+        /// call that fails leaves the latch, and the next goes on from where
+        /// it stopped.
         ///
         /// After a sync that failed, the operating system may hold records the
         /// disk never got and call the next sync clean. This writes the records
@@ -888,7 +931,7 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// A cursor at or beyond the newest sequence yields an empty, complete
         /// batch. A cursor older than the tail yields the whole tail with
-        /// `Batch.complete()` false: use `replay` or `subscribeFrom` for the gap.
+        /// `Batch.complete()` false: use `replay` or `follow` for the gap.
         /// Waiting and reading are separate: `waitPast` returns a sequence,
         /// then this call copies what is still held when it takes the lock.
         ///
@@ -936,13 +979,13 @@ pub fn Journal(comptime Event: type) type {
         /// has gone, which it reports as an error rather than as wrong records.
         ///
         /// Records appended while it runs may or may not appear: a `Replay`
-        /// does not hold the journal's lock. `subscribeFrom` is the version
-        /// that misses nothing.
+        /// does not hold the journal's lock. `subscribe` and `follow` are the
+        /// versions that miss nothing.
         ///
         /// A cursor below `oldestSeq() - 1` starts at the oldest record the
         /// log holds: what a `compact` or `dropSegmentsBefore` removed is
         /// not there to read. Compare the first record's `seq` with
-        /// `cursor + 1` where a gap matters; `subscribeFrom` refuses one.
+        /// `cursor + 1` where a gap matters; `subscribe` refuses one.
         ///
         /// It writes nothing. A segment whose index is missing or stale is
         /// walked from its start rather than indexed on the way, because
@@ -1225,7 +1268,15 @@ pub fn Journal(comptime Event: type) type {
         /// handed to every subscribed sink, and a `waitPast` they move past
         /// returns: a `.read` journal's folds and waiters follow the writer
         /// through `refresh` the way a writer's follow its appends. After one
-        /// that failed, the next hands on whatever the sinks have not had.
+        /// that failed, the next hands on whatever the sinks have not had. A
+        /// sink's own failure does not fail the call. A sink that is behind is
+        /// brought on from the disk too; one whose next record is no longer in
+        /// the log stays stale, for `recover` to answer.
+        ///
+        /// A log the writer has cut to below the newest record this journal
+        /// knew leaves the sinks that had more stale. One cut and grown past
+        /// that again since the last look cannot be told from one that only
+        /// grew.
         ///
         /// Safe to call from any task or thread.
         pub fn refresh(self: *Self, io: Io) RefreshError!void {
@@ -1269,72 +1320,91 @@ pub fn Journal(comptime Event: type) type {
             return State.stats(self.inner(), io);
         }
 
-        /// Register a fold and hand it every record the journal holds, then
-        /// every record appended afterwards.
+        /// Register every fold in `sinks` and hand each of them every record
+        /// after `from`, then every record appended afterwards.
         ///
         /// A fold built this way is built the same way whether the records came
         /// off the disk or arrived live, which is the point.
         ///
-        /// The sink is called with the journal's lock held, and lives until
-        /// `unsubscribe` or `deinit`.
-        pub fn subscribe(self: *Self, io: Io, sink: Sink) SubscribeError!void {
-            return State.subscribe(self.inner(), io, sink);
+        /// `from` is the last record the folds hold already: `beginning` for
+        /// empty ones, a snapshot's `seq` for folds restored from it. If it is
+        /// past the newest record, the records up to it are not handed over
+        /// when they come.
+        ///
+        /// Where records after `from` are gone from the log it is
+        /// `error.HistoryDropped`, `beginning` included: a fold that starts
+        /// after a `compact` starts from the snapshot. A caller who wants what
+        /// is left passes `try (try journal.oldestSeq(io)).predecessor()`.
+        ///
+        /// The disk is read once for all of `sinks`, each record checked and
+        /// parsed once, and one at a time, so folds over a year of records cost
+        /// the largest record and not the year. The journal's lock is held for
+        /// the whole replay: an `append` from another task waits for it.
+        ///
+        /// It is all or none. On any error, a sink's own included, none of
+        /// them is registered, and the folds may hold a prefix of the records.
+        /// A record appended beside the call lands in all of them.
+        ///
+        /// The sinks are called in the order given for every record, after
+        /// those registered before them. `sinks` is borrowed for the call; the
+        /// sinks it points at are the caller's, and stay where they are until
+        /// `unsubscribe`. Registering one that is registered already is a
+        /// mistake that stops the program.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn subscribe(self: *Self, io: Io, sinks: []const *Sink, from: Seq) SubscribeError!void {
+            return State.subscribe(self.inner(), io, sinks, from);
         }
 
-        /// `subscribe`, starting after `cursor` — the sequence number of a
-        /// snapshot the fold has already been restored from.
+        /// Bring those of `sinks` that are stale to the newest record, and say
+        /// what keeps one from it. It does nothing for a current one.
         ///
-        /// A cursor below `oldestSeq() - 1` is `error.HistoryDropped`: the
-        /// records after it are gone, and a fold restored to it would skip
-        /// them without knowing. A caller who accepts the gap starts from
-        /// `oldestSeq() - 1`; `beginning` means everything the log holds.
+        /// A sink goes stale when its `applyFn` fails, when a `truncateAfter`
+        /// cuts a record it had, or when a `refresh` or `reconcile` could not
+        /// read what it was to be handed. Until it is current again:
         ///
-        /// Records the tail no longer holds are streamed from the disk one at a
-        /// time, so a fold over a year of records costs the largest record and
-        /// not the year. The journal's lock is held for the whole replay: an
-        /// `append` from another task waits for it, which is what makes the
-        /// hand-over from the disk to the live records seamless.
-        pub fn subscribeFrom(self: *Self, io: Io, sink: Sink, cursor: Seq) SubscribeError!void {
-            return State.subscribeFrom(self.inner(), io, sink, cursor);
+        /// * One with no `resetFn` is as it was before the record it failed
+        ///   at. Each append offers it that record and those after it, while
+        ///   they are in memory; this call reads them from the disk.
+        /// * One with a `resetFn` that failed at a record, or had one that was
+        ///   cut, holds nothing to rely on, and no append calls it. This call
+        ///   has it start again, and then hands it every record after the one
+        ///   its `resetFn` returned.
+        ///
+        /// `error.HistoryDropped`: records after a sink's position are gone. A
+        /// fold with a `resetFn` that starts from the snapshot is spared it;
+        /// one without is unsubscribed, restored and subscribed again.
+        /// `error.HistoryRewritten`: a sink with no `resetFn` had a record that
+        /// was cut, and is left the same way.
+        ///
+        /// Every sink is brought as far as it goes, whatever becomes of the
+        /// others, and the first one's error is returned. After a failure to
+        /// read, or a cancel, each stays where it has got to, and the call is
+        /// made again.
+        ///
+        /// The sinks are registered, each named once. A sink another task is
+        /// recovering is waited for. The journal's lock is held while the
+        /// records are read, but not while a `resetFn` runs.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn recover(self: *Self, io: Io, sinks: []const *Sink) RecoverError!void {
+            return State.recover(self.inner(), io, sinks);
         }
 
-        /// `subscribe` for several folds at once, over one pass of the log.
-        pub fn subscribeAll(self: *Self, io: Io, sinks: []const Sink) SubscribeError!void {
-            return State.subscribeAll(self.inner(), io, sinks);
-        }
-
-        /// Register every fold in `sinks` and hand each of them every record
-        /// after `cursor`, reading the disk once for all of them.
-        ///
-        /// Subscribing five folds one at a time reads the log five times: each
-        /// call opens its own walk, verifies every checksum again and parses
-        /// every event again. This does that work once and calls each sink per
-        /// record; the callbacks add only their own work.
-        ///
-        /// It is one call under one lock, so it is also the way to start
-        /// several folds at the same record: a record appended beside it lands
-        /// in all of them or in none of them, never in some.
-        ///
-        /// The sinks are registered in the order given and are called in that
-        /// order for every record afterwards.
-        pub fn subscribeAllFrom(self: *Self, io: Io, sinks: []const Sink, cursor: Seq) SubscribeError!void {
-            return State.subscribeAllFrom(self.inner(), io, sinks, cursor);
-        }
-
-        /// Drop a fold registered by `subscribe`, `subscribeFrom`,
-        /// `subscribeAll` or `subscribeAllFrom`, and report whether one went.
-        ///
-        /// A sink is identified by the pair of pointers it is made of, so the
-        /// argument is the same `Sink` that was registered. Registering the
-        /// same pair twice takes two calls to remove. The remaining folds keep
-        /// the order they were registered in.
+        /// Drop a fold registered by `subscribe`. It is not called again once
+        /// this has returned, and may be moved or freed. The remaining folds
+        /// keep the order they were registered in.
         ///
         /// This is what a reconnecting client's fold needs: it is added when
         /// the client arrives and dropped when it goes, rather than living
         /// until the journal closes.
         ///
-        /// Safe to call from any task or thread.
-        pub fn unsubscribe(self: *Self, io: Io, sink: Sink) Io.Cancelable!bool {
+        /// It cannot fail and takes no cancel, so it belongs in a `defer`. A
+        /// sink that is not registered is no mistake: nothing is done. Where
+        /// another task is recovering the sink, it waits for that to end.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn unsubscribe(self: *Self, io: Io, sink: *Sink) void {
             return State.unsubscribe(self.inner(), io, sink);
         }
 
@@ -1450,7 +1520,8 @@ pub fn Journal(comptime Event: type) type {
         /// removed first; `loadSnapshot` then finds none, and the fold
         /// replays from the start of the log.
         ///
-        /// Owned batches remain valid; subscribed sinks are not called again.
+        /// Owned batches remain valid. A sink that had one of the records cut is
+        /// stale until `recover`; the others go on with the next `append`.
         ///
         /// Safe to call from any task or thread.
         pub fn truncateAfter(self: *Self, io: Io, seq: Seq) TruncateError!void {
@@ -1480,7 +1551,9 @@ pub fn Journal(comptime Event: type) type {
         /// first. One that keeps nothing is finished by no open: a journal that
         /// is to be empty is compacted again.
         ///
-        /// Owned batches remain valid; subscribed sinks are not called again.
+        /// Owned batches remain valid; subscribed sinks are not called again. A
+        /// sink that is stale does not hold a record back from this: where its
+        /// next one goes, `recover` says so.
         ///
         /// Safe to call from any task or thread.
         pub fn compact(self: *Self, io: Io, keep_after_seq: Seq) CompactError!void {

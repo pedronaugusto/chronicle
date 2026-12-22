@@ -33,7 +33,7 @@ var last: chronicle.Seq = chronicle.beginning;
     const ledger = try Ledger.open(gpa, io, path, .{ .schema_version = 1 });
     defer ledger.deinit(io);
 
-    try ledger.subscribe(io, balances.sink());
+    try ledger.subscribe(io, &.{&balances.sink}, chronicle.beginning);
 
     const now = try chronicle.Time.fromTimestamp(std.Io.Clock.real.now(io), .down);
     _ = try ledger.append(io, now, .{ .account_opened = .{ .id = 1, .owner = "ada" } }, .{});
@@ -50,7 +50,7 @@ var last: chronicle.Seq = chronicle.beginning;
     while (try follower.next(io)) |_| followed += 1;
     if (followed != 2) return error.ReplayMismatch;
 
-    try ledger.snapshot(io, std.mem.asBytes(&balances));
+    try ledger.snapshot(io, std.mem.asBytes(&balances.totals));
     try ledger.compact(io, last);
 
     _ = try ledger.append(io, now, .{ .deposited = .{ .id = 1, .cents = 700 } }, .{});
@@ -63,10 +63,10 @@ var restored: Balances = .{};
 var from: chronicle.Seq = chronicle.beginning;
 if (try reopened.loadSnapshot(gpa, io)) |snapshot| {
     defer snapshot.deinit();
-    restored = std.mem.bytesToValue(Balances, snapshot.state[0..@sizeOf(Balances)]);
+    restored.totals = std.mem.bytesToValue(Totals, snapshot.state[0..@sizeOf(Totals)]);
     from = snapshot.seq;
 }
-try reopened.subscribeFrom(io, restored.sink(), from);
+try reopened.subscribe(io, &.{&restored.sink}, from);
 ```
 <!-- END GENERATED -->
 

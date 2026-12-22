@@ -21,11 +21,9 @@ const Event = struct { id: u32, name: []const u8 };
 const J = chronicle.Journal(Event);
 const Fold = struct {
     seen: u64 = 0,
-    fn sink(fold: *Fold) J.Sink {
-        return .{ .ctx = fold, .f = accept };
-    }
-    fn accept(ctx: *anyopaque, record: J.Record) void {
-        const fold: *Fold = @ptrCast(@alignCast(ctx)); // safe: sink passes the live Fold pointer supplied as its context.
+    sink: J.Sink = .{ .applyFn = accept },
+    fn accept(sink: *J.Sink, _: Io, record: J.Record) J.SinkError!void {
+        const fold: *Fold = @fieldParentPtr("sink", sink);
         std.debug.assert(record.seq == chronicle.Seq.fromRaw(fold.seen + 1));
         fold.seen = record.seq.raw();
     }
@@ -88,13 +86,13 @@ fn folds(io: Io, a: std.mem.Allocator, path: []const u8) !void {
     try fill(journal, io, count);
     var one: Fold = .{};
     const single_start = benchmarkNow(io);
-    try journal.subscribe(io, one.sink());
+    try journal.subscribe(io, &.{&one.sink}, chronicle.beginning);
     const single = elapsed(io, single_start);
     var five: [5]Fold = @splat(.{});
-    var sinks: [5]J.Sink = undefined;
-    for (&five, &sinks) |*fold, *sink| sink.* = fold.sink();
+    var sinks: [5]*J.Sink = undefined;
+    for (&five, &sinks) |*fold, *sink| sink.* = &fold.sink;
     const shared_start = benchmarkNow(io);
-    try journal.subscribeAll(io, &sinks);
+    try journal.subscribe(io, &sinks, chronicle.beginning);
     const shared = elapsed(io, shared_start);
     for (five) |fold| if (fold.seen != count) return error.WrongCount;
     if (one.seen != count) return error.WrongCount;
@@ -111,7 +109,7 @@ fn rates(io: Io, a: std.mem.Allocator, path: []const u8) !void {
     const writing = elapsed(io, start);
     var fold: Fold = .{};
     const read_start = benchmarkNow(io);
-    try journal.subscribe(io, fold.sink());
+    try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
     const reading = elapsed(io, read_start);
     if (fold.seen != count) return error.WrongCount;
     const n: f64 = @floatFromInt(count);

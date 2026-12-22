@@ -19,22 +19,25 @@ const Event = union(enum) {
 
 const Ledger = chronicle.Journal(Event);
 
-/// The state the log adds up to. It is built the same way from the disk and
-/// from live appends, because the journal calls the sink for both.
-const Balances = struct {
+/// What the log adds up to, and what a snapshot of it holds: apart from the
+/// sink, whose addresses mean nothing in another process.
+const Totals = struct {
     accounts: u32 = 0,
     cents: i64 = 0,
+};
 
-    fn sink(self: *Balances) Ledger.Sink {
-        return .{ .ctx = self, .f = apply };
-    }
+/// The fold. It is built the same way from the disk and from live appends,
+/// because the journal calls the sink for both.
+const Balances = struct {
+    totals: Totals = .{},
+    sink: Ledger.Sink = .{ .applyFn = apply },
 
-    fn apply(ctx: *anyopaque, record: Ledger.Record) void {
-        const self: *Balances = @ptrCast(@alignCast(ctx)); // safe: sink hands apply out with a Balances as its ctx
+    fn apply(sink: *Ledger.Sink, _: std.Io, record: Ledger.Record) Ledger.SinkError!void {
+        const self: *Balances = @fieldParentPtr("sink", sink);
         switch (record.event) {
-            .account_opened => self.accounts += 1,
-            .deposited => |e| self.cents += e.cents,
-            .withdrawn => |e| self.cents -= e.cents,
+            .account_opened => self.totals.accounts += 1,
+            .deposited => |e| self.totals.cents += e.cents,
+            .withdrawn => |e| self.totals.cents -= e.cents,
         }
     }
 };
@@ -66,7 +69,7 @@ pub fn main() !void {
         const ledger = try Ledger.open(gpa, io, path, .{ .schema_version = 1 });
         defer ledger.deinit(io);
 
-        try ledger.subscribe(io, balances.sink());
+        try ledger.subscribe(io, &.{&balances.sink}, chronicle.beginning);
 
         const now = try chronicle.Time.fromTimestamp(std.Io.Clock.real.now(io), .down);
         _ = try ledger.append(io, now, .{ .account_opened = .{ .id = 1, .owner = "ada" } }, .{});
@@ -83,7 +86,7 @@ pub fn main() !void {
         while (try follower.next(io)) |_| followed += 1;
         if (followed != 2) return error.ReplayMismatch;
 
-        try ledger.snapshot(io, std.mem.asBytes(&balances));
+        try ledger.snapshot(io, std.mem.asBytes(&balances.totals));
         try ledger.compact(io, last);
 
         _ = try ledger.append(io, now, .{ .deposited = .{ .id = 1, .cents = 700 } }, .{});
@@ -96,14 +99,14 @@ pub fn main() !void {
     var from: chronicle.Seq = chronicle.beginning;
     if (try reopened.loadSnapshot(gpa, io)) |snapshot| {
         defer snapshot.deinit();
-        restored = std.mem.bytesToValue(Balances, snapshot.state[0..@sizeOf(Balances)]);
+        restored.totals = std.mem.bytesToValue(Totals, snapshot.state[0..@sizeOf(Totals)]);
         from = snapshot.seq;
     }
-    try reopened.subscribeFrom(io, restored.sink(), from);
+    try reopened.subscribe(io, &.{&restored.sink}, from);
     // --- README:usage ---
 
-    try output.print("snapshot: seq {}, {} cents\n", .{ from.raw(), balances.cents });
-    try output.print("restored: {} accounts, {} cents, seq {}\n", .{ restored.accounts, restored.cents, (try reopened.lastSeq(io)).raw() });
+    try output.print("snapshot: seq {}, {} cents\n", .{ from.raw(), balances.totals.cents });
+    try output.print("restored: {} accounts, {} cents, seq {}\n", .{ restored.totals.accounts, restored.totals.cents, (try reopened.lastSeq(io)).raw() });
     const batch = try reopened.copySince(gpa, io, from);
     defer batch.deinit();
     if (!batch.complete()) return error.IncompleteTail;
@@ -111,7 +114,7 @@ pub fn main() !void {
     const readers = try reopened.readers(gpa, io);
     defer readers.deinit();
     if (readers.items().len != 0) return error.UnexpectedReader;
-    if (restored.cents != balances.cents) return error.FoldMismatch;
+    if (restored.totals.cents != balances.totals.cents) return error.FoldMismatch;
     if (last != chronicle.Seq.fromRaw(3)) return error.UnexpectedSequence;
     try output.flush();
 }
