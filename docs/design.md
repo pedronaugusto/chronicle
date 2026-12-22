@@ -110,23 +110,81 @@ reads as a record and does not match its checksum is `ChecksumMismatch`. A final
 line holding zeros (space a writer reserved and never filled) is torn, whatever
 else it holds.
 
-Pages written before a sync need not reach the disk in order, so a power cut inside
-an atomic batch can leave a hole with whole records after it. Each of those names the
-batch, the batch has one sync, and nothing after it says that sync returned: a torn
-line in the batch the log ends with makes the whole batch unfinished, and an open
-drops it from its first record. A record after the batch says the sync did return, and
-the hole is damage.
-
 Where two segments meet decides whether older ones go, so nothing is removed on
 a number alone. The last line of a sealed segment is checked against its checksum
 before its `seq` or `c` is taken. A segment whose root does not link to the one
-before it replaces what is before it only when it is the newest and exactly its
-header line, which is what an interrupted `compact` that keeps nothing leaves; one
-that overlaps the segment before it replaces it only when both end in the same
-record. Everything else there is refused, and the files are left.
+before it is `BrokenChain`, whatever it holds, and nothing is removed because of
+one. A segment that overlaps the one before it replaces it only when both end in the
+same record. Everything else there is refused, and the files are left.
 
 A header's event span is cut from the line it was read from; handing `eventFrom`
 a pair that do not belong together is refused in every build, not only in Debug.
+
+## What an unfinished commit leaves, and what an open drops
+
+A commit is one record, an `.atomic` batch or a `.group` batch, written and then
+synced as `Options.sync` says. Pages written before a sync need not reach the disk in
+order, so a power cut can leave a hole in the unsynced part of the newest segment with
+whole records after it. An open has to tell that from damage to records that were
+synced, and the records say which it is.
+
+**A record says when what is before it was not durable.** It carries `"u":1`, inside
+its checksum, when some record before its commit was not known to be durable as it was
+written; its commit is the record itself, or its atomic batch. A record without `u`
+says that everything before its commit is durable. So:
+
+- A record appended on its own under `.always`, and an atomic batch after a synced
+  record, carry nothing.
+- The records of a `.group` batch after its first, the records after an
+  `appendDeferred`, and those of `.on_segment` and `.never` after the first unsynced one
+  carry it.
+- A record written before `u` existed has none and is read the same way: a hole
+  before it is damage.
+- A stub has none: the rewrite that makes one syncs the segment.
+
+The log decides it from the newest record known to be durable (`Log.durable`). A sync
+moves that forward; an open starts it at what the records at the tail prove, never at
+the last record, since the file may hold records no sync covered.
+
+**One rule for what is dropped.** Only a writer's open under `.drop`, only in the
+newest segment, and only once:
+
+- A *hole* is a line with a zero byte in it, however long it is: what a page that was
+  never written leaves. The log is cut at the first hole, unless a whole record after it
+  proves the place durable: one with no `u` whose commit starts past the hole. Then the
+  hole is damage and the open is refused.
+- A cut inside an atomic batch goes back to the batch's first record, so a batch is
+  there whole or not at all. A `.group` batch keeps the prefix before the cut.
+- The final line may also be cut short, or not match its checksum with no zero byte in
+  it: it is dropped. Anywhere else a mismatch is no power cut, and is refused.
+
+What is dropped is counted in `dropped_bytes`. Under `.fail`, and by a reader, the same
+log is refused. A refused open leaves every file as it was.
+
+One case cannot be told apart: after an unclean stop, a zeroed sector in the last commit
+looks like a power cut inside it, and the commit is cut from there though its sync may
+have returned. The next commit closes that for the one before it.
+
+**A segment with no header line.** A new segment's header is synced before a record or
+reserved space follows it, so a newest file without one, shorter than the longest header
+line (96 bytes), is a rotation that did not happen, and is undone. A longer one is
+refused, all zeros or not. `.never` syncs no header, so after a power cut a journal under
+it may be refused here; `.on_segment` is the cheap policy whose journal always opens.
+
+**A write that failed is taken back durably.** The bytes of a refused batch that reached
+the file are cut off and the cut is synced, or the old lines could come back in the place
+of the records written next.
+
+**A compaction leaves no mark.** `compact` that keeps nothing starts its new segment with
+the chain tip of the last record as root, then removes the older segments, oldest first.
+A crash between leaves an ordinary journal with some old segments still in it, which the
+next `compact` removes. The root is that record's checksum, which stays in the header
+after the record is gone, as a kept record's `p` and a stub's `p` and `c` do.
+
+**A sealed segment's index says how it was sealed.** The `.idx` header has a CRC of its
+own and spare bytes that must be zero, and a flag for a segment sealed without a sync.
+A journal written under `.never` and opened under another policy syncs the segments so
+marked before its first commit, so that a record without `u` is true of them too.
 
 ## Streams
 
