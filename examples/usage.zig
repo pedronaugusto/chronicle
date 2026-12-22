@@ -71,7 +71,7 @@ pub fn main() !void {
         const now = try chronicle.Time.fromTimestamp(std.Io.Clock.real.now(io), .down);
         _ = try ledger.append(io, now, .{ .account_opened = .{ .id = 1, .owner = "ada" } }, .{});
 
-        const follower = try ledger.replayAt(io, .after(chronicle.beginning));
+        const follower = try ledger.follow(io, chronicle.beginning);
         defer follower.deinit(io);
         _ = (try follower.next(io)).?;
 
@@ -79,7 +79,6 @@ pub fn main() !void {
             .{ .at = now, .event = .{ .deposited = .{ .id = 1, .cents = 5_000 } } },
             .{ .at = now, .event = .{ .withdrawn = .{ .id = 1, .cents = 1_250 } } },
         }, .{})).seq;
-        try follower.rearmAt(io, follower.position());
         var followed: usize = 0;
         while (try follower.next(io)) |_| followed += 1;
         if (followed != 2) return error.ReplayMismatch;

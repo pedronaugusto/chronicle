@@ -203,8 +203,8 @@ pub const Position = implementation.Position;
 /// Construction returns a pointer to the owner, which holds its state at one
 /// address; keep and pass that pointer, never a copy of what it points at,
 /// and release the owner exactly once. Its fields are private.
-/// The allocator must outlive it. Finish every replay and tailer operation
-/// before closing the journal; release replays and tailers first.
+/// The allocator must outlive it. Finish every replay, follower and tailer
+/// operation before closing the journal; release those first.
 ///
 /// `Event` must round-trip through strand's JSON: `strand.json.write` must
 /// accept it and `strand.json.parseLeaky` must read back what was written,
@@ -479,6 +479,14 @@ pub fn Journal(comptime Event: type) type {
         /// `replayAt`'s errors: `replay`'s, and a position that no longer
         /// names the record it was taken after.
         pub const ReplayAtError = State.ReplayAtError;
+
+        /// Errors from `follow` and from a `Follower`'s `next`: `replay`'s,
+        /// and `HistoryRewritten`, a record the follower had returned was cut
+        /// by a `truncateAfter`.
+        pub const FollowError = State.FollowError;
+
+        /// A wait may be canceled or run into its timeout.
+        pub const WaitError = State.WaitError;
 
         /// Errors from `seqAtOrAfter`, which may have to rebuild an index
         /// before it can answer and so can fail at everything `refresh` can.
@@ -906,7 +914,10 @@ pub fn Journal(comptime Event: type) type {
         /// tells a reader whether it needs the disk to cover the gap.
         /// Safe to call from any task or thread, including several at once.
         pub fn waitPast(self: *Self, io: Io, cursor: Seq) Io.Cancelable!Seq {
-            return State.waitPast(self.inner(), io, cursor);
+            return State.waitPast(self.inner(), io, cursor, .none) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => unreachable, // unreachable: `.none` has no deadline
+            };
         }
 
         /// A walk over every record after `cursor`, read from the disk.
@@ -976,6 +987,33 @@ pub fn Journal(comptime Event: type) type {
             errdefer self.state.gpa.destroy(walk);
             try State.replayAt(self.inner(), io, position, &walk.state);
             return walk;
+        }
+
+        /// A reader of every record after `from` that goes on as records are
+        /// appended: `next` until it is null, `wait`, and again.
+        ///
+        ///     while (true) {
+        ///         while (try follower.next(io)) |record| try take(record);
+        ///         try follower.wait(io, .none);
+        ///     }
+        ///
+        /// It finds its place again by itself after an append, a rotation or
+        /// a compaction, and says what it missed: `lost` is the first record
+        /// that was removed before it was read. Where the log no longer holds
+        /// the record after `from`, `lost` says so from the start.
+        ///
+        /// The caller owns the follower and releases it before the journal,
+        /// and one task uses it at a time. It costs one read buffer and one
+        /// record. The segments of each pass are chosen under the journal's
+        /// lock and read without it. A reader that is to go on after a restart
+        /// keeps its place in a `Tailer`, and follows from its cursor.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn follow(self: *Self, io: Io, from: Seq) FollowError!*Follower {
+            const follower = try self.state.gpa.create(Follower);
+            errdefer self.state.gpa.destroy(follower);
+            try State.follow(self.inner(), io, from, &follower.state);
+            return follower;
         }
 
         /// A walk over the records whose `at` is in `[lo, hi]`, both ends in:
@@ -1485,6 +1523,10 @@ pub fn Journal(comptime Event: type) type {
         /// What `replay` returns: an allocated walk over the log, its fields private.
         /// Keep its pointer and release it exactly once, before the journal.
         pub const Replay = facade.ReplayOwner(State, Position);
+        /// What `follow` returns: an allocated reader that goes on as the log
+        /// grows, its fields private. Keep its pointer and release it exactly
+        /// once, before the journal.
+        pub const Follower = facade.FollowerOwner(State);
         /// An allocated named reader and the cursor it has committed, its fields private.
         /// Keep its pointer and release it exactly once, before the journal.
         ///

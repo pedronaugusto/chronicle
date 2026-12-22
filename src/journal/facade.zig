@@ -1,4 +1,4 @@
-//! The owners of replay walks and named readers.
+//! The owners of replay walks, followers and named readers.
 const std = @import("std");
 const Io = std.Io;
 const Seq = @import("values.zig").Seq;
@@ -50,6 +50,80 @@ pub fn ReplayOwner(comptime State: type, comptime PositionType: type) type {
         /// without one, so a walk from here reads the bad one again.
         pub fn position(walk: *const Self) Position {
             return State.Replay.position(walk.view());
+        }
+    };
+}
+
+pub fn FollowerOwner(comptime State: type) type {
+    return struct {
+        /// Private: the follower, where the journal made it. It stays here:
+        /// the allocator of its records is an arena inside it.
+        state: State.Follower,
+
+        const Self = @This();
+
+        /// Release the follower and the record it last returned. Its journal
+        /// must still be alive.
+        pub fn deinit(follower: *Self, io: Io) void {
+            const gpa = follower.state.journal.gpa;
+            follower.state.deinit(io);
+            gpa.destroy(follower);
+        }
+
+        /// The next record, or null when there is none yet; call again after
+        /// `wait`. It is valid until the next call to `next` or to `deinit`.
+        ///
+        /// Only records the journal has published are returned, up to
+        /// `lastSeq`: never the bytes a write that failed left past them. On
+        /// a `.read` journal that is what `refresh` last found. Records whose
+        /// durability is deferred are included.
+        ///
+        /// A `compact` or a `dropSegmentsBefore` beside it does not end it.
+        /// It goes on from its cursor wherever the records are now, and over
+        /// those that were removed before it had read them, which `lost`
+        /// reports.
+        ///
+        /// `error.HistoryRewritten` says that a `truncateAfter` cut a record
+        /// the follower had returned, or the newest record of the journal
+        /// where it started at that one. What was built from the records is
+        /// of a history that is gone: release the follower, and follow again
+        /// from a record both histories hold. Records read ahead of the cut
+        /// may still come before the error. Where the record
+        /// after the last one returned has been removed too, nothing is left
+        /// to tell a cut by, and `lost` reports what is missing.
+        ///
+        /// After any other error `next` reads the same record again. A
+        /// `.read` journal whose writer compacts in another process meets
+        /// files that have gone, until its `refresh`.
+        ///
+        /// Not to be called from inside a sink.
+        pub fn next(follower: *Self, io: Io) State.FollowError!?State.Record {
+            return State.Follower.next(&follower.state, io);
+        }
+
+        /// Until there is a record after `cursor`, a `nudge`, or the timeout.
+        /// `.none` waits as long as it takes. A `truncateAfter` ends no wait:
+        /// the `next` after it is what tells.
+        pub fn wait(follower: *Self, io: Io, timeout: Io.Timeout) State.WaitError!void {
+            return State.Follower.wait(&follower.state, io, timeout);
+        }
+
+        /// The first of the records missing before what the last `next`
+        /// returned; null when none is. Records are missing when they were
+        /// removed before the follower had read them, by a `compact`, a
+        /// `dropSegmentsBefore` or the truncation of their stream, those gone
+        /// before it started included.
+        ///
+        /// Where everything after the cursor is gone and nothing newer
+        /// exists, `next` returns null and `lost` says so already; it says it
+        /// again with the next record there is.
+        pub fn lost(follower: *const Self) ?Seq {
+            return follower.state.missing;
+        }
+
+        /// The last record read, or passed over because it is gone.
+        pub fn cursor(follower: *const Self) Seq {
+            return follower.state.at;
         }
     };
 }

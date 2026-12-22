@@ -8930,6 +8930,11 @@ test "managed replay exposes no writable state or live value storage" {
     }
 }
 
+test "managed follower exposes no writable state or live value storage" {
+    try testing.expect(ownsOnlyItsState(Journal.Follower));
+    try testing.expect(@typeInfo(@typeInfo(@TypeOf(Journal.follow)).@"fn".return_type.?).error_union.payload == *Journal.Follower);
+}
+
 test "managed tailer exposes no writable state or live value storage" {
     try testing.expect(ownsOnlyItsState(Journal.Tailer));
     try testing.expect(@typeInfo(@typeInfo(@TypeOf(Journal.tailer)).@"fn".return_type.?).error_union.payload == *Journal.Tailer);

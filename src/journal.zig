@@ -18,6 +18,7 @@ const values = @import("journal/values.zig");
 const owned_copy = @import("journal/copy.zig");
 const streams = @import("journal/streams.zig");
 const subscriptions = @import("journal/subscriptions.zig");
+const follower = @import("journal/follower.zig");
 const field_index = @import("journal/index.zig");
 
 /// A field index an event declares: `pub const chronicle = .{ .indexes = &.{
@@ -218,6 +219,10 @@ pub fn Journal(comptime Event: type) type {
             subscriptions: Subscriptions,
             /// Bumped by `nudge`: a wake with no record behind it.
             nudges: u64,
+            /// Bumped before the records in the files are cut, rewritten,
+            /// removed or read again: a walk chosen before it may read what
+            /// is not there.
+            moves: u64,
             /// The sequence number of the newest record, or zero. Read it with
             /// `lastSeq`, which takes the lock.
             seq: Seq,
@@ -653,6 +658,10 @@ pub fn Journal(comptime Event: type) type {
 
         pub const ReplayAtError = ReplayError || error{StalePosition};
 
+        pub const FollowError = ReplayError || Io.Cancelable || error{HistoryRewritten};
+
+        pub const WaitError = Io.Cancelable || Io.Timeout.Error;
+
         pub const SeekError = RefreshError;
 
         pub const SubscribeError = ReplayError || Io.Cancelable || error{HistoryDropped};
@@ -784,6 +793,7 @@ pub fn Journal(comptime Event: type) type {
                     .line = .empty,
                     .subscriptions = .empty,
                     .nudges = 0,
+                    .moves = 0,
                     .seq = values.beginning,
                     .streams = .init(gpa, options.stream_heads),
                     .indexes = .init(gpa, options),
@@ -1129,7 +1139,10 @@ pub fn Journal(comptime Event: type) type {
             batch.records = copied;
         }
 
-        pub fn waitPast(self: *Self, io: Io, cursor: Seq) Io.Cancelable!Seq {
+        pub fn waitPast(self: *Self, io: Io, cursor: Seq, timeout: Io.Timeout) WaitError!Seq {
+            // One deadline, taken before the loop: a wake that was for
+            // nothing does not start it again.
+            const deadline = timeout.toDeadline(io);
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const nudged = guard.value().nudges;
@@ -1139,10 +1152,10 @@ pub fn Journal(comptime Event: type) type {
                 // the state is read afresh after it and not across it. A
                 // `wake` takes the lock first, so it cannot slip in between
                 // the check above and the park.
-                guard.wait(&self.changed, io, .none) catch |err| switch (err) {
+                guard.wait(&self.changed, io, deadline) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
-                    // Waits with no timeout and a registry of unlimited size.
-                    error.Timeout, error.WaiterLimit => unreachable, // unreachable: `changed` has no limit and `.none` has no deadline
+                    error.Timeout => return error.Timeout,
+                    error.WaiterLimit => unreachable, // unreachable: `changed` has no limit
                 };
             }
             return guard.value().seq;
@@ -1190,6 +1203,33 @@ pub fn Journal(comptime Event: type) type {
             /// What a walk of `readIndexed` or `readRange` reads: the records
             /// one index finds, segment by segment.
             by: ?Indexed = null,
+            /// What one pass of a follower is held to.
+            bound: ?Bound = null,
+
+            /// Where a follower's pass ends, and what it goes on from.
+            pub const Bound = struct {
+                /// The last record it reads: the newest the journal had
+                /// published. What the files hold past it may be what a write
+                /// that failed left.
+                through: Seq,
+                /// The record the follower stands at.
+                at: Seq,
+                /// That record's checksum; null where the pass need not look
+                /// for it.
+                link: ?u32,
+                /// Another record is where that one was, and the pass has
+                /// ended at it.
+                parted: bool = false,
+
+                /// Whether the record of `header` is, or comes after, the one
+                /// the follower stands at.
+                fn continues(bound: *const Bound, header: Header) bool {
+                    const link = bound.link orelse return true;
+                    if (header.seq == bound.at) return header.c == link;
+                    if (header.seq == values.following(bound.at)) return header.p == link;
+                    return true;
+                }
+            };
 
             pub fn deinit(walk: *Replay, io: Io) void {
                 if (walk.by) |*by| by.places.deinit(walk.journal.gpa);
@@ -1209,59 +1249,67 @@ pub fn Journal(comptime Event: type) type {
                     return;
                 };
                 defer if (walk.by) |*by| by.restart(at.cursor);
-                if (at.last) |last| {
-                    const found = found: {
-                        var guard = try self.state.acquire(io);
-                        defer guard.deinit(io);
-                        const s = guard.value();
-                        break :found try s.log.scanAtInto(io, &walk.scan, last.segment, last.start);
-                    };
-                    if (!found) return error.StalePosition;
-                } else {
-                    {
-                        var guard = try self.state.acquire(io);
-                        defer guard.deinit(io);
-                        const s = guard.value();
-                        try s.log.scanFromInto(io, &walk.scan, at.cursor, .{});
-                    }
-                }
-                walk.whole_through = whole: {
+                {
                     var guard = try self.state.acquire(io);
                     defer guard.deinit(io);
-                    const s = guard.value();
-                    break :whole s.seq;
-                };
+                    try walk.choose(guard.value(), io, at);
+                }
+                if (at.last) |last| try walk.readBack(io, last);
+            }
 
+            /// The segments a pass after `at` crosses, chosen under the lock
+            /// `s` is held through. Where `at` names a record, `readBack` is
+            /// called before the first `next`.
+            pub fn choose(walk: *Replay, s: *State, io: Io, at: Position) ReplayAtError!void {
+                if (at.last) |last| {
+                    if (!try s.log.scanAtInto(io, &walk.scan, last.segment, last.start)) return error.StalePosition;
+                } else {
+                    try s.log.scanFromInto(io, &walk.scan, at.cursor, .{});
+                }
+                walk.whole_through = s.seq;
                 walk.run = .{ .cursor = at.cursor };
                 walk.last = null;
                 _ = walk.arena.reset(.retain_capacity);
-                if (at.last) |last| {
-                    // Read the named record back before reading its successor.
-                    const line = (walk.scan.next(io) catch |err| switch (err) {
-                        error.FileNotFound,
-                        error.TruncatedRecord,
-                        error.RecordTooLarge,
-                        error.UnsupportedFormat,
-                        => return error.StalePosition,
-                        else => |e| return e,
-                    }) orelse return error.StalePosition;
-                    if (walk.scan.at != 0 or walk.scan.position != last.end) return error.StalePosition;
-                    const header = line.parse({}, parseHeader) catch return error.StalePosition;
-                    if (header.seq != last.seq or header.c != last.checksum) return error.StalePosition;
-                    walk.run.expected = values.following(last.seq);
-                    walk.run.link = last.checksum;
-                    walk.last = last;
-                }
+            }
+
+            /// Reads the record a pass was chosen after, before its
+            /// successor, and checks that it is the one `last` names.
+            pub fn readBack(walk: *Replay, io: Io, last: Position.Last) ReplayAtError!void {
+                const line = (walk.scan.next(io) catch |err| switch (err) {
+                    error.FileNotFound,
+                    error.TruncatedRecord,
+                    error.RecordTooLarge,
+                    error.UnsupportedFormat,
+                    => return error.StalePosition,
+                    else => |e| return e,
+                }) orelse return error.StalePosition;
+                if (walk.scan.at != 0 or walk.scan.position != last.end) return error.StalePosition;
+                const header = line.parse({}, parseHeader) catch return error.StalePosition;
+                if (header.seq != last.seq or header.c != last.checksum) return error.StalePosition;
+                walk.run.expected = values.following(last.seq);
+                walk.run.link = last.checksum;
+                walk.last = last;
+            }
+
+            /// Whether a follower's pass has read what it may.
+            fn done(walk: *const Replay) bool {
+                const bound = walk.bound orelse return false;
+                return bound.parted or !values.below(walk.position().cursor, bound.through);
             }
 
             pub fn next(walk: *Replay, io: Io) ReplayError!?Record {
                 if (walk.by != null) return walk.nextIndexed(io);
-                while (try walk.scan.next(io)) |line| {
+                while (!walk.done()) {
+                    const line = (try walk.scan.next(io)) orelse break;
                     if (walk.scan.takeBoundary()) |boundary| {
                         if (boundary.after_gap) walk.run.restart();
                         try walk.run.beginSegment(boundary);
                     }
                     const header = try line.parse({}, parseHeader);
+                    if (walk.bound) |*bound| if (!bound.continues(header)) {
+                        bound.parted = true;
+                        break;
+                    };
                     if (header.batch) |batch| if (values.below(walk.whole_through, batch.last)) {
                         // A batch being written beside this walk, or one a
                         // crash cut: none of it until all of it is there.
@@ -1905,6 +1953,43 @@ pub fn Journal(comptime Event: type) type {
             try walk.rearmAt(io, position);
         }
 
+        pub const Follower = follower.Follower(Self);
+
+        /// Starts a follower in `made`, which stays where it is until its
+        /// `deinit`.
+        pub fn follow(self: *Self, io: Io, from: Seq, made: *Follower) FollowError!void {
+            var guard = try self.state.acquire(io);
+            defer guard.deinit(io);
+            const s = guard.value();
+            made.* = .{
+                .journal = self,
+                .walk = .{
+                    .journal = self,
+                    .decoder = self.captureDecoder(),
+                    .scan = try s.log.scanIdle(),
+                    .arena = .init(self.gpa),
+                    .run = .{ .cursor = from },
+                    .whole_through = s.seq,
+                },
+                .at = from,
+                // Started at the newest record, it is held to that one. An
+                // empty log has none, and may be started over.
+                .link = if (from == s.seq and values.below(s.log.baseSeq(), s.seq)) tip(s) else null,
+            };
+            made.passGone(s.log.baseSeq());
+        }
+
+        /// The checksum of the newest record, which the next one links back
+        /// to. Null where the log does not say: a write that failed left it
+        /// past what was published, or a reader found a segment whose first
+        /// line was not there yet.
+        pub fn tip(s: *const State) ?u32 {
+            const segments = s.log.segments.items;
+            if (segments.len == 0 or segments[segments.len - 1].header_bytes == values.no_bytes) return null;
+            if (s.log.lastSeq() != s.seq) return null;
+            return s.log.chainTip();
+        }
+
         pub fn verify(self: *Self, io: Io) ReplayError!Records {
             var walk: Replay = undefined;
             {
@@ -1965,6 +2050,7 @@ pub fn Journal(comptime Event: type) type {
             // Before anything can fail: what the book says of the active
             // segment is of the one before, and `fillTail` may not be reached.
             s.streams.stale = true;
+            s.moves +%= 1;
             try s.log.reload(io);
             if (how == .after_failure) try s.log.writeAgain(io);
             s.indexes.reread(self.gpa);
@@ -2445,6 +2531,7 @@ pub fn Journal(comptime Event: type) type {
             try self.raiseFloors(s, io, seq, .whole_segments);
             // However many go before one cannot, their records leave the tail.
             defer s.dropTailBefore(values.following(s.log.baseSeq()));
+            s.moves +%= 1;
             return s.log.dropSegmentsBefore(io, seq);
         }
 
@@ -2462,6 +2549,7 @@ pub fn Journal(comptime Event: type) type {
             if (s.log.write_failed) return error.PersistenceFailed;
             if (values.below(seq, s.seq)) try self.retireSnapshotAfter(s, io, seq);
             errdefer s.log.write_failed = s.log.rearranging;
+            s.moves +%= 1;
             try s.log.truncateAfter(io, seq);
             s.indexes.reread(self.gpa);
             s.clearTail();
@@ -2511,6 +2599,7 @@ pub fn Journal(comptime Event: type) type {
                 s.log.write_failed = s.log.rearranging;
                 s.dropTailBefore(values.following(s.log.baseSeq()));
             }
+            s.moves +%= 1;
             try s.log.compact(io, keep_after_seq);
             s.indexes.reread(self.gpa);
             // The streams' records below their truncation points become

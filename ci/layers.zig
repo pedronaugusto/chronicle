@@ -30,6 +30,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/journal/envelope.zig",
         "src/journal/continuity.zig",
         "src/journal/facade.zig",
+        "src/journal/follower.zig",
     } },
     .{ .name = "segments", .patterns = &.{
         "src/journal/Log.zig",
@@ -80,6 +81,7 @@ pub const required = [_][]const u8{
     "src/journal/envelope.zig",
     "src/journal/continuity.zig",
     "src/journal/facade.zig",
+    "src/journal/follower.zig",
     "src/journal/Log.zig",
     "src/journal.zig",
     "src/chronicle.zig",
