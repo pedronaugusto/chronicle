@@ -175,9 +175,10 @@ pub const OnTruncated = enum {
 
 /// How often the bytes an append wrote are made durable.
 ///
-/// It governs the record bytes only. The flushes that make a rename atomic --
-/// a snapshot, a compaction, a new segment's name -- are not optional under
-/// any of these, because they are what the replacement promise is.
+/// It governs the records, and with them a new segment's first line and name,
+/// which `.never` leaves to the operating system too. The flushes that make a
+/// rename atomic -- a snapshot, a cursor, a compaction -- are not optional
+/// under any of these, because they are what the replacement promise is.
 ///
 /// What "durable" costs is a platform's answer and not this package's:
 /// `flush` names the call, and README.md gives the rules per platform.

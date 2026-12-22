@@ -207,7 +207,8 @@ it may be refused here; `.on_segment` is the cheap policy whose journal always o
 
 **A write that failed is taken back durably.** The bytes of a refused batch that reached
 the file are cut off and the cut is synced, or the old lines could come back in the place
-of the records written next.
+of the records written next. Under `.never` the cut waits for the operating system, as
+the records do.
 
 **After a sync that failed, a second one proves nothing.** An operating system may take the
 pages it could not write for written, and the next sync then answers for bytes the disk

@@ -5785,7 +5785,7 @@ fn awkward(random: std.Random, buffer: []u8) []const u8 {
 /// for them, less the closing brace, then the checksum: what every record a
 /// journal holds must be, byte for byte. `p` is read off the record itself,
 /// which is what the chain says it is and is checked by every read.
-fn expectWrittenRecord(comptime E: type, record: chronicle.Journal(E).Record, version: u32) !void {
+fn expectWrittenRecord(comptime E: type, record: chronicle.Journal(E).Record, version: u32, unsynced: bool) !void {
     const Line = struct { seq: u64, at: i64, v: u32, p: u32, ev: E };
     const p_at = std.mem.find(u8, record.bytes, ",\"p\":").? + ",\"p\":".len;
     const p_end = std.mem.findScalarPos(u8, record.bytes, p_at, ',').?;
@@ -5800,10 +5800,7 @@ fn expectWrittenRecord(comptime E: type, record: chronicle.Journal(E).Record, ve
         .ev = record.event,
     }, .{});
     want.writer.end -= 1;
-    // Whether the records before it were durable is the log's to say.
-    var tail: [32]u8 = undefined;
-    const with_u = try std.mem.print(&tail, ",\"u\":1,\"c\":{s}", .{record.bytes[std.mem.findLast(u8, record.bytes, ",\"c\":").? + ",\"c\":".len ..]});
-    if (std.mem.endsWith(u8, record.bytes, with_u)) try want.writer.writeAll(",\"u\":1");
+    if (unsynced) try want.writer.writeAll(",\"u\":1");
     const sum = chronicle.checksum(want.written());
     try want.writer.print(",\"c\":{d}}}", .{sum});
     try testing.expectEqualStrings(want.written(), record.bytes);
@@ -5962,7 +5959,7 @@ test "a record is the bytes strand writes for it, whatever its event's shape" {
             _ = try journal.append(io, .fromRaw(stamp), shape);
             const window = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
             defer window.deinit();
-            try expectWrittenRecord(Shape, window.records()[window.records().len - 1], 1);
+            try expectWrittenRecord(Shape, window.records()[window.records().len - 1], 1, true);
         }
     }
 }
@@ -5997,7 +5994,7 @@ test "a record's envelope is the digits strand writes, at their edges" {
             _ = try journal.append(io, .fromRaw(stamp), created(@intCast(version % 1000), "x"));
             const window = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
             defer window.deinit();
-            try expectWrittenRecord(Event, window.records()[window.records().len - 1], version);
+            try expectWrittenRecord(Event, window.records()[window.records().len - 1], version, true);
         }
     }
 }
