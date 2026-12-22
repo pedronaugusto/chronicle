@@ -549,6 +549,7 @@ const Reopened = struct {
     fn first(base: Io, s: *Reopened) !void {
         const gpa = s.sim.allocator();
         const h = try Seam.create(gpa, base, .{ .trace = .off });
+        try h.fio.setPlan(&before_writes);
         const io = h.io();
         const journal = try Journal.open(gpa, io, "log", .{ .write_buffer_size = Bytes.fromRaw(4096), .read_buffer_size = Bytes.fromRaw(4096) });
         for (1..kept + 1) |seq| {
@@ -609,6 +610,7 @@ const Reopened = struct {
     fn second(base: Io, s: *Reopened) !void {
         const gpa = s.sim.allocator();
         const h = try Seam.create(gpa, base, .{ .trace = .off });
+        try h.fio.setPlan(&before_writes);
         const io = h.io();
         const journal = try Journal.open(gpa, io, "log", options());
         s.dropped = (try journal.status(io)).dropped_bytes.raw();
@@ -636,35 +638,28 @@ const Reopened = struct {
         try expect.equal(last - oldest + 1, (try journal.verify(io)).raw());
     }
 
-    fn simulation(max_steps: ?u64) !*shakedown.Sim {
-        var with: shakedown.Sim.Options = .{ .fs = .{ .names = names }, .watchdog = null };
-        if (max_steps) |steps| with.max_steps = steps;
-        return shakedown.Sim.init(testing.allocator, with);
+    fn simulation(yield_per_million: u32) !*shakedown.Sim {
+        return shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null, .yield_per_million = yield_per_million });
     }
 
-    /// Run `f` from `disk` until it has made `steps` calls; whether it ended.
-    fn until(s: *Reopened, disk: ?shakedown.Sim.Fs.Snapshot, steps: u64, comptime f: anytype) !struct { *shakedown.Sim, bool } {
-        const sim = try simulation(steps);
+    /// Run `f` from `disk` to its end.
+    fn runWhole(s: *Reopened, disk: ?shakedown.Sim.Fs.Snapshot, comptime f: anytype) !*shakedown.Sim {
+        const sim = try simulation(0);
         errdefer sim.deinit();
         if (disk) |d| sim.fs().restore(d);
         s.sim = sim;
-        return switch (sim.run(f, .{ sim.io(), s })) {
-            .finished => .{ sim, true },
-            .step_limit => .{ sim, false },
-            .failed => |err| err,
-            else => error.CheckFailed,
-        };
+        try finished(sim, f, .{ sim.io(), s });
+        return sim;
     }
 
-    /// Every state a power cut at every step of `second` could leave, from
-    /// `disk`, which holds what the first process had not synced too.
-    fn everyPowerCut(s: *Reopened, disk: shakedown.Sim.Fs.Snapshot, seen: *std.AutoHashMapUnmanaged(u128, void)) !void {
-        const acknowledged = s.acknowledged;
-        var steps: u64 = 0;
-        while (true) : (steps += 1) {
-            s.acknowledged = acknowledged;
-            s.appended = false;
-            const cut, const ended = try s.until(disk, steps, second);
+    /// Every state a power cut before every call of `second` could leave,
+    /// from `disk`, which holds what the first process had not synced too.
+    fn everyPowerCut(from: Reopened, disk: shakedown.Sim.Fs.Snapshot, seen: *std.AutoHashMapUnmanaged(u128, void)) !void {
+        var stepped: Stepped = undefined;
+        try stepped.init(from, disk, second);
+        defer stepped.deinit();
+        while (try stepped.next()) |point| {
+            const cut = try stepped.stopped();
             defer cut.deinit();
             var images: shakedown.Sim.Fs.ImageDigests = .init(testing.allocator);
             defer images.deinit();
@@ -675,48 +670,131 @@ const Reopened = struct {
                 defer state.deinit();
                 var key: [24]u8 = undefined;
                 std.mem.writeInt(u128, key[0..16], try state.digest(&images), .little);
-                std.mem.writeInt(u64, key[16..24], acknowledged + @intFromBool(s.appended), .little);
+                std.mem.writeInt(u64, key[16..24], point.acknowledged + @intFromBool(point.appended), .little);
                 const digest = std.hash.XxHash3.hash(0, &key);
                 if ((try seen.getOrPut(testing.allocator, digest)).found_existing) continue;
-                const after = try simulation(null);
+                const after = try simulation(0);
                 defer after.deinit();
                 after.fs().restore(state);
-                s.sim = after;
-                finished(after, check, .{ after.io(), s }) catch |err| {
-                    std.debug.print("reopened: {t} after {d} calls of the second open, {d} acknowledged, state {d}\n", .{ err, steps, acknowledged, count });
+                var s: Reopened = .{ .sim = after, .acknowledged = point.acknowledged, .appended = point.appended };
+                finished(after, check, .{ after.io(), &s }) catch |err| {
+                    std.debug.print("reopened: {t} after {d} calls, {d} acknowledged, state {d}\n", .{ err, stepped.sim.steps(), point.acknowledged, count });
                     return err;
                 };
             }
             // Every state was tried.
             try testing.expect(count < 512);
-            if (ended) return;
         }
+    }
+};
+
+/// Reads the clock before every streaming write, which gives the test its turn.
+const before_writes = [_]shakedown.IoPlan.Entry{.{
+    .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } },
+    .fault = .{ .call = .{ .hook = &read_clock } },
+    .times = 0,
+}};
+var read_clock: shakedown.Hook = .{ .run = struct {
+    fn run(_: *shakedown.Hook, io: Io) void {
+        _ = Io.Timestamp.now(io, .awake);
+    }
+}.run };
+
+/// One run, stopped before each of its calls: every point a crash can come
+/// at, without running to each from the start. The simulation lets the test go
+/// on before any call that does not wait, one kind excepted: an `operate`. The
+/// writes that are one have a call before them that is not (`before_writes`),
+/// and `next` checks that each does.
+const Stepped = struct {
+    run: Reopened,
+    sim: *shakedown.Sim,
+    images: shakedown.Sim.Fs.ImageDigests,
+    last: ?Point,
+    ended: bool,
+
+    /// What a crash here can leave, and what the run had promised by then.
+    const Point = struct { storage: u128, acknowledged: u64, appended: bool };
+
+    fn init(p: *Stepped, from: Reopened, disk: ?shakedown.Sim.Fs.Snapshot, comptime f: anytype) !void {
+        const sim = try Reopened.simulation(1_000_000);
+        errdefer sim.deinit();
+        if (disk) |d| sim.fs().restore(d);
+        p.* = .{ .run = from, .sim = sim, .images = .init(testing.allocator), .last = null, .ended = false };
+        errdefer p.images.deinit();
+        p.run.sim = sim;
+        p.run.appended = false;
+        try sim.start(f, .{ sim.io(), &p.run });
+    }
+
+    fn deinit(p: *Stepped) void {
+        p.images.deinit();
+        p.sim.deinit();
+    }
+
+    /// The next point that is not the last one again: a call that changed
+    /// nothing on the disk, synced or not, leaves every state a crash could
+    /// leave before it. Null past the end.
+    fn next(p: *Stepped) !?Point {
+        while (true) {
+            if (p.last != null) {
+                if (p.ended) return null;
+                const trace = p.sim.trace();
+                const before = trace.count;
+                if (p.sim.step()) |outcome| switch (outcome) {
+                    .finished => p.ended = true,
+                    .failed => |err| return err,
+                    else => return error.CheckFailed,
+                };
+                const calls = trace.records();
+                const made: usize = @intCast(trace.count - before);
+                try testing.expect(made <= calls.len);
+                // A write with anything but the clock's read ahead of it was
+                // not stopped before: its point was passed over.
+                for (calls[calls.len - made ..], 0..) |call, i| {
+                    if (call.event.call == .file_write_streaming) try testing.expect(i == 1 and calls[calls.len - made].event.call == .now);
+                }
+            }
+            const point: Point = .{
+                .storage = try p.sim.fs().model.stateDigest(&p.images),
+                .acknowledged = p.run.acknowledged,
+                .appended = p.run.appended,
+            };
+            if (p.last) |last| if (std.meta.eql(last, point)) continue;
+            p.last = point;
+            return point;
+        }
+    }
+
+    /// A simulation whose disk is the run's as it stands.
+    fn stopped(p: *Stepped) !*shakedown.Sim {
+        const disk = try p.sim.fs().snapshot();
+        defer disk.deinit();
+        const sim = try Reopened.simulation(0);
+        sim.fs().restore(disk);
+        return sim;
     }
 };
 
 /// The points of `shard` alone, as in `everyCrashIn`: the first process is
 /// killed at each, its writes still in memory, and then cut off by a power cut
-/// there; the open after either is stopped by a power cut at every step.
+/// there; the open after either is stopped by a power cut before every call.
 fn everyCrashOfTheNextOpen(shard: shakedown.EveryCrashOptions.Shard) !void {
-    var s: Reopened = .{};
-    const points = points: {
-        const whole, const ended = try s.until(null, 1_000_000, Reopened.first);
-        defer whole.deinit();
-        try testing.expect(ended);
-        break :points whole.steps() + 1;
-    };
+    var first: Stepped = undefined;
+    try first.init(.{}, null, Reopened.first);
+    defer first.deinit();
     var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
     defer seen.deinit(testing.allocator);
     var disks: std.AutoHashMapUnmanaged(u128, void) = .empty;
     defer disks.deinit(testing.allocator);
-    for (@intCast(points * shard.index / shard.count)..@intCast(points * (shard.index + 1) / shard.count)) |at| {
-        s.acknowledged = 0;
-        const killed, _ = try s.until(null, at, Reopened.first);
+    var at: usize = 0;
+    while (try first.next()) |point| : (at += 1) {
+        if (at % shard.count != shard.index) continue;
+        const killed = try first.stopped();
         defer killed.deinit();
-        const acknowledged = s.acknowledged;
+        const from: Reopened = .{ .acknowledged = point.acknowledged };
         const memory = try killed.fs().snapshot();
         defer memory.deinit();
-        try s.everyPowerCut(memory, &seen);
+        try from.everyPowerCut(memory, &seen);
 
         var images: shakedown.Sim.Fs.ImageDigests = .init(testing.allocator);
         defer images.deinit();
@@ -725,26 +803,25 @@ fn everyCrashOfTheNextOpen(shard: shakedown.EveryCrashOptions.Shard) !void {
         var count: usize = 0;
         while (try states.next()) |disk| : (count += 1) {
             defer disk.deinit();
-            const digest = (try disk.digest(&images)) +% acknowledged;
+            const digest = (try disk.digest(&images)) +% point.acknowledged;
             if ((try disks.getOrPut(testing.allocator, digest)).found_existing) continue;
-            s.acknowledged = acknowledged;
-            try s.everyPowerCut(disk, &seen);
+            try from.everyPowerCut(disk, &seen);
         }
         try testing.expect(count < 512);
     }
+    // The shards are of points there are.
+    try testing.expect(at > shard.count);
 }
 
 test "every crash of an open that cuts a batch and trims a segment" {
     var s: Reopened = .{};
-    const written, const wrote = try s.until(null, 1_000_000, Reopened.left);
+    const written = try s.runWhole(null, Reopened.left);
     defer written.deinit();
-    try testing.expect(wrote);
     const disk = try written.fs().snapshot();
     defer disk.deinit();
     {
-        const whole, const ended = try s.until(disk, 1_000_000, Reopened.second);
-        defer whole.deinit();
-        try testing.expect(ended);
+        const opened = try s.runWhole(disk, Reopened.second);
+        defer opened.deinit();
         // It was longer, or there was nothing to trim.
         try testing.expect(s.older != 0);
         try testing.expect(s.dropped != 0);

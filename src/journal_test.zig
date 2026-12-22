@@ -1785,7 +1785,8 @@ test "a finish refuses while the journal is latched by a write that failed, and 
     const before = hooked.syncs();
     try expect.failure(error.WriteFailed, journal.finish(io));
     try expect.equal(before, hooked.syncs());
-    try expect.equal(Seq.fromRaw(1), try journal.reconcile(io));
+    // It goes there now, and the caller is told so.
+    try expect.equal(Seq.fromRaw(2), try journal.reconcile(io));
     try journal.finish(io);
 }
 
