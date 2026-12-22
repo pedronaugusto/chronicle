@@ -612,3 +612,220 @@ test "unsubscribe waits for the recover of its sink" {
     // The two tasks take turns: one schedule would prove nothing.
     try testing.expect(searched.runs > 1);
 }
+
+/// More records than are handed on under the lock, so that a fold over all of
+/// them is brought on by a walk that does not hold it.
+const long = 1200;
+const by_many: Journal.Options = .{ .sync = .never, .max_segment_records = .fromRaw(500), .tail_records = .fromRaw(4) };
+
+/// Appends `count` records in one batch, each counting its own number and
+/// `more`.
+fn fillAll(io: Io, journal: *Journal, count: usize, more: u32) !void {
+    const entries = try testing.allocator.alloc(Journal.Entry, count);
+    defer testing.allocator.free(entries);
+    const before: usize = @intCast((try journal.lastSeq(io)).raw());
+    for (entries, before + 1..) |*entry, i| {
+        entry.* = .{ .at = .fromRaw(@intCast(i)), .event = .{ .counted = @intCast(i + more) } };
+    }
+    _ = try journal.appendAll(io, entries, .{});
+}
+
+/// A fold that is the records it was handed, and that at one of them waits
+/// until another task has done something to the journal: were the lock held
+/// there, neither would ever go on.
+const Meeting = struct {
+    records: std.ArrayList(Kept.Held) = .empty,
+    /// The record it meets the other task at, for as long as this names one.
+    meets_at: Seq = chronicle.beginning,
+    fails: bool = false,
+    resets: usize = 0,
+    /// Bumped once it is there.
+    reached: aegis.Pulse = .init(),
+    /// Bumped once the other task has done its part.
+    acted: aegis.Pulse = .init(),
+    sink: Journal.Sink = .{ .applyFn = apply },
+
+    fn deinit(meeting: *Meeting) void {
+        meeting.records.deinit(testing.allocator);
+    }
+
+    fn apply(sink: *Journal.Sink, io: Io, record: Journal.Record) Journal.SinkError!void {
+        const meeting: *Meeting = @fieldParentPtr("sink", sink);
+        if (meeting.fails) return error.Failed;
+        if (record.seq.eql(meeting.meets_at)) {
+            meeting.meets_at = chronicle.beginning;
+            const seen = meeting.acted.current();
+            meeting.reached.bump(io);
+            _ = meeting.acted.waitPast(io, seen) catch return error.Failed;
+        }
+        try meeting.records.append(testing.allocator, .{ .seq = record.seq, .counted = record.event.counted });
+    }
+
+    fn reset(sink: *Journal.Sink, _: Io) Journal.SinkError!Seq {
+        const meeting: *Meeting = @fieldParentPtr("sink", sink);
+        meeting.resets += 1;
+        meeting.records.clearRetainingCapacity();
+        return chronicle.beginning;
+    }
+
+    /// It holds the journal, record for record.
+    fn expectWhole(meeting: *const Meeting, io: Io, journal: *Journal) !void {
+        const walk = try journal.replay(io, chronicle.beginning);
+        defer walk.deinit(io);
+        for (meeting.records.items) |held| {
+            const record = (try walk.next(io)) orelse return error.TestUnexpectedRecord;
+            try expect.equal(record.seq, held.seq);
+            try expect.equal(record.event.counted, held.counted);
+        }
+        try testing.expect((try walk.next(io)) == null);
+        try expect.equal(@as(usize, 0), (try journal.status(io)).stale_sinks);
+    }
+};
+
+/// What the other task does.
+const Act = enum {
+    append,
+    /// The records up to 700 are removed.
+    compact,
+    /// The records after 550 are cut, and five others take their numbers.
+    truncate,
+};
+
+fn act(io: Io, journal: *Journal, meeting: *Meeting, seen: aegis.Pulse.Generation, what: Act) !void {
+    _ = try meeting.reached.waitPast(io, seen);
+    defer meeting.acted.bump(io);
+    switch (what) {
+        .append => try fillAll(io, journal, 3, 0),
+        .compact => try journal.compact(io, .fromRaw(700)),
+        .truncate => {
+            try journal.truncateAfter(io, .fromRaw(550));
+            try fillAll(io, journal, 5, 10_000);
+        },
+    }
+}
+
+/// Subscribes the fold from the beginning, or recovers it, while another task
+/// does `what` at the record they meet at.
+fn beside(io: Io, journal: *Journal, meeting: *Meeting, what: Act, call: enum { subscribe, recover }) !void {
+    var acting = try io.concurrent(act, .{ io, journal, meeting, meeting.reached.current(), what });
+    defer acting.cancel(io) catch |err| {
+        // Cancellation joins the task; its error was checked by await.
+        std.log.debug("task cleanup: {t}", .{err});
+    };
+    switch (call) {
+        .subscribe => try journal.subscribe(io, &.{&meeting.sink}, chronicle.beginning),
+        .recover => try journal.recover(io, &.{&meeting.sink}),
+    }
+    try acting.await(io);
+}
+
+/// Runs `scenario` in a simulation of its own, on a journal of `long` records.
+fn onLongJournal(comptime scenario: fn (Io, *Journal) anyerror!void) !void {
+    const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names } });
+    defer sim.deinit();
+    const Run = struct {
+        fn run(io: Io) !void {
+            const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+            defer h.destroy();
+            const hooked = h.io();
+            const journal = try Journal.open(testing.allocator, hooked, "log", by_many);
+            defer journal.deinit(hooked);
+            try fillAll(hooked, journal, long, 0);
+            try scenario(hooked, journal);
+        }
+    };
+    switch (sim.run(Run.run, .{sim.io()})) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.Unfinished,
+    }
+}
+
+fn appendsBeside(io: Io, journal: *Journal) anyerror!void {
+    var meeting: Meeting = .{ .meets_at = .fromRaw(5) };
+    defer meeting.deinit();
+    try beside(io, journal, &meeting, .append, .subscribe);
+    try expect.equal(@as(usize, long + 3), meeting.records.items.len);
+    try meeting.expectWhole(io, journal);
+    try fillAll(io, journal, 1, 0);
+    try meeting.expectWhole(io, journal);
+
+    // And while a recover walks as far.
+    meeting.fails = true;
+    try fillAll(io, journal, long, 0);
+    meeting.fails = false;
+    meeting.meets_at = .fromRaw(long + 10);
+    try beside(io, journal, &meeting, .append, .recover);
+    try expect.equal(@as(usize, 2 * long + 7), meeting.records.items.len);
+    try meeting.expectWhole(io, journal);
+}
+
+test "appends go through while a subscribe walks the disk" {
+    try onLongJournal(appendsBeside);
+}
+
+fn compactsBeside(io: Io, journal: *Journal) anyerror!void {
+    var meeting: Meeting = .{ .meets_at = .fromRaw(5) };
+    defer meeting.deinit();
+    try expect.failure(error.HistoryDropped, beside(io, journal, &meeting, .compact, .subscribe));
+    // It is not registered: nothing is stale, and no append reaches it.
+    try expect.equal(@as(usize, 0), (try journal.status(io)).stale_sinks);
+    const handed = meeting.records.items.len;
+    try testing.expect(handed <= 700);
+    try fillAll(io, journal, 1, 0);
+    try expect.equal(handed, meeting.records.items.len);
+    meeting.records.clearRetainingCapacity();
+    try journal.subscribe(io, &.{&meeting.sink}, .fromRaw(700));
+    try expect.equal(@as(usize, long + 1 - 700), meeting.records.items.len);
+    try meeting.expectWhole(io, journal);
+}
+
+test "a subscribe whose next record is removed while it walks is HistoryDropped, and registers nothing" {
+    try onLongJournal(compactsBeside);
+}
+
+fn truncatesBeside(io: Io, journal: *Journal) anyerror!void {
+    for ([_]bool{ false, true }) |restarts| {
+        var meeting: Meeting = .{ .meets_at = .fromRaw(600) };
+        defer meeting.deinit();
+        if (restarts) meeting.sink.resetFn = Meeting.reset;
+        try beside(io, journal, &meeting, .truncate, .subscribe);
+        // It has records that were cut, and is not taken for a current one.
+        try expect.equal(@as(usize, 1), (try journal.status(io)).stale_sinks);
+        const handed = meeting.records.items.len;
+        try testing.expect(handed >= 600);
+        try fillAll(io, journal, 1, 0);
+        try expect.equal(handed, meeting.records.items.len);
+        try expect.equal(@as(usize, 0), meeting.resets);
+        if (restarts) {
+            try journal.recover(io, &.{&meeting.sink});
+            try meeting.expectWhole(io, journal);
+        } else {
+            try expect.failure(error.HistoryRewritten, journal.recover(io, &.{&meeting.sink}));
+        }
+        journal.unsubscribe(io, &meeting.sink);
+        try fillAll(io, journal, long, 0);
+    }
+}
+
+test "a truncation below where a subscribe has got to leaves the sink stale" {
+    try onLongJournal(truncatesBeside);
+}
+
+fn truncatesBesideRecover(io: Io, journal: *Journal) anyerror!void {
+    var meeting: Meeting = .{ .meets_at = .fromRaw(600) };
+    defer meeting.deinit();
+    meeting.sink.resetFn = Meeting.reset;
+    try journal.subscribe(io, &.{&meeting.sink}, .fromRaw(long));
+    meeting.fails = true;
+    try fillAll(io, journal, 1, 0);
+    meeting.fails = false;
+    try beside(io, journal, &meeting, .truncate, .recover);
+    try expect.equal(@as(usize, 2), meeting.resets);
+    try expect.equal(@as(usize, 555), meeting.records.items.len);
+    try meeting.expectWhole(io, journal);
+}
+
+test "a truncation below where a recover has got to starts the fold once more" {
+    try onLongJournal(truncatesBesideRecover);
+}

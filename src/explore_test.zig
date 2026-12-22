@@ -1,8 +1,8 @@
 //! The journal's writer and its readers in every order, inside a shakedown
 //! `Sim` with airlock's calls routed onto its disk: `explore` runs each
-//! scenario once for every schedule within two preemptions, a spurious wake
-//! included, so what holds here holds for every interleaving of those steps,
-//! not for the ones a thread scheduler happened to pick. A wait's timeout is
+//! scenario once for every schedule within the preemptions its test names, so
+//! what holds here holds for every interleaving of those steps, not for the
+//! ones a thread scheduler happened to pick. A wait's timeout is
 //! measured on the simulation's clock, which moves only as its tasks sleep.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -126,4 +126,104 @@ test "waitPast times out though woken in between" {
         .failed => |err| return err,
         else => return error.Unfinished,
     }
+}
+
+/// Records enough that a `subscribe` from the beginning reads the first of
+/// them without the lock, in two segments, the first of which the compaction
+/// below removes.
+const walked = 1030;
+const removed = 600;
+
+/// A fold that checks each record against the one before it.
+const Checked = struct {
+    /// The last record it holds.
+    last: Seq = chronicle.beginning,
+    fails_next: bool = false,
+    torn: bool = false,
+    gone: bool = false,
+    called_late: bool = false,
+    sink: Journal.Sink = .{ .applyFn = apply },
+
+    fn apply(sink: *Journal.Sink, _: Io, record: Journal.Record) Journal.SinkError!void {
+        const checked: *Checked = @fieldParentPtr("sink", sink);
+        if (checked.gone) checked.called_late = true;
+        if (checked.fails_next) {
+            checked.fails_next = false;
+            return error.Failed;
+        }
+        const wanted = checked.last.successor() catch return error.Failed;
+        if (!record.seq.eql(wanted) or !record.seq.eql(.fromRaw(record.event.created.id))) checked.torn = true;
+        checked.last = record.seq;
+    }
+};
+
+/// A fold is subscribed over a long history, recovered and unsubscribed while
+/// another task appends, compacts and appends.
+fn foldingBesideWriter(io: Io) !void {
+    const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+    defer h.destroy();
+    const hooked = h.io();
+    const journal = try Journal.open(testing.allocator, hooked, "log", .{
+        .sync = .never,
+        .max_segment_records = .fromRaw(removed),
+        .tail_records = .fromRaw(2),
+    });
+    defer journal.deinit(hooked);
+    const entries = try testing.allocator.alloc(Journal.Entry, walked);
+    defer testing.allocator.free(entries);
+    for (entries, 1..) |*entry, i| entry.* = .{ .at = .fromRaw(@intCast(i)), .event = .{ .created = .{ .id = @intCast(i) } } };
+    _ = try journal.appendAll(hooked, entries, .{});
+
+    const Writer = struct {
+        fn run(inner: Io, j: *Journal) !void {
+            _ = try j.append(inner, .fromRaw(1), .{ .created = .{ .id = walked + 1 } }, .{});
+            try j.compact(inner, .fromRaw(removed));
+            _ = try j.append(inner, .fromRaw(2), .{ .created = .{ .id = walked + 2 } }, .{});
+        }
+    };
+    var writer = try hooked.concurrent(Writer.run, .{ hooked, journal });
+    defer writer.cancel(hooked) catch |err| {
+        // Cancellation joins the task; its error was checked by await.
+        std.log.debug("task cleanup: {t}", .{err});
+    };
+    var fold: Checked = .{};
+    journal.subscribe(hooked, &.{&fold.sink}, chronicle.beginning) catch |err| switch (err) {
+        // The compaction came before the walk was past what it removed.
+        error.HistoryDropped => {
+            fold.last = .fromRaw(removed);
+            try journal.subscribe(hooked, &.{&fold.sink}, fold.last);
+        },
+        else => |e| return e,
+    };
+    if (fold.last.compare(.fromRaw(walked)) == .lt) return error.RecordsMissing;
+
+    // The next call fails, whether an append or the recover makes it.
+    fold.fails_next = true;
+    const newest = try journal.lastSeq(hooked);
+    journal.recover(hooked, &.{&fold.sink}) catch |err| switch (err) {
+        error.Failed => try journal.recover(hooked, &.{&fold.sink}),
+        else => |e| return e,
+    };
+    if (fold.last.compare(newest) == .lt) return error.RecordsMissing;
+    journal.unsubscribe(hooked, &fold.sink);
+    fold.gone = true;
+    try writer.await(hooked);
+    if (fold.torn) return error.RecordsOutOfOrder;
+    if (fold.called_late) return error.CalledAfterUnsubscribe;
+}
+
+fn foldingBody(_: void, c: *shakedown.Case) anyerror!void {
+    const sim = try c.sim(.{ .fs = .{ .names = names } });
+    switch (sim.run(foldingBesideWriter, .{sim.io()})) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.Unfinished,
+    }
+}
+
+test "a fold subscribed, recovered and dropped meets appends and a compaction in every order within one preemption" {
+    const searched = try shakedown.explore(testing.allocator, {}, foldingBody, .{ .preemptions = 1 });
+    try testing.expect(searched.complete);
+    // The two tasks take turns: one schedule would prove nothing.
+    try testing.expect(searched.runs > 1);
 }

@@ -289,9 +289,10 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// `applyFn` is called once per record, in sequence order: for the
         /// records the journal holds when the sink is subscribed, and then for
-        /// each one appended. The journal's lock is held, so it must never
-        /// call the journal, and it must not retain the `Record` or anything
-        /// inside it past the call.
+        /// each one appended. The journal's lock is held, but for the older
+        /// records of a `subscribe` or a `recover`, so it must never call the
+        /// journal, and it must not retain the `Record` or anything inside it
+        /// past the call.
         ///
         /// It may fail, and the record stands: the sink is then stale, which
         /// `status` counts and `recover` puts right. A fold with no `resetFn`
@@ -1338,12 +1339,22 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// The disk is read once for all of `sinks`, each record checked and
         /// parsed once, and one at a time, so folds over a year of records cost
-        /// the largest record and not the year. The journal's lock is held for
-        /// the whole replay: an `append` from another task waits for it.
+        /// the largest record and not the year.
+        ///
+        /// A long history is read without the journal's lock: appends from
+        /// other tasks go on beside it, and what they added is read next. The
+        /// last 1024 records or fewer are handed over under the lock, and so
+        /// is what is left after four such passes, however much a fast writer
+        /// has added.
         ///
         /// It is all or none. On any error, a sink's own included, none of
         /// them is registered, and the folds may hold a prefix of the records.
-        /// A record appended beside the call lands in all of them.
+        /// A record appended beside the call lands in all of them. A `compact`
+        /// or a `dropSegmentsBefore` beside it that removes a record not
+        /// handed over yet makes it `error.HistoryDropped`. A `truncateAfter`
+        /// beside it that cuts back to before where a sink has got to leaves
+        /// that sink registered and stale, as if it had come right after the
+        /// call: `status` counts it, and `recover` answers for it.
         ///
         /// The sinks are called in the order given for every record, after
         /// those registered before them. `sinks` is borrowed for the call; the
@@ -1372,8 +1383,10 @@ pub fn Journal(comptime Event: type) type {
         ///   its `resetFn` returned.
         ///
         /// `error.HistoryDropped`: records after a sink's position are gone. A
-        /// fold with a `resetFn` that starts from the snapshot is spared it;
-        /// one without is unsubscribed, restored and subscribed again.
+        /// fold with a `resetFn` that starts from the snapshot is spared it,
+        /// and where a `compact` beside the call removed what it was still to
+        /// be handed, the next call starts it from the newer snapshot. One
+        /// without is unsubscribed, restored and subscribed again.
         /// `error.HistoryRewritten`: a sink with no `resetFn` had a record that
         /// was cut, and is left the same way.
         ///
@@ -1383,8 +1396,9 @@ pub fn Journal(comptime Event: type) type {
         /// made again.
         ///
         /// The sinks are registered, each named once. A sink another task is
-        /// recovering is waited for. The journal's lock is held while the
-        /// records are read, but not while a `resetFn` runs.
+        /// recovering is waited for. A long history is read without the
+        /// journal's lock, as `subscribe` reads it, and a `resetFn` runs
+        /// without it.
         ///
         /// Safe to call from any task or thread, except from inside a sink.
         pub fn recover(self: *Self, io: Io, sinks: []const *Sink) RecoverError!void {
@@ -1401,7 +1415,8 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// It cannot fail and takes no cancel, so it belongs in a `defer`. A
         /// sink that is not registered is no mistake: nothing is done. Where
-        /// another task is recovering the sink, it waits for that to end.
+        /// another task is subscribing or recovering the sink, it waits for
+        /// that to end.
         ///
         /// Safe to call from any task or thread, except from inside a sink.
         pub fn unsubscribe(self: *Self, io: Io, sink: *Sink) void {

@@ -46,20 +46,24 @@ pub fn Subscriptions(comptime Record: type) type {
             /// The last record the sink holds, while it `holds` records.
             at: Seq,
             holds: Holds = .records,
-            /// Whether a `recover` has the sink. Nobody else calls it until
-            /// that gives it back.
+            /// Whether a `subscribe` or a `recover` has the sink. Nobody else
+            /// calls it until that gives it back.
             held: bool = false,
+            /// Whether what has it is the `subscribe` that brings it in: it
+            /// is behind because it is new.
+            joining: bool = false,
             /// The lowest end a truncation gave the sequence while the sink
             /// was held.
             cut: ?Seq = null,
             /// Whether it takes the records of the delivery under way.
             taking: bool = false,
-            /// Why the last delivery left it behind.
+            /// Why it was left behind, until it is offered records again.
             failure: ?Failure = null,
 
-            /// Whether it does not hold every record up to `newest`.
+            /// Whether a call that failed or a cut keeps it from holding every
+            /// record up to `newest`.
             fn isStale(place: *const Place, newest: Seq) bool {
-                return place.holds != .records or values.below(place.at, newest);
+                return !place.joining and (place.holds != .records or values.below(place.at, newest));
             }
 
             /// It could not be brought on. What a fold that can start again
@@ -120,7 +124,7 @@ pub fn Subscriptions(comptime Record: type) type {
         }
 
         fn registered(self: *const Self, sink: *const Sink) *Place {
-            return self.find(sink) orelse aegis.assert.never("a sink recovered is registered");
+            return self.find(sink) orelse aegis.assert.never("a sink brought on is registered");
         }
 
         /// Copies for `sinks`, each holding the records up to `from`. A sink
@@ -138,16 +142,27 @@ pub fn Subscriptions(comptime Record: type) type {
             return self.places.ensureUnusedCapacity(gpa, more);
         }
 
-        /// Register the sinks of `places` where they are, after those already
-        /// here. Room for them was reserved.
-        pub fn register(self: *Self, places: []const Place) void {
-            self.places.appendSliceAssumeCapacity(places);
+        /// Take in the sinks of `places`, after those already here: they are
+        /// the caller's to call until `giveBack` registers them where they
+        /// have got to, or `leave` drops them. Room for them was reserved.
+        pub fn join(self: *Self, places: []const Place) void {
+            for (places) |place| {
+                self.places.appendAssumeCapacity(.{ .sink = place.sink, .at = place.at, .held = true, .joining = true });
+            }
+        }
+
+        /// Drop the sinks of `places`, which the caller had.
+        pub fn leave(self: *Self, places: []const Place) void {
+            for (places) |place| {
+                self.registered(place.sink).held = false;
+                self.remove(place.sink);
+            }
         }
 
         /// Drop `sink`, if it is registered. The others keep their order.
         pub fn remove(self: *Self, sink: *const Sink) void {
             for (self.places.items, 0..) |*place, i| if (place.sink == sink) {
-                aegis.assert.invariant(!place.held, "a sink dropped is not being recovered");
+                aegis.assert.invariant(!place.held, "nothing has a sink that is dropped");
                 _ = self.places.orderedRemove(i);
                 return;
             };
@@ -163,18 +178,24 @@ pub fn Subscriptions(comptime Record: type) type {
 
         //-------------------------------------------------------- handing on
 
+        /// A new delivery to the registered sinks: one that failed in the
+        /// last is offered its record again.
+        pub fn offerAgain(self: *Self) void {
+            for (self.places.items) |*place| place.failure = null;
+        }
+
         /// Choose who, of `places`, takes the records after its position up
-        /// to `newest`: every sink that is behind it, but one that must start
-        /// again first, one a `recover` has, and one whose next record is at
-        /// or before `reach`, which are not there to hand on. Returns the
-        /// position of the one furthest behind, or null when none is chosen.
+        /// to `newest`: every sink that is behind it, but one that has failed,
+        /// one that must start again first, one a `subscribe` or a `recover`
+        /// has, and one whose next record is at or before `reach`, which are
+        /// not there to hand on. Returns the position of the one furthest
+        /// behind, or null when none is chosen.
         pub fn begin(places: []Place, reach: Seq, newest: Seq) ?Seq {
             var from: ?Seq = null;
             for (places) |*place| {
-                place.taking = !place.held and place.holds == .records and
+                place.taking = !place.held and place.failure == null and place.holds == .records and
                     values.atMost(reach, place.at) and values.below(place.at, newest);
                 if (!place.taking) continue;
-                place.failure = null;
                 from = values.lesser(from orelse place.at, place.at);
             }
             return from;
@@ -223,15 +244,15 @@ pub fn Subscriptions(comptime Record: type) type {
             return sink.applyFn(sink, io, record);
         }
 
-        //-------------------------------------------------------- recovering
+        //------------------------------------------------------- bringing on
 
-        /// Whether a `recover` has any of `sinks`.
+        /// Whether a `subscribe` or a `recover` has any of `sinks`.
         pub fn anyHeld(self: *const Self, sinks: []const *Sink) bool {
             for (sinks) |sink| if (self.registered(sink).held) return true;
             return false;
         }
 
-        /// Whether a `recover` has `sink`; false for one not registered.
+        /// Whether a `subscribe` or a `recover` has `sink`; false for one not registered.
         pub fn isHeld(self: *const Self, sink: *const Sink) bool {
             const place = self.find(sink) orelse return false;
             return place.held;
@@ -296,6 +317,13 @@ pub fn Subscriptions(comptime Record: type) type {
             return again;
         }
 
+        /// Whether the next record of one of `places` is gone, `base` being the
+        /// last that is.
+        pub fn anyDropped(places: []const Place, base: Seq) bool {
+            for (places) |*place| if (place.holds == .records and values.below(place.at, base)) return true;
+            return false;
+        }
+
         /// Give each of `places` that no record can bring on the reason:
         /// `base` is the last record that is gone from the log's front.
         pub fn judge(places: []Place, base: Seq) void {
@@ -309,11 +337,12 @@ pub fn Subscriptions(comptime Record: type) type {
             }
         }
 
-        /// The sinks taken into `places` are the journal's again, where they
-        /// have got to.
+        /// The sinks of `places`, joined or taken, are the journal's to call
+        /// again, from where they have got to.
         pub fn giveBack(self: *Self, places: []const Place) void {
             for (places) |place| {
                 const kept = self.registered(place.sink);
+                aegis.assert.invariant(kept.held, "a sink given back was joined or taken");
                 const cut = kept.cut;
                 kept.* = .{ .sink = place.sink, .at = place.at, .holds = place.holds };
                 if (cut) |newest| kept.lose(newest);
@@ -402,6 +431,7 @@ const Around = struct {
         for (0..records) |_| {
             try around.records.append(testing.allocator, .{ .seq = .fromRaw(around.records.items.len + 1), .history = around.history });
         }
+        around.held.offerAgain();
         around.deliver(around.held.places.items, around.tail_from);
     }
 
@@ -416,10 +446,12 @@ const Around = struct {
         const places = try testing.allocator.alloc(Model.Place, sinks.len);
         defer testing.allocator.free(places);
         around.held.fresh(sinks, .fromRaw(from), places);
+        try around.held.reserve(testing.allocator, places.len);
+        around.held.join(places);
+        errdefer around.held.leave(places);
         around.deliver(places, around.base);
         if (Model.firstFailure(places)) |err| return err;
-        try around.held.reserve(testing.allocator, places.len);
-        around.held.register(places);
+        around.held.giveBack(places);
     }
 
     fn recover(around: *Around, sinks: []const *Model.Sink) !void {
@@ -504,6 +536,50 @@ test "a sink cut below while it starts again starts once more" {
     around.held.giveBack(&places);
     try testing.expect(!around.held.isHeld(&fold.sink));
     try expect.equal(@as(usize, 1), around.held.staleCount(around.newest()));
+}
+
+test "a sink that joins is nobody else's to call, and is told of a cut below where it has got to" {
+    var fold: Kept = .{};
+    defer fold.deinit();
+    var around: Around = .{};
+    defer around.deinit();
+    try around.append(3);
+    var places: [1]Model.Place = undefined;
+    around.held.fresh(&.{&fold.sink}, values.beginning, &places);
+    try around.held.reserve(testing.allocator, places.len);
+    around.held.join(&places);
+    // It is behind, and no append brings it on; nor is it stale for it.
+    try around.append(1);
+    try expect.equal(@as(usize, 0), fold.calls);
+    try expect.equal(@as(usize, 0), around.held.staleCount(around.newest()));
+
+    around.deliver(&places, around.base);
+    try expect.equal(@as(usize, 4), fold.calls);
+    around.cut(2);
+    around.held.giveBack(&places);
+    try expect.equal(@as(usize, 1), around.held.staleCount(around.newest()));
+    try expect.failure(error.HistoryRewritten, around.recover(&.{&fold.sink}));
+
+    // One that leaves is not registered, and may join again.
+    around.held.remove(&fold.sink);
+    around.held.fresh(&.{&fold.sink}, .fromRaw(2), &places);
+    around.held.join(&places);
+    around.held.leave(&places);
+    try expect.equal(@as(usize, 0), around.held.count());
+    try testing.expect(!around.held.isHeld(&fold.sink));
+}
+
+test "a sink that failed takes no more until it is offered records again" {
+    var fold: Kept = .{ .fails = true };
+    defer fold.deinit();
+    var around: Around = .{};
+    defer around.deinit();
+    try around.append(3);
+    var places: [1]Model.Place = undefined;
+    around.held.fresh(&.{&fold.sink}, values.beginning, &places);
+    // Pass after pass, one failed call.
+    for (0..3) |_| around.deliver(&places, around.base);
+    try expect.equal(@as(usize, 1), fold.calls);
 }
 
 test "random failures, appends and recovers leave every fold equal to a replay" {
