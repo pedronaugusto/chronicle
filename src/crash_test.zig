@@ -292,11 +292,28 @@ pub const Operation = struct {
         if (!last.eql(.fromRaw(0))) {
             const e = expected orelse {
                 // The sequence goes on past records a compaction dropped.
-                if (s.kind == .empty and last.eql(.fromRaw(appended))) return;
+                if (s.kind == .empty and last.eql(.fromRaw(appended))) return compactAgain(hooked, gpa, last);
                 return error.RecordsMissing;
             };
             if (!e.eql(try last.successor())) return error.RecordsMissing;
         }
+        if (s.kind == .empty) try compactAgain(hooked, gpa, last);
+    }
+
+    /// Whatever a compaction that keeps nothing left when it was cut short,
+    /// the next one leaves none of it, and the numbers go on.
+    fn compactAgain(io: Io, gpa: std.mem.Allocator, last: Seq) !void {
+        const next = try last.successor();
+        {
+            const journal = try Journal.open(gpa, io, "log", options());
+            defer journal.deinit(io);
+            try journal.compact(io, last);
+            try expect.equal(next, try journal.append(io, .fromRaw(@intCast(next.raw())), event(next.raw())));
+        }
+        const journal = try Journal.open(gpa, io, "log", .{ .access = .read, .verify = .full });
+        defer journal.deinit(io);
+        try expect.equal(next, try journal.oldestSeq(io));
+        try expect.equal(Records.fromRaw(1), try journal.verify(io));
     }
 };
 

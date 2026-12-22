@@ -1423,6 +1423,14 @@ pub fn Journal(comptime Event: type) type {
         /// journal of five records asked to keep nothing leaves an empty log
         /// whose next `append` is six.
         ///
+        /// Once it has returned, the records up to `keep_after_seq` are gone for
+        /// good, a power cut included. After an error or a crash some or all of
+        /// them may still be there, always as one unbroken run up to the newest
+        /// record, and calling `compact` again finishes. Where the cut falls
+        /// inside a segment, the next writer's open or `reconcile` may finish it
+        /// first. One that keeps nothing is finished by no open: a journal that
+        /// is to be empty is compacted again.
+        ///
         /// Owned batches remain valid; subscribed sinks are not called again.
         ///
         /// Safe to call from any task or thread.

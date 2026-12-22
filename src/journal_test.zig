@@ -1190,12 +1190,14 @@ test "a batch taken back by a sync that fails has the records before it written 
     try expect.equal(before, hooked.syncs());
 }
 
-test "a compaction that stops part-way latches the journal, and reconcile finishes it" {
+test "a compaction that stops part-way inside a segment latches the journal, and reconcile finishes it" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();
     const io = fio.io();
-    // Inside a segment, and past the newest record.
-    for ([_]u64{ 6, 12 }) |keep_after| {
+    const keep_after = 6;
+    // The segment before the one the cut falls inside, and that one, which the
+    // rewrite replaces.
+    for ([_]u64{ 1, 5 }) |stops| {
         var ws = try Workspace.init("log");
         defer ws.deinit();
         {
@@ -1203,8 +1205,8 @@ test "a compaction that stops part-way latches the journal, and reconcile finish
             defer journal.deinit(io);
             for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
 
-            const first: []const u8 = &chronicle.segmentName(Seq.fromRaw(1));
-            try fio.setPlan(&.{refuses(.dirDeleteFile, first)});
+            const stuck: []const u8 = &chronicle.segmentName(Seq.fromRaw(stops));
+            try fio.setPlan(&.{refuses(.dirDeleteFile, stuck)});
             try expect.failure(error.AccessDenied, journal.compact(io, Seq.fromRaw(keep_after)));
             try fio.setPlan(&.{});
             try expectLatched(io, &ws, journal);
@@ -1213,13 +1215,70 @@ test "a compaction that stops part-way latches the journal, and reconcile finish
             try expect.equal(Seq.fromRaw(12), try journal.reconcile(io));
             try testing.expect(!(try journal.status(io)).persistence_failed);
             try expect.equal(Seq.fromRaw(keep_after + 1), try journal.oldestSeq(io));
-            try testing.expect(!ws.exists(try ws.segment(1)));
+            try testing.expect(!ws.exists(try ws.segment(1)) and !ws.exists(try ws.segment(5)));
             try expect.equal(Seq.fromRaw(13), try journal.append(io, .fromRaw(13), created(13, "after")));
             try journal.finish(io);
         }
         const reopened = try Journal.open(testing.allocator, io, ws.path, .{ .on_truncated = .fail, .verify = .full });
         defer reopened.deinit(io);
         try expect.equal(Records.fromRaw(13 - keep_after), try reopened.verify(io));
+    }
+}
+
+/// The journal holds the records `first` through `last`, each once and in order.
+fn expectHolds(io: std.Io, journal: *Journal, first: u64, last: u64) !void {
+    try expect.equal(Seq.fromRaw(first), try journal.oldestSeq(io));
+    try expect.equal(Seq.fromRaw(last), try journal.lastSeq(io));
+    try expect.equal(Records.fromRaw(last + 1 - first), try journal.verify(io));
+    const walk = try journal.replay(io, Seq.fromRaw(0));
+    defer walk.deinit(io);
+    for (first..last + 1) |seq| try expect.equal(Seq.fromRaw(seq), ((try walk.next(io)) orelse return error.TestExpectedRecord).seq);
+    try testing.expect((try walk.next(io)) == null);
+}
+
+test "a compaction that keeps nothing and stops part-way leaves the newest records in one run, and the next one finishes it" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var options = small(4, 1024);
+    options.on_truncated = .fail;
+    options.verify = .full;
+    // Each unlink in turn: the segments go oldest first, so what is left when
+    // one cannot go starts with it.
+    for ([_]u64{ 1, 5, 9 }) |stops| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"));
+
+            const stuck: []const u8 = &chronicle.segmentName(Seq.fromRaw(stops));
+            try fio.setPlan(&.{refuses(.dirDeleteFile, stuck)});
+            try expect.failure(error.AccessDenied, journal.compact(io, Seq.fromRaw(12)));
+            try fio.setPlan(&.{});
+            try expectLatched(io, &ws, journal);
+
+            try expect.equal(Seq.fromRaw(12), try journal.reconcile(io));
+            try testing.expect(!(try journal.status(io)).persistence_failed);
+            try expectHolds(io, journal, stops, 12);
+        }
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expectHolds(io, journal, stops, 12);
+            try expect.equal(Seq.fromRaw(13), try journal.append(io, .fromRaw(13), created(13, "between")));
+        }
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expectHolds(io, journal, stops, 13);
+            try journal.compact(io, Seq.fromRaw(12));
+            try expectHolds(io, journal, 13, 13);
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        try expectHolds(io, journal, 13, 13);
     }
 }
 

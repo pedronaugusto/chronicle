@@ -238,9 +238,16 @@ before that leaves nothing for the next open to know it by.
 
 **A compaction leaves no mark.** `compact` that keeps nothing starts its new segment with
 the chain tip of the last record as root, then removes the older segments, oldest first.
-A crash between leaves an ordinary journal with some old segments still in it, which the
-next `compact` removes. The root is that record's checksum, which stays in the header
-after the record is gone, as a kept record's `p` and a stub's `p` and `c` do.
+Stopped between the two, by a crash or an error, it leaves an ordinary journal with some old
+segments still in it: one unbroken run up to the newest record, which every open takes for
+the journal, and which the next `compact` removes. An open cannot finish it, because a root
+that did not link, the mark it once had, is what damage looks like too. A `compact` whose
+cut falls inside a segment does leave a mark, the rewritten segment beside the one it
+replaces, ending in the same record: a writer's open or `reconcile` that finds the two
+removes the older segments. Once `compact` has returned nothing comes back, as each unlink
+is synced before the next and the last before it returns. The root is that record's
+checksum, which stays in the header after the record is gone, as a kept record's `p` and a
+stub's `p` and `c` do.
 
 **An index keeps that record.** The `.idx` header (format 4) holds the first record of the
 newest commit without `u` in its segment, so an open that has to look at an older segment

@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - A journal whose last `compact` kept nothing and was cut short under 0.11 or earlier, and which no version has opened since, is refused with `BrokenChain`: the empty segment it left has a root that links to nothing, as damage does. Open the journal once with 0.11 before upgrading, which finishes that compaction and loses nothing.
+- A `compact` that keeps nothing and is cut short, by a crash or an error, is no longer finished by the next writer's open, as it was in 0.11, nor by `reconcile`: the older segments not yet removed stay, their records with them, as one unbroken run up to the newest. A journal that is to be empty is compacted again after such an open. A `compact` whose cut falls inside a segment is still finished by the next writer's open.
 - A newest segment of 96 bytes or more with no header line in it is `UnsupportedFormat`, all zeros or not, a journal's only segment too: its header was synced before anything followed it. After a power cut a `.never` journal can meet this.
 
 ### Added
@@ -27,7 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An open drops an unfinished commit by one rule, whatever made it: the newest segment is cut at its first hole, a line with a zero byte in it however long, and an `.atomic` batch the cut falls inside goes whole. So a `.group` batch, deferred records and those of `.on_segment` open as the prefix that reached the disk. A hole that a later record says was synced is damage and is refused, as is a changed record anywhere but at the very end, with the files left as they were.
 - A writer's open that is refused leaves every segment as it was, whatever refuses it: a record of a newer schema, a snapshot that does not read, or damage found by `verify = .full`. Those are looked at before what a power cut left is cut.
 - Nothing is removed because two segments do not link: a root that is not the checksum of the last record before it is `BrokenChain`, and the segment is named in a logged warning. An older segment is replaced only by a rewrite that ends in the same record, checksum and all.
-- A `compact` that keeps nothing goes on from the checksum of the last record, and syncs the segment it leaves before it names the new one. Cut short, it leaves a journal with its older segments still in it, each whole, and the next `compact` finishes it.
+- A `compact` that keeps nothing goes on from the checksum of the last record, and syncs the segment it leaves before it names the new one.
 - A new segment whose first line did not reach the disk, a file shorter than that line can be, is a rotation that did not happen: a writer's open drops it and goes on after the last record of the segment before it, a reader's open reads up to there, and `.on_truncated = .fail` answers `TruncatedRecord`.
 - A journal written under `.never` and opened under another policy has every segment no sync covered made durable by the first commit, before that commit returns: an open finds them from what the records say. Records written by 0.11 do not say it, and are taken for durable. `truncateAfter` and `finish` sync them too.
 - A new journal's directory is made durable in the one it is in under every policy, `.never` included.
