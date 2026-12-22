@@ -3219,6 +3219,14 @@ const Started = struct {
 /// Create a segment file, write the line that says what it is, and open the
 /// index beside it. The returned `Active` is positioned after the header.
 fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Started {
+    // What a segment of this name that is gone left behind would describe
+    // this one too, once it is as long.
+    const removed = log.removeIndexes(io, base_seq) catch |err| {
+        try cancelOf(err);
+        std.log.debug("the indexes of an earlier segment {d} stay: {t}", .{ base_seq.raw(), err });
+        return error.WriteFailed;
+    };
+    if (removed) try log.syncDir(io);
     const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, base_seq), .{
         .read = true,
         .truncate = true,
@@ -3233,13 +3241,6 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32) AppendError!Starte
     try writer.interface.flush();
     log.name_unsynced = true;
     log.head_unsynced = true;
-    // What a segment of this name that is gone left beside it would describe
-    // this one too, once it is as long.
-    log.removeIndexes(io, base_seq) catch |err| {
-        try cancelOf(err);
-        std.log.debug("the indexes of an earlier segment {d} stay: {t}", .{ base_seq.raw(), err });
-        return error.WriteFailed;
-    };
     if (log.options.sync != .never) {
         _ = try syncFile(io, log.options.blocking, file, .full);
         log.head_unsynced = false;
@@ -3394,6 +3395,16 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
         // written over, for an open that is refused to be refused again.
         if (synced) try (try log.scanSegment(io, segment.*, .newest, null)).uncut();
     };
+
+    // Written over, an index of other records would be out of sight and still
+    // on the disk, for a power cut to bring back once the segment is as long
+    // as it says. So it goes, durably, and only then is there a new one: an
+    // open that is stopped in between leaves none, and the next does the same.
+    if (kept == null and try log.mayHaveOldIndex(io, segment.*)) {
+        log.releaseIndex(io);
+        _ = try log.removeIndexes(io, segment.base_seq);
+        try syncDirHandle(io, log.options.blocking, log.dir.borrow().*);
+    }
 
     // The index has no durability of its own, so the active segment's is
     // rebuilt here, from the bytes that are actually in the file. It is opened
@@ -3642,21 +3653,35 @@ fn deleteSegmentFiles(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!
 /// Remove everything beside the segment `base_seq` that was derived from it,
 /// for one that is about to hold other records. One that is not there is
 /// removed; one that cannot be is an error, since it could come to describe
-/// records it was not made from. The caller syncs the directory.
-fn removeIndexes(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!void {
-    try log.removeFile(io, &segmentName(index_extension, base_seq));
-    try log.removeFile(io, &segmentName(stream_index_extension, base_seq));
+/// records it was not made from. Whether any was there: the caller syncs the
+/// directory.
+fn removeIndexes(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!bool {
+    var removed = try log.removeFile(io, &segmentName(index_extension, base_seq));
+    if (try log.removeFile(io, &segmentName(stream_index_extension, base_seq))) removed = true;
     for (log.options.field_indexes) |name| {
         const file: field_index.build.FileName = .of(base_seq, name);
-        try log.removeFile(io, file.slice());
+        if (try log.removeFile(io, file.slice())) removed = true;
     }
+    return removed;
 }
 
-fn removeFile(log: *Self, io: Io, name: []const u8) Io.Dir.DeleteFileError!void {
+/// Whether the file was there.
+fn removeFile(log: *Self, io: Io, name: []const u8) Io.Dir.DeleteFileError!bool {
     log.dir.borrow().deleteFile(io, name) catch |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => return false,
         else => |e| return e,
     };
+    return true;
+}
+
+/// Whether the disk may hold an index of `segment` made from other records:
+/// the one there describes more bytes than the segment has, or there is none,
+/// and what was removed may be back after a power cut. One that a process
+/// killed as it appended left is neither.
+fn mayHaveOldIndex(log: *Self, io: Io, segment: Segment) Io.Cancelable!bool {
+    const file = (try log.holdIndex(io, segment.base_seq)) orelse return true;
+    const proof = (try proveIndexFrom(io, file)) orelse return false;
+    return values.below(segment.bytes, proof.segment_bytes);
 }
 
 /// The stream index of segment `base_seq`, a cache: one the segment never
@@ -3748,7 +3773,7 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         // other records: they go first, so that no crash leaves one beside the
         // segment cut. With one that cannot be removed nothing is cut.
         log.releaseIndex(io);
-        try log.removeIndexes(io, holder.base_seq);
+        _ = try log.removeIndexes(io, holder.base_seq);
         try log.syncDir(io);
         const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, holder.base_seq), .{ .truncate = false });
         defer file.close(io);
@@ -3895,7 +3920,7 @@ pub fn redactSegment(
     // segment as long as it was, and a cache of the old records must not
     // outlive them, by a crash or by a removal that failed.
     log.releaseIndex(io);
-    try log.removeIndexes(io, base_seq);
+    _ = try log.removeIndexes(io, base_seq);
     try log.syncDir(io);
     // The segment's length changes with its records.
     log.rearranging = true;

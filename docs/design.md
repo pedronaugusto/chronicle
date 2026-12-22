@@ -264,7 +264,10 @@ An index that outlives its records could come to describe others: `truncateAfter
 bring a segment back to a length it had, a segment can take the name of one that was
 removed, and a stub can be as long as the record it replaces. So every index beside the
 segment, a stream's and a field's too, is removed, durably, before the segment is cut,
-named or replaced, and one that cannot be removed stops the change.
+named or replaced, and one that cannot be removed stops the change. A writer's open that
+finds an `.idx` describing more bytes than its segment has, or finds none, removes and syncs
+in the same way before it creates one: written over, the old one would be out of sight and
+still on the disk, for a power cut to bring back once the segment was as long as it says.
 
 **A removal waits for the newest segment's name.** An open cannot tell whether the name of
 the segment it found was ever synced, and a power cut can keep an unlink and lose a name

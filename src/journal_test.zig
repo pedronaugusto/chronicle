@@ -1410,7 +1410,7 @@ test "a segment is named once nothing an earlier one of its name left is beside 
     hooked.setPlan(&failed);
     try expect.failure(error.InputOutput, journal.append(hooked.io(), .fromRaw(5), created(5, "n")));
     hooked.setPlan(&.{});
-    try testing.expect(ws.exists(try ws.segment(5)));
+    try testing.expect(!ws.exists(try ws.segment(5)));
     try testing.expect(!ws.exists(try ws.index(5)));
 
     try expect.equal(Seq.fromRaw(4), try journal.reconcile(hooked.io()));
@@ -10025,6 +10025,43 @@ test "no record follows a first line that may not be durable, a deferred one eit
     try expect.equal(before, hooked.syncs());
     var marks: [4]u8 = undefined;
     try testing.expectEqualStrings(".u", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+}
+
+test "an index that says more than its segment holds is gone from the disk before there is another" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        for (1..4) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "n"));
+    }
+    // As a process killed when it had begun a segment of the same name.
+    const bytes = try ws.read(try ws.segment(1));
+    try ws.write(try ws.segment(1), bytes[0 .. std.mem.findScalar(u8, bytes, '\n').? + 1]);
+
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, 1, seam.io_error)};
+    // Stopped at the sync, an open has made no other, and the next one, which
+    // finds none, cannot know that the old one's going is durable.
+    for (0..2) |_| {
+        hooked.setPlan(&failed);
+        try expect.failure(error.InputOutput, Journal.open(testing.allocator, hooked.io(), ws.path, .{}));
+        try testing.expect(!ws.exists(try ws.index(1)));
+    }
+    hooked.setPlan(&.{});
+    {
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+        defer journal.deinit(hooked.io());
+        try expect.equal(Seq.fromRaw(1), try journal.append(hooked.io(), .fromRaw(1), created(1, "n")));
+    }
+    // One that a process killed as it appended leaves costs no sync.
+    try ws.write(try ws.index(1), "");
+    const before = hooked.count(.sync_dir);
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+    defer journal.deinit(hooked.io());
+    try expect.equal(before, hooked.count(.sync_dir));
 }
 
 /// Whether the index of the segment `base` says the segment was synced.
