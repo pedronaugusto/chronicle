@@ -1475,6 +1475,117 @@ test "a cursor waits for the records it covers to be durable, and for no others"
     try expect.equal(before + own, hooked.syncs());
 }
 
+test "reconcile writes the records a failed sync may have lost again before it answers for them" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, fio.io(), .{});
+    defer hooked.destroy();
+    const io = hooked.io();
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    var fold: Sequenced = .{};
+    try journal.subscribe(io, fold.sink());
+    _ = try journal.append(io, .fromRaw(1), created(1, "one"));
+
+    const no_sync = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
+    hooked.setPlan(&no_sync);
+    try expect.failure(error.InputOutput, journal.append(io, .fromRaw(2), created(2, "two")));
+    hooked.setPlan(&.{});
+    const bytes = try ws.read(try ws.segment(1));
+
+    // The segment is written, not only read and synced: a write that fails
+    // leaves the journal latched, and nobody told of the record.
+    try fio.setPlan(&.{.{
+        .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1, .path = .{ .suffix = ".log" } } },
+        .fault = .{ .fail = error.InputOutput },
+    }});
+    try expect.failure(error.WriteFailed, journal.reconcile(io));
+    try fio.setPlan(&.{});
+    try testing.expect((try journal.status(io)).persistence_failed);
+    try expect.equal(@as(u64, 1), fold.last);
+    // Nor is it told when the second sync fails.
+    hooked.setPlan(&no_sync);
+    try expect.failure(error.InputOutput, journal.reconcile(io));
+    hooked.setPlan(&.{});
+    try expect.equal(@as(u64, 1), fold.last);
+
+    try expect.equal(Seq.fromRaw(2), try journal.reconcile(io));
+    try expect.equal(@as(u64, 2), fold.last);
+    try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
+    // Durable, and the next record says so.
+    _ = try journal.append(io, .fromRaw(3), created(3, "three"));
+    var marks: [8]u8 = undefined;
+    try testing.expectEqualStrings("...", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
+}
+
+/// A `.never` journal of five records in segments of two, whose cursor asked
+/// for their sync and was refused it.
+fn failedCursor(hooked: *Seam, ws: *Workspace) !*Journal {
+    const io = hooked.io();
+    const journal = try Journal.open(testing.allocator, io, ws.path, small(2, 1024));
+    errdefer journal.deinit(io);
+    for (1..6) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "name"));
+    const reader = try journal.tailer(io, "reports");
+    defer reader.deinit();
+    hooked.setPlan(&.{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) });
+    try expect.failure(error.InputOutput, reader.commit(io, .fromRaw(5)));
+    hooked.setPlan(&.{});
+    return journal;
+}
+
+test "reconcile writes every segment a failed sync may have lost again, the sealed ones too" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, fio.io(), .{});
+    defer hooked.destroy();
+    const io = hooked.io();
+    const journal = try failedCursor(hooked, &ws);
+    defer journal.deinit(io);
+
+    for ([_][]const u8{ "00000000000000000001.log", "00000000000000000003.log", "00000000000000000005.log" }) |name| {
+        try fio.setPlan(&.{.{
+            .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1, .path = .{ .suffix = name } } },
+            .fault = .{ .fail = error.InputOutput },
+        }});
+        try expect.failure(error.WriteFailed, journal.reconcile(io));
+        try testing.expect((try journal.status(io)).persistence_failed);
+    }
+    try fio.setPlan(&.{});
+    try expect.equal(Seq.fromRaw(5), try journal.reconcile(io));
+    const reader = try journal.tailer(io, "reports");
+    defer reader.deinit();
+    try reader.commit(io, .fromRaw(5));
+    try expect.equal(Records.fromRaw(5), try journal.verify(io));
+}
+
+test "reconcile writes over no segment that reads back changed" {
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, testing.io, .{});
+    defer hooked.destroy();
+    const io = hooked.io();
+    const journal = try failedCursor(hooked, &ws);
+    defer journal.deinit(io);
+
+    const path = try ws.segment(1);
+    const whole = try ws.read(path);
+    const changed = try testing.allocator.dupe(u8, whole);
+    defer testing.allocator.free(changed);
+    // The second record's: the first has been checked by then.
+    changed[std.mem.findLast(u8, changed, "name\"}").?] = 'N';
+    try ws.write(path, changed);
+    try expect.failure(error.ChecksumMismatch, journal.reconcile(io));
+    try testing.expect((try journal.status(io)).persistence_failed);
+    try testing.expectEqualStrings(changed, try ws.read(path));
+
+    try ws.write(path, whole);
+    try expect.equal(Seq.fromRaw(5), try journal.reconcile(io));
+}
+
 test "a cursor whose records cannot be synced stays where it was, until reconcile" {
     const io = testing.io;
     var ws = try Workspace.init("log");

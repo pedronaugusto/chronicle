@@ -177,6 +177,14 @@ it may be refused here; `.on_segment` is the cheap policy whose journal always o
 the file are cut off and the cut is synced, or the old lines could come back in the place
 of the records written next.
 
+**After a sync that failed, a second one proves nothing.** An operating system may take the
+pages it could not write for written, and the next sync then answers for bytes the disk
+never had. So `reconcile` reads back every segment not known to be durable, writes the same
+bytes over it and syncs that, before a sink or a waiter is told of a record it found. What
+it reads comes from the same cache, so it checks each record before writing it, and leaves
+alone a segment with one that does not hold. A process that ends after the failure and
+before that leaves nothing for the next open to know it by.
+
 **A compaction leaves no mark.** `compact` that keeps nothing starts its new segment with
 the chain tip of the last record as root, then removes the older segments, oldest first.
 A crash between leaves an ordinary journal with some old segments still in it, which the

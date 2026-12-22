@@ -122,7 +122,9 @@ written over records not yet durable says so, so damage to records that were syn
 told from what a power cut takes, and is always refused.
 Quick verification checks the active segment and older segment headers; full
 verification checks the history. Failed persistence blocks later appends until
-`reconcile` determines whether the attempted write survived. Schema versions newer than
+`reconcile` determines whether the attempted write survived, and after a failed sync writes
+what the disk may have lost again. The next open cannot know of a failed sync: reconcile, or
+stop using the journal, before going on. Schema versions newer than
 the reader are refused; older records require a migration hook or an `unknown` arm.
 
 Many streams share one journal, as an event store's do. `appendTo` and `appendAllTo`
@@ -142,7 +144,8 @@ stream keeps its version. The next `compact` rewrites the segments holding them,
 each record with a stub: its place in the sequence and in its stream, a checksum of its
 own (`sc`), and the original record's `c` unchanged, so the chain and every record after it
 still verify. Until that compaction a global `replay` still shows the records; afterwards
-it steps over the stubs. A segment with stubs is format 2, which chronicle 0.10 and older
+it steps over the stubs. What stays of a removed record is its checksum, in the stub or, once
+`compact` drops the record itself, in the link of what comes after it. A segment with stubs is format 2, which chronicle 0.10 and older
 refuse by its header.
 
 An event declares its field indexes as `pub const chronicle = .{ .indexes = &.{

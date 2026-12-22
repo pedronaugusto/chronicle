@@ -834,6 +834,14 @@ pub fn Journal(comptime Event: type) type {
         /// handed to every subscribed sink and wakes every `waitPast`, as
         /// an append would have. A call that fails leaves the latch, and the
         /// next goes on from where it stopped.
+        ///
+        /// After a sync that failed, the operating system may hold records the
+        /// disk never got and call the next sync clean. This writes the records
+        /// not known to be durable again, each one checked, before it syncs
+        /// them; one that does not read back as written is an error, its
+        /// segment named in a logged warning. A program told that a sync failed
+        /// reconciles or stops using the journal: one that ends first leaves
+        /// nothing for the next open to know it by.
         pub fn reconcile(self: *Self, io: Io) ReconcileError!Seq {
             return State.reconcile(self.inner(), io);
         }

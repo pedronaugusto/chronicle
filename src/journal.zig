@@ -1038,7 +1038,7 @@ pub fn Journal(comptime Event: type) type {
             if (self.config.access == .read) return error.ReadOnly;
             if (!s.write_failed) return s.seq;
 
-            try self.readAgain(s, io);
+            try self.readAgain(s, io, .after_failure);
             // Last: appends go on only once every sink has the records before
             // them.
             s.write_failed = false;
@@ -1908,19 +1908,21 @@ pub fn Journal(comptime Event: type) type {
             defer _ = io.swapCancelProtection(protection);
             // A reader has nothing to append by a view that did not get read.
             errdefer s.write_failed = s.write_failed or (self.config.access == .write and s.log.rearranging);
-            try self.readAgain(s, io);
+            try self.readAgain(s, io, .as_it_is);
         }
 
         /// The journal's view of its files taken again from the disk:
         /// `refresh`, `reconcile` and a reader's `backup`. Whatever part of
         /// it fails, one made again does the rest: a sink is handed each
         /// record once, and a waiter is woken as soon as the newest record
-        /// moves.
-        fn readAgain(self: *Self, s: *State, io: Io) OpenError!void {
+        /// moves. `.after_failure`, the records a sync may have lost are
+        /// made durable before anybody is told of them.
+        fn readAgain(self: *Self, s: *State, io: Io, how: enum { as_it_is, after_failure }) OpenError!void {
             // Before anything can fail: what the book says of the active
             // segment is of the one before, and `fillTail` may not be reached.
             s.streams.stale = true;
             try s.log.reload(io);
+            if (how == .after_failure) try s.log.writeAgain(io);
             s.indexes.reread(self.gpa);
             s.clearTail();
             // A writer's points are the file's already. A reader's are read
@@ -2491,7 +2493,7 @@ pub fn Journal(comptime Event: type) type {
                 // A reader's segment inventory is a snapshot from its last
                 // open or refresh. Backup begins with a current directory
                 // view so rotations completed before this call are included.
-                try self.readAgain(s, io);
+                try self.readAgain(s, io, .as_it_is);
             }
             return s.log.backup(io, dest);
         }

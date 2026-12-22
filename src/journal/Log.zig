@@ -228,6 +228,7 @@ fn syncFile(io: Io, blocking: ?*airlock.Blocking, file: Io.File, level: airlock.
 /// `durable` moves forward here and nowhere else, so it never passes a record
 /// with one before it that no sync has covered. `load` alone sets it.
 fn syncRecords(log: *Self, io: Io, which: enum { sealed, all }, level: airlock.Level) (airlock.SyncPathError || SyncDirError)!void {
+    errdefer log.sync_failed = true;
     const segments = log.segments.items;
     const newest = segments[segments.len - 1];
     // Sealed segments' handles are closed, so each is opened again.
@@ -487,6 +488,9 @@ durable: Seq,
 /// Whether the newest segment's name may be only in memory: made under
 /// `Options.sync = .never`, or found by an open, which cannot tell.
 name_unsynced: bool,
+/// Whether a sync of the records has failed and they have not been written
+/// again since (`writeAgain`).
+sync_failed: bool,
 /// One open handle on a sealed segment's index, kept between seeks. A fold
 /// that seeks repeatedly stays in one segment for as long as it is reading
 /// it, so one handle is the whole of the win and a cache is not needed.
@@ -612,6 +616,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .flushed = null,
         .durable = values.beginning,
         .name_unsynced = true,
+        .sync_failed = false,
         .held_index = null,
         .pending = .empty,
     };
@@ -2861,6 +2866,64 @@ fn syncActive(log: *Self, io: Io) (airlock.SyncPathError || SyncDirError)!void {
     const segment = log.segments.items[log.segments.items.len - 1];
     const level: airlock.Level = if (values.atMost(segment.bytes, active.preallocated)) .data else .full;
     return log.syncRecords(io, .all, level);
+}
+
+/// Write the segments not known to be durable again as they were just read
+/// back, and sync them: what makes their records durable once a sync has
+/// failed. An operating system may take the pages a failed sync could not
+/// write for written, so that the next sync answers for them and the disk
+/// never had them; written again, they are its to write once more.
+///
+/// The bytes come back through that same cache, so each record is checked
+/// before it is written: its number, its checksum and its link to the one
+/// before. A segment with one that does not hold is refused and named in a
+/// warning. The bytes written are the ones there, so a crash part-way leaves
+/// each segment as it was.
+///
+/// Under `Options.sync = .never` only a sync a cursor or a snapshot asked for
+/// can have failed; with none, there is nothing to do.
+pub fn writeAgain(log: *Self, io: Io) Self.OpenError!void {
+    if (log.active == null) return;
+    if (log.options.sync == .never and !log.sync_failed) return;
+    const segments = log.segments.items;
+    for (segments, 0..) |segment, i| {
+        const newest = i + 1 == segments.len;
+        if (!newest and log.isDurable(segment.last_seq)) continue;
+        log.writeSegmentAgain(io, segment, if (i == 0) null else segments[i - 1]) catch |err| {
+            std.log.warn("segment {s} is not written again after a sync that failed: {t}", .{ &segmentName(segment_extension, segment.base_seq), err });
+            return err;
+        };
+    }
+    try log.syncRecords(io, .all, .full);
+    log.sync_failed = false;
+}
+
+fn writeSegmentAgain(log: *Self, io: Io, segment: Segment, before: ?Segment) OpenError!void {
+    const file = try log.dir.borrow().openFile(io, &segmentName(segment_extension, segment.base_seq), .{ .mode = .read_write });
+    defer file.close(io);
+    const first = try log.lineAtFrom(io, file, segment, values.no_bytes);
+    defer log.gpa.free(first.bytes);
+    const head = try segmentHeaderFromLine(segment, first);
+    if (before) |earlier| if (try log.lastChecksum(io, earlier, head.root) != head.root) return error.BrokenChain;
+
+    var writer = file.writer(io, log.write_buf);
+    try writer.interface.writeAll(first.bytes);
+    try writer.interface.writeByte('\n');
+    var chain = head.root;
+    var count = values.no_records;
+    var scan = try log.scanOver(&.{segment}, values.no_bytes, .live, null);
+    defer scan.deinit(io);
+    while (try scan.next(io)) |line| : (count = values.plus(count, .fromRaw(1))) {
+        const record = try provenRecord(line);
+        if (record.seq != values.advance(segment.base_seq, count) catch return error.CorruptRecord) return error.DiscontinuousSeq;
+        const link = (fieldsOf(line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
+        if (link != chain) return error.BrokenChain;
+        chain = record.c;
+        try writer.interface.writeAll(line.readForParse());
+        try writer.interface.writeByte('\n');
+    }
+    if (count != segment.count()) return error.TruncatedRecord;
+    try writer.interface.flush();
 }
 
 /// Seal the active segment and start a new one named after the record that
