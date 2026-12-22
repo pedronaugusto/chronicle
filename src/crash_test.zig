@@ -13,6 +13,7 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const Io = std.Io;
 const chronicle = @import("chronicle.zig");
+const Log = @import("journal/Log.zig");
 const shakedown = @import("shakedown");
 const seam = @import("airlock.testing");
 const Seam = seam.Seam;
@@ -125,6 +126,23 @@ pub const Operation = struct {
     /// Records written under `.never` and not made durable since: after a
     /// power cut the journal may be refused, and no more is asked of it.
     unsynced: bool = false,
+
+    /// What `check` compares a journal with.
+    pub fn promised(s: *const Operation) u64 {
+        return s.acknowledged * 4 + @as(u64, @intFromBool(s.finished)) * 2 + @intFromBool(s.unsynced);
+    }
+
+    /// An index that is refused is made again from its segment, in a file cut
+    /// to nothing first, so what it held is all one. One that is believed is
+    /// like no other: an older one, of records since cut, may come back beside
+    /// any of the segments. A stream index, or a temporary file, is not read
+    /// here at all ("a journal with no streams reads no stream index").
+    pub fn class(_: *const Operation, path: []const u8, bytes: []const u8) !?u64 {
+        const name = std.fs.path.basenamePosix(path);
+        if (std.mem.startsWith(u8, name, Log.temp_prefix) or std.mem.endsWith(u8, name, Log.stream_index_extension)) return 0;
+        if (!std.mem.endsWith(u8, name, Log.index_extension)) return null;
+        return if (try believed(bytes)) null else 0;
+    }
 
     pub fn setUp(s: *Operation, sim: *shakedown.Sim) !void {
         s.h = try Seam.create(sim.allocator(), sim.io(), .{ .trace = .off });
@@ -317,6 +335,25 @@ pub const Operation = struct {
     }
 };
 
+/// Whether an open takes an index file of these bytes for one that was sealed.
+fn believed(bytes: []const u8) !bool {
+    const Read = struct {
+        fn run(io: Io, answer: *bool) !void {
+            const file = try Io.Dir.cwd().openFile(io, "index", .{});
+            defer file.close(io);
+            answer.* = try Log.proveIndexFrom(io, file) != null;
+        }
+    };
+    const sim = try shakedown.Sim.init(testing.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.fs().write("index", bytes);
+    var answer = false;
+    switch (sim.run(Read.run, .{ sim.io(), &answer })) {
+        .finished => return answer,
+        else => return error.IndexNotRead,
+    }
+}
+
 fn everyCrash(kind: Kind) !void {
     try everyCrashIn(kind, .{});
 }
@@ -340,8 +377,126 @@ fn everyCrashIn(kind: Kind, shard: shakedown.EveryCrashOptions.Shard) !void {
         }
         return err;
     };
+    std.debug.print("every crash {t}: {d} states, {d} once refused indexes are one, {d} recovered\n", .{ kind, done.unmerged, done.classed, done.runs - 1 });
     // Every state of every point was tried.
     try expect.equal(@as(u64, 0), done.bounded);
+}
+
+test "an index a crash left torn is refused, and one that is believed is one that was written" {
+    // One segment under `.never`, whose index and records no sync covers.
+    const Small = struct {
+        fn run(io: Io, s: *Operation) !void {
+            var opened = options();
+            opened.sync = .never;
+            const journal = try Journal.open(s.arena.allocator(), s.h.?.io(), "log", opened);
+            defer journal.deinit(s.h.?.io());
+            for (1..3) |seq| _ = try journal.append(s.h.?.io(), .fromRaw(@intCast(seq)), event(seq));
+            _ = io;
+        }
+    };
+    const gpa = testing.allocator;
+    const path = "log/00000000000000000001.idx";
+    // As many bytes more as one entry has are not refused for their number.
+    const entry_len = 24;
+    var written: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = written.keyIterator();
+        while (it.next()) |bytes| gpa.free(bytes.*);
+        written.deinit(gpa);
+    }
+    var torn: usize = 0;
+    var whole: usize = 0;
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var ctx: Operation = .{ .kind = .appends };
+        const stopped = try shakedown.Sim.init(gpa, .{ .fs = .{ .names = names, .sector = 16 }, .watchdog = null, .max_steps = at });
+        defer stopped.deinit();
+        try ctx.setUp(stopped);
+        defer ctx.tearDown();
+        const outcome = stopped.run(Small.run, .{ stopped.io(), &ctx });
+        if (stopped.fs().read(gpa, path)) |bytes| {
+            errdefer gpa.free(bytes);
+            const slot = try written.getOrPut(gpa, bytes);
+            if (slot.found_existing) gpa.free(bytes);
+        } else |err| if (err != error.FileNotFound) return err;
+        if (outcome == .step_limit) continue;
+        try expect.equal(.finished, std.meta.activeTag(outcome));
+        break;
+    }
+    // Any of the last run's writes to the index, each sector of them there or not.
+    var ctx: Operation = .{ .kind = .appends };
+    const sim = try shakedown.Sim.init(gpa, .{ .fs = .{ .names = names, .sector = 16 }, .watchdog = null });
+    defer sim.deinit();
+    try ctx.setUp(sim);
+    defer ctx.tearDown();
+    try expect.equal(.finished, std.meta.activeTag(sim.run(Small.run, .{ sim.io(), &ctx })));
+    const sealed = try sim.fs().read(gpa, path);
+    defer gpa.free(sealed);
+    try testing.expect(try believed(sealed));
+    var versions = written.keyIterator();
+    while (versions.next()) |from| for (0..sealed.len / 16 + 1) |cut| for ([_]bool{ true, false }) |head| {
+        // The older version with the newer's first sectors, or its last.
+        const mixed = try gpa.dupe(u8, sealed);
+        defer gpa.free(mixed);
+        const n = @min(cut * 16, sealed.len);
+        for (mixed, 0..) |*byte, i| if ((i < n) == head) {
+            byte.* = if (i < from.*.len) from.*[i] else 0;
+        };
+        if (try believed(mixed)) {
+            whole += 1;
+            try testing.expect(written.contains(mixed));
+        } else torn += 1;
+        // The newer one written over the older, whose end is still behind it:
+        // the length the newer was cut to first is what the crash lost.
+        const behind = try std.mem.concat(gpa, u8, &.{ sealed, if (n < from.*.len) from.*[n..] else "", sealed[sealed.len - entry_len ..] });
+        defer gpa.free(behind);
+        try testing.expect(!try believed(behind));
+        try testing.expect(!try believed(behind[0 .. sealed.len + entry_len]));
+        // And cut short.
+        if (try believed(sealed[0..n])) try testing.expect(written.contains(sealed[0..n]));
+    };
+    try testing.expect(torn > 0 and whole > 0);
+}
+
+test "a journal with no streams reads no stream index" {
+    const Watched = struct {
+        opened: u32 = 0,
+        made: u32 = 0,
+        const Watch = shakedown.Layer(@This(), .{ .dirOpenFile = open, .dirRename = rename });
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, sub: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const layer = Watch.of(userdata);
+            if (std.mem.endsWith(u8, sub, Log.stream_index_extension)) layer.state.opened += 1;
+            return layer.base.vtable.dirOpenFile(layer.base.userdata, dir, sub, opts);
+        }
+        fn rename(userdata: ?*anyopaque, old: Io.Dir, old_sub: []const u8, new: Io.Dir, new_sub: []const u8) Io.Dir.RenameError!void {
+            const layer = Watch.of(userdata);
+            if (std.mem.endsWith(u8, new_sub, Log.stream_index_extension)) layer.state.made += 1;
+            return layer.base.vtable.dirRename(layer.base.userdata, old, old_sub, new, new_sub);
+        }
+    };
+    const gpa = testing.allocator;
+    // Every kind of run here, then what `recover` and `check` do after it.
+    for (std.enums.values(Kind)) |kind| {
+        const All = struct {
+            fn run(io: Io, s: *Operation, a: std.mem.Allocator) !void {
+                try s.run(io);
+                try s.recover(io, a);
+                try s.check(io, a);
+            }
+        };
+        const sim = try shakedown.Sim.init(gpa, .{ .fs = .{ .names = names }, .watchdog = null });
+        defer sim.deinit();
+        var watch: Watched.Watch = .init(sim.io(), .{});
+        var ctx: Operation = .{ .kind = kind };
+        try ctx.setUp(sim);
+        defer ctx.tearDown();
+        ctx.h.?.destroy();
+        ctx.h = try Seam.create(sim.allocator(), watch.io(), .{ .trace = .off });
+        try expect.equal(.finished, std.meta.activeTag(sim.run(All.run, .{ watch.io(), &ctx, gpa })));
+        try expect.equal(@as(u32, 0), watch.state.opened);
+        // Every run but the shortest fills a segment, whose stream index is written.
+        if (kind != .cursor) try testing.expect(watch.state.made > 0);
+    }
 }
 
 test "every crash: appends one at a time across segments" {

@@ -65,7 +65,7 @@ pub const stream_index_extension = @import("streams.zig").extension;
 /// snapshot or a cursor on its way in. Each is renamed into place once it is
 /// whole; one a crash left behind is never read, and a writer's `open`
 /// removes it once it is old enough that nobody can still be writing it.
-const temp_prefix = ".chronicle-tmp-";
+pub const temp_prefix = ".chronicle-tmp-";
 
 /// Digits in a segment's name. The largest sequence number a record can carry
 /// is `maxInt(i64)`, nineteen digits, and twenty leaves the padding visibly
@@ -1387,7 +1387,7 @@ fn readIndexFrom(io: Io, file: Io.File, segment: Segment) Io.Cancelable!?Indexed
     return proof.indexed;
 }
 
-fn proveIndexFrom(io: Io, file: Io.File) Io.Cancelable!?IndexProof {
+pub fn proveIndexFrom(io: Io, file: Io.File) Io.Cancelable!?IndexProof {
     var raw: [index_header_len]u8 = undefined;
     const read_header = file.readPositionalAll(io, &raw, 0) catch |e| {
         try cancelOf(e);
@@ -1592,7 +1592,10 @@ fn indexedOffset(log: *Self, io: Io, at: usize, seq: Seq, may_write: bool) Io.Ca
 /// Build `<base>.idx` for a sealed segment by scanning it once, which is what
 /// a missing or stale index costs and what it costs only once. The header is
 /// written last, so an interrupted rebuild leaves an index that reads as stale
-/// and is simply rebuilt again.
+/// and is simply rebuilt again. A power cut may keep what is written here and
+/// lose the cut to nothing before it, the end of the old file still behind the
+/// new: the checksum over the entries runs to the end of the file, and refuses
+/// that too.
 fn rebuildIndex(log: *Self, io: Io, segment: Segment) OpenError!void {
     if (log.options.access == .read) return error.ReadOnly;
     log.releaseIndex(io);
@@ -3426,7 +3429,9 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
     // The index has no durability of its own, so the active segment's is
     // rebuilt here, from the bytes that are actually in the file. It is opened
     // readable too: `indexedOffset` reads the live index back through this
-    // handle rather than scanning the segment.
+    // handle rather than scanning the segment. Should a power cut keep what is
+    // written and lose the truncation, the end of the old file behind it fails
+    // the checksum over the entries, which runs to the end of the file.
     const index_file = try log.dir.borrow().createFile(io, &segmentName(index_extension, segment.base_seq), .{ .read = true, .truncate = true });
     defer if (!transferred) index_file.close(io);
     var index_writer = index_file.writer(io, log.index_buf);
@@ -3640,9 +3645,9 @@ fn dropSegment(log: *Self, io: Io, base_seq: Seq) (Io.Dir.DeleteFileError || Syn
 
 /// `dropSegment` for the oldest segment, which leaves the inventory with its
 /// file: whatever fails after the unlink, the segments still held are the
-/// ones the directory has.
+/// ones the directory has. Its callers have made what an earlier call left
+/// unsynced durable (`syncUnlinks`) before the first, and each ends with that.
 fn dropOldest(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirError)!void {
-    try log.syncUnlinks(io);
     try log.deleteSegmentFiles(io, log.segments.items[0].base_seq);
     _ = log.segments.orderedRemove(0);
     try log.syncUnlinks(io);
