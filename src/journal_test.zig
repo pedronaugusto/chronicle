@@ -1022,6 +1022,174 @@ fn expectLatched(io: std.Io, ws: *Workspace, journal: *Journal) !void {
     try expect.failure(error.WriteFailed, journal.finish(io));
 }
 
+/// Two records of which, with `preallocate_bytes` at 1000, both fit in the space
+/// reserved and a third does not.
+const reserving: Journal.Options = .{ .preallocate_bytes = Bytes.fromRaw(1000) };
+const fills: [300]u8 = @splat('n');
+
+/// Append a batch whose third record finds the disk full as space is reserved
+/// for it, the two before it still in the write buffer.
+fn appendPartOfABatch(io: Io, fio: *shakedown.FaultIo, journal: *Journal) !void {
+    _ = try journal.append(io, .fromRaw(1), created(1, "before"));
+    const segment: []const u8 = &chronicle.segmentName(Seq.fromRaw(1));
+    try fio.setPlan(&.{.{
+        .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1, .path = .{ .suffix = segment } } },
+        .fault = .{ .fail = error.NoSpaceLeft },
+    }});
+    var batch: [3]Journal.Entry = undefined;
+    for (&batch, 2..) |*entry, id| entry.* = .{ .at = .fromRaw(@intCast(id)), .event = created(@intCast(id), &fills) };
+    try expect.failure(error.NoSpaceLeft, journal.appendAll(io, &batch, .atomic));
+    try testing.expect((try journal.status(io)).persistence_failed);
+    // The two that fit are in the buffer, and counted.
+    try expect.equal(Seq.fromRaw(3), quiescent(journal).log.lastSeq());
+    try fio.setPlan(&.{});
+}
+
+test "a journal closed after part of an atomic batch was staged opens with none of it" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    for ([_]chronicle.Sync{ .always, .on_segment }) |sync| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        var options = reserving;
+        options.sync = sync;
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try appendPartOfABatch(io, fio, journal);
+        }
+        try testing.expect(!try sealedSynced(&ws, 1));
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+            try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(2), created(2, "after")));
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+    }
+}
+
+test "a close whose flush fails syncs nothing" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const hooked = try Seam.create(testing.allocator, fio.io(), .{});
+    defer hooked.destroy();
+    const io = hooked.io();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, reserving);
+    var open = true;
+    defer if (open) journal.deinit(io);
+    try appendPartOfABatch(io, fio, journal);
+
+    // The disk is full still, for the two records in the buffer.
+    try fio.setPlan(&.{writes_fail});
+    const before = hooked.syncs();
+    open = false;
+    journal.deinit(io);
+    try expect.equal(before, hooked.syncs());
+    try fio.setPlan(&.{});
+
+    const again = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer again.deinit(io);
+    try expect.equal(Seq.fromRaw(1), try again.lastSeq(io));
+}
+
+test "a refused batch that any one write fails is not there after a close" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    // Longer than the write buffer, so its bytes are in the file when the
+    // entry after it is refused, and are zeroed back into the reserve.
+    const cap = 256;
+    const sized: [cap / 2]u8 = @splat('s');
+    const long: [cap]u8 = @splat('n');
+    const batch = [_]Journal.Entry{
+        .{ .at = .fromRaw(2), .event = created(2, &sized) },
+        .{ .at = .fromRaw(3), .event = created(3, &long) },
+    };
+    const options: Journal.Options = .{
+        .max_record_bytes = Bytes.fromRaw(cap),
+        .write_buffer_size = Bytes.fromRaw(8),
+        .preallocate_bytes = Bytes.fromRaw(1 << 14),
+    };
+    var zeros_failed = false;
+    var n: u32 = 1;
+    while (true) : (n += 1) {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        var latched = false;
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            _ = try journal.append(io, .fromRaw(1), created(1, "before"));
+            const segment: []const u8 = &chronicle.segmentName(Seq.fromRaw(1));
+            try fio.setPlan(&.{.{
+                .at = .{ .nth = .{ .call = .fileWritePositional, .n = n, .path = .{ .suffix = segment } } },
+                .fault = .{ .fail = error.InputOutput },
+            }});
+            const outcome: anyerror = if (journal.appendAll(io, &batch, .atomic)) |_| return error.TestExpectedError else |err| err;
+            latched = (try journal.status(io)).persistence_failed;
+            // Refused for its length, and latched by what taking it back met.
+            if (outcome == error.RecordTooLarge and latched) zeros_failed = true;
+            try fio.setPlan(&.{});
+        }
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+            try expect.equal(Seq.fromRaw(2), try journal.append(io, .fromRaw(2), created(2, "after")));
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .verify = .full });
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+        // Past the last write there is.
+        if (!latched) break;
+    }
+    try testing.expect(zeros_failed);
+}
+
+test "a batch taken back by a sync that fails has the records before it written again" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, io, .{});
+    defer hooked.destroy();
+    const cap = 256;
+    const sized: [cap / 2]u8 = @splat('s');
+    const long: [cap]u8 = @splat('n');
+    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{
+        .max_record_bytes = Bytes.fromRaw(cap),
+        .write_buffer_size = Bytes.fromRaw(8),
+    });
+    var open = true;
+    defer if (open) journal.deinit(hooked.io());
+    _ = try journal.append(hooked.io(), .fromRaw(1), created(1, "synced"));
+    // Only in memory, as the sync that takes the batch back finds it.
+    _ = try journal.appendDeferred(hooked.io(), .fromRaw(2), created(2, "deferred"));
+
+    const refused = [_]Journal.Entry{
+        .{ .at = .fromRaw(3), .event = created(3, &sized) },
+        .{ .at = .fromRaw(4), .event = created(4, &long) },
+    };
+    // The first entry of a batch is not synced behind: record 1 proved its
+    // segment, so the only sync there is is the one that takes it back.
+    hooked.setPlan(&.{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) });
+    try expect.failure(error.RecordTooLarge, journal.appendAll(hooked.io(), &refused, .group));
+    hooked.setPlan(&.{});
+    try testing.expect((try journal.status(hooked.io())).persistence_failed);
+    try testing.expect(quiescent(journal).log.sync_failed);
+
+    // Another sync could come back clean over the record that one lost.
+    const before = hooked.syncs();
+    open = false;
+    journal.deinit(hooked.io());
+    try expect.equal(before, hooked.syncs());
+}
+
 test "a compaction that stops part-way latches the journal, and reconcile finishes it" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();

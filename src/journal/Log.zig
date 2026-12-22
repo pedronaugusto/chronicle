@@ -521,6 +521,10 @@ vouched: bool,
 /// Whether a sync of the records has failed and they have not been written
 /// again since (`writeAgain`).
 sync_failed: bool,
+/// Whether a change to the log stopped part-way, whatever stopped it: a failed
+/// persistence operation. The journal latches it and refuses writes until its
+/// `reconcile`; here it keeps a close from sealing an index over what it left.
+write_failed: bool,
 /// One open handle on a sealed segment's index, kept between seeks. A fold
 /// that seeks repeatedly stays in one segment for as long as it is reading
 /// it, so one handle is the whole of the win and a cache is not needed.
@@ -653,6 +657,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .name_unsynced = true,
         .vouched = false,
         .sync_failed = false,
+        .write_failed = false,
         .held_index = null,
         .pending = .empty,
     };
@@ -4300,9 +4305,12 @@ pub fn deinit(log: *Self, io: Io) void {
             std.log.debug("optional index maintenance: {t}", .{err});
         };
         // Leave the active index stamped with the length it describes, so that
-        // the next open can take it rather than rebuild it.
+        // the next open can take it rather than rebuild it. After a change that
+        // stopped part-way there is none to leave: the file may hold part of a
+        // batch, or zeros where the records counted were, and the next open has
+        // to read it to know.
         const segment = log.segments.items[log.segments.items.len - 1];
-        if (segment.bytes != values.no_bytes) sealIndex(io, active.index_file.borrow().*, .{
+        if (!log.write_failed and segment.bytes != values.no_bytes) sealIndex(io, active.index_file.borrow().*, .{
             .segment_bytes = segment.bytes,
             .base_seq = segment.base_seq,
             .records = segment.count(),

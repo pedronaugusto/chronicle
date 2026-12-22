@@ -200,8 +200,6 @@ pub fn Journal(comptime Event: type) type {
 
         /// What the lock guards.
         const State = struct {
-            /// A failed persistence operation refuses writes until reconciliation.
-            write_failed: bool,
             /// The segments, the indexes, the lock and the directory.
             log: Log,
             /// The newest records, oldest first. A record and the arena owning
@@ -258,7 +256,7 @@ pub fn Journal(comptime Event: type) type {
                     // may reach the disk as records it never acknowledged, so it
                     // must not append after them until `reconcile` has read
                     // what is there.
-                    s.write_failed = true;
+                    s.log.write_failed = true;
                 };
             }
 
@@ -729,7 +727,6 @@ pub fn Journal(comptime Event: type) type {
                     .delivered = values.beginning,
                     .streams = .init(gpa, options.stream_heads),
                     .indexes = .init(gpa, options),
-                    .write_failed = false,
                 }),
                 .changed = .initLimit(std.math.maxInt(usize)),
             };
@@ -807,8 +804,8 @@ pub fn Journal(comptime Event: type) type {
             if (self.config.access == .read) return;
             // A sync made again could come back clean over records that one
             // before it lost: `reconcile` first.
-            if (s.write_failed) return error.WriteFailed;
-            errdefer s.write_failed = true;
+            if (s.log.write_failed) return error.WriteFailed;
+            errdefer s.log.write_failed = true;
             try s.log.finish(io);
         }
 
@@ -884,7 +881,7 @@ pub fn Journal(comptime Event: type) type {
             // is not a journal that has failed, and it must not be latched as
             // one.
             if (self.config.access == .read) return error.ReadOnly;
-            if (s.write_failed) return error.PersistenceFailed;
+            if (s.log.write_failed) return error.PersistenceFailed;
             if (!streamed) try s.expect(expected);
             const place: ?StreamAt = if (streamed) .{ .id = in.stream.bytes, .version = (try self.placeAppend(s, io, in, 1)).last } else null;
             const next = try values.successor(s.seq);
@@ -901,7 +898,7 @@ pub fn Journal(comptime Event: type) type {
             var held = false;
             defer if (!held) built.release();
             const admitted = admitted: {
-                errdefer s.write_failed = true;
+                errdefer s.log.write_failed = true;
                 break :admitted try s.log.admit(io, built.bytes.len, unsynced, durability == .now);
             };
             if (admitted.unsynced != unsynced) {
@@ -916,7 +913,7 @@ pub fn Journal(comptime Event: type) type {
             if (self.keepsRecords(s)) try s.tail.entries.ensureUnusedCapacity(self.gpa, 1);
 
             {
-                errdefer s.write_failed = true;
+                errdefer s.log.write_failed = true;
                 switch (durability) {
                     .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation),
                     .deferred => {
@@ -958,7 +955,7 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
-            if (s.write_failed) return error.PersistenceFailed;
+            if (s.log.write_failed) return error.PersistenceFailed;
             if (!streamed) try s.expect(expected);
             const run: Run = if (streamed) try self.placeAppend(s, io, in, entries.len) else .{ .head = no_version, .last = no_version };
             if (entries.len == 0) return if (streamed) .{ .seq = s.seq, .version = run.last } else s.seq;
@@ -1012,7 +1009,7 @@ pub fn Journal(comptime Event: type) type {
                 const admitted: Log.Admitted = if (batch != null and i != 0) .{ .rotation = .stay, .unsynced = unsynced } else admitted: {
                     errdefer {
                         item.release();
-                        s.write_failed = true;
+                        s.log.write_failed = true;
                     }
                     break :admitted try s.log.admit(io, item.bytes.len, unsynced, i == 0);
                 };
@@ -1026,7 +1023,7 @@ pub fn Journal(comptime Event: type) type {
                 if (i == 0) unsynced_before = admitted.unsynced;
                 link = item.checksum;
                 {
-                    errdefer s.write_failed = true;
+                    errdefer s.log.write_failed = true;
                     const proof: ?Seq = if (admitted.unsynced) null else if (batch) |b| b.first else numbered;
                     s.log.stageLine(io, item.bytes, item.at, item.checksum, proof, admitted.rotation) catch |err| {
                         item.release();
@@ -1041,7 +1038,7 @@ pub fn Journal(comptime Event: type) type {
             }
 
             {
-                errdefer s.write_failed = true;
+                errdefer s.log.write_failed = true;
                 try s.log.commit(io);
             }
             published = true;
@@ -1068,12 +1065,12 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
-            if (!s.write_failed) return s.seq;
+            if (!s.log.write_failed) return s.seq;
 
             try self.readAgain(s, io, .after_failure);
             // Last: appends go on only once every sink has the records before
             // them.
-            s.write_failed = false;
+            s.log.write_failed = false;
             return s.seq;
         }
 
@@ -1939,7 +1936,7 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             // A reader has nothing to append by a view that did not get read.
-            errdefer s.write_failed = s.write_failed or (self.config.access == .write and s.log.rearranging);
+            errdefer s.log.write_failed = s.log.write_failed or (self.config.access == .write and s.log.rearranging);
             try self.readAgain(s, io, .as_it_is);
         }
 
@@ -2008,7 +2005,7 @@ pub fn Journal(comptime Event: type) type {
             defer guard.deinit(io);
             const s = guard.value();
             return .{
-                .persistence_failed = s.write_failed,
+                .persistence_failed = s.log.write_failed,
                 .dropped_bytes = s.log.dropped_bytes,
                 .flushed = s.log.flushed,
             };
@@ -2414,12 +2411,12 @@ pub fn Journal(comptime Event: type) type {
             // The newest record may be one a stopped change has already removed.
             if (s.log.rearranging) return error.Poisoned;
             if (s.log.isDurable(seq)) return;
-            if (s.write_failed) return error.Poisoned;
+            if (s.log.write_failed) return error.Poisoned;
             // A sync, once begun, runs to its end: a cancel is no failure of
             // the disk's.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
-            errdefer s.write_failed = true;
+            errdefer s.log.write_failed = true;
             try s.log.syncThrough(io, seq);
         }
 
@@ -2456,9 +2453,9 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
-            if (s.write_failed) return error.PersistenceFailed;
+            if (s.log.write_failed) return error.PersistenceFailed;
             if (values.below(seq, s.seq)) try self.retireSnapshotAfter(s, io, seq);
-            errdefer s.write_failed = s.log.rearranging;
+            errdefer s.log.write_failed = s.log.rearranging;
             try s.log.truncateAfter(io, seq);
             s.indexes.reread(self.gpa);
             s.clearTail();
@@ -2502,10 +2499,10 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
-            if (s.write_failed) return error.PersistenceFailed;
+            if (s.log.write_failed) return error.PersistenceFailed;
             try self.raiseFloors(s, io, keep_after_seq, .every_record);
             errdefer {
-                s.write_failed = s.log.rearranging;
+                s.log.write_failed = s.log.rearranging;
                 s.dropTailBefore(values.following(s.log.baseSeq()));
             }
             try s.log.compact(io, keep_after_seq);
@@ -2863,7 +2860,7 @@ pub fn Journal(comptime Event: type) type {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
-            if (s.write_failed) return error.PersistenceFailed;
+            if (s.log.write_failed) return error.PersistenceFailed;
             const now = s.streams.truncation(stream.bytes);
             if (!(now.compare(before) == .lt)) return;
             // The head stays where it is: truncating removes records, not the
