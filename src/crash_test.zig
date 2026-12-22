@@ -469,8 +469,7 @@ const Lost = struct {
         const reader = try journal.tailer(io, "reader");
         defer reader.deinit();
 
-        const faults = &lost.sim.fs().model.options.faults;
-        faults.lost_write_per_million = 1_000_000;
+        lost.sim.fs().setFaults(.{ .lost_write_per_million = 1_000_000 });
         // Longer than a sector, so that what is lost is a hole.
         const name = comptime &@as([1500]u8, @splat('n'));
         _ = try journal.appendDeferred(io, .fromRaw(1), .{ .created = .{ .id = 1, .name = name } });
@@ -481,7 +480,7 @@ const Lost = struct {
             .cursor => @as(anyerror!void, reader.commit(io, .fromRaw(1))),
         });
         h.setPlan(&.{});
-        faults.lost_write_per_million = 0;
+        lost.sim.fs().setFaults(.{});
 
         // As a program does that is told to reconcile, and asks again.
         const last = try journal.reconcile(io);
