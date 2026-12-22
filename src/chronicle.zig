@@ -197,8 +197,8 @@ pub const Position = implementation.Position;
 ///
 /// The returned type owns a directory, the newest segment's files, an advisory
 /// lock, a bounded tail of records in memory and one mutex. Create it with
-/// `open` or `openWithSnapshot` and release it with `deinit`, after `finish`
-/// where the shutdown write must be known to have happened.
+/// `open` and release it with `deinit`, after `finish` where the shutdown
+/// write must be known to have happened.
 ///
 /// Construction returns a pointer to the owner, which holds its state at one
 /// address; keep and pass that pointer, never a copy of what it points at,
@@ -310,9 +310,10 @@ pub fn Journal(comptime Event: type) type {
         /// into your state and then replay only the records after `seq`, which
         /// is what `subscribeFrom` and `copySince` take.
         ///
-        /// `state` is the caller's, from the allocator `openWithSnapshot` was
+        /// `state` is the caller's, from the allocator `loadSnapshot` was
         /// given; release it with `Snapshot.deinit` when the fold has been
-        /// restored from it.
+        /// restored from it. It holds nothing of the journal, and may outlive
+        /// it.
         pub const Snapshot = State.Snapshot;
 
         /// What reading a record back can go wrong with.
@@ -355,8 +356,8 @@ pub fn Journal(comptime Event: type) type {
         /// and the errors of opening, reading and seeking a file.
         pub const ReadError = State.ReadError;
 
-        /// `ReadError`, plus what opening a directory and taking its lock can
-        /// go wrong with.
+        /// Errors from `refresh`: `ReadError`, plus what opening a directory
+        /// and taking its lock can go wrong with.
         ///
         /// * `Locked` — another process holds this journal's write lock. It is
         ///   the answer a second writer gets, instead of two writers
@@ -365,13 +366,24 @@ pub fn Journal(comptime Event: type) type {
         ///   had to be written.
         /// * `IndexIntervalTooLarge` — `Options.index_interval_bytes` cannot
         ///   be represented by the index format's 32-bit interval field.
+        pub const RefreshError = State.RefreshError;
+
+        /// Errors from `open`: `RefreshError`, and those of a snapshot that
+        /// cannot be read, which `Options.check_snapshot = false` leaves for
+        /// `loadSnapshot` to report.
+        ///
+        /// * `CorruptSnapshot` — the snapshot file is not the object
+        ///   `snapshot` writes.
+        /// * `SnapshotTooLarge` — it is longer than
+        ///   `Options.max_snapshot_bytes`.
+        /// * `UnsupportedFormat` — it was written in a document format this
+        ///   version does not read, or a segment was in a framing it does not.
         pub const OpenError = State.OpenError;
 
-        /// `OpenError`, plus `CorruptSnapshot` for a snapshot file that is not
-        /// the object `snapshot` writes, and `SnapshotTooLarge` for one
-        /// longer than `Options.max_snapshot_bytes`. A missing snapshot file
-        /// is not an error; it yields `Opened.snapshot == null`.
-        pub const OpenWithSnapshotError = State.OpenWithSnapshotError;
+        /// Errors from `loadSnapshot`: those of a snapshot that cannot be
+        /// read, as `OpenError` names them. A missing snapshot file is not an
+        /// error; it yields null.
+        pub const LoadSnapshotError = State.LoadSnapshotError;
 
         /// Errors from `append` and `appendAll`. Except where a write or a sync
         /// failed, nothing was written.
@@ -469,7 +481,7 @@ pub fn Journal(comptime Event: type) type {
         pub const ReplayAtError = State.ReplayAtError;
 
         /// Errors from `seqAtOrAfter`, which may have to rebuild an index
-        /// before it can answer and so can fail at everything `open` can.
+        /// before it can answer and so can fail at everything `refresh` can.
         pub const SeekError = State.SeekError;
 
         /// What `buildIndexes` did: the segment whose index files it wrote, and
@@ -521,7 +533,7 @@ pub fn Journal(comptime Event: type) type {
         pub const TailerError = State.TailerError;
 
         /// Errors from `compact`. It re-reads the journal it has just written,
-        /// so every `OpenError` is possible.
+        /// so every `RefreshError` is possible.
         pub const CompactError = State.CompactError;
 
         /// Errors from `dropSegmentsBefore`. `WriteFailed` when the files were
@@ -584,11 +596,6 @@ pub fn Journal(comptime Event: type) type {
             }
         };
 
-        /// The journal and the caller-owned snapshot beside it, if any.
-        pub const Opened = struct {
-            journal: *Self,
-            snapshot: ?Snapshot,
-        };
         /// Open the journal directory at `path`, creating it if it is not
         /// there, and read back the newest records.
         ///
@@ -611,6 +618,13 @@ pub fn Journal(comptime Event: type) type {
         /// than that is checked when something reads it. Memory is the tail
         /// plus the largest record, not the log.
         ///
+        /// The snapshot beside the log is read and checked before anything is
+        /// repaired. One that cannot be read refuses the open, no segment and
+        /// no document changed: after a `compact` it is the only copy of the
+        /// start of the history. `Options.check_snapshot = false` opens the
+        /// journal for its records all the same. `loadSnapshot` hands the
+        /// snapshot out.
+        ///
         /// `path` may be relative to the current directory or absolute. Release
         /// with `deinit`.
         pub fn open(gpa: Allocator, io: Io, path: []const u8, options: Options) OpenError!*Self {
@@ -620,18 +634,18 @@ pub fn Journal(comptime Event: type) type {
             return self;
         }
 
-        /// `open`, plus the snapshot written beside the journal by a previous
-        /// `snapshot` call, if there is one.
+        /// The snapshot written beside the journal by the last `snapshot`
+        /// call, or null when there is none, or when it is of a record past
+        /// the newest the journal holds.
         ///
-        /// A caller that restores `Opened.snapshot.?.state` into its fold then
-        /// needs only the records after `Opened.snapshot.?.seq`; hand that
-        /// number to `subscribeFrom`. The snapshot is the caller's to release with
-        /// `Snapshot.deinit`.
-        pub fn openWithSnapshot(gpa: Allocator, io: Io, path: []const u8, options: Options) OpenWithSnapshotError!Opened {
-            const self = try gpa.create(Self);
-            errdefer gpa.destroy(self);
-            const found = try self.state.openWithSnapshot(gpa, io, path, options);
-            return .{ .journal = self, .snapshot = found };
+        /// A caller that restores its `state` into a fold then needs only the
+        /// records after its `seq`. The snapshot is the caller's, from `gpa`;
+        /// release it with `Snapshot.deinit`.
+        ///
+        /// The file is read at each call, under the journal's lock.
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn loadSnapshot(self: *Self, gpa: Allocator, io: Io) LoadSnapshotError!?Snapshot {
+            return State.loadSnapshot(self.inner(), gpa, io);
         }
 
         /// Make everything appended so far durable, and report it: flush the
@@ -791,7 +805,7 @@ pub fn Journal(comptime Event: type) type {
         /// keeps its version.
         ///
         /// Safe to call from any task or thread.
-        pub fn streamVersion(self: *Self, io: Io, stream: Stream) OpenError!StreamVersion {
+        pub fn streamVersion(self: *Self, io: Io, stream: Stream) RefreshError!StreamVersion {
             return State.streamVersion(self.inner(), io, stream);
         }
 
@@ -1171,7 +1185,7 @@ pub fn Journal(comptime Event: type) type {
         /// that failed, the next hands on whatever the sinks have not had.
         ///
         /// Safe to call from any task or thread.
-        pub fn refresh(self: *Self, io: Io) OpenError!void {
+        pub fn refresh(self: *Self, io: Io) RefreshError!void {
             return State.refresh(self.inner(), io);
         }
 
@@ -1343,8 +1357,9 @@ pub fn Journal(comptime Event: type) type {
         /// name drawn at random, made durable, and then renamed over the
         /// destination, so a reader never sees a half-written snapshot. The
         /// records it covers are made durable first, whatever `Options.sync`
-        /// asks of appends. A snapshot is only ever an
-        /// optimisation: deleting it costs replay time and nothing else.
+        /// asks of appends. Once a `compact` or a `dropSegmentsBefore` has
+        /// removed those records, the snapshot is the only copy of what they
+        /// added up to.
         ///
         /// Safe to call from any task or thread.
         pub fn snapshot(self: *Self, io: Io, state_bytes: []const u8) SnapshotError!void {
@@ -1389,7 +1404,7 @@ pub fn Journal(comptime Event: type) type {
         /// leaves the sequence at `seq`. Below that it is `error.SeqTooOld`.
         ///
         /// A snapshot taken after `seq` describes records this cuts, so it is
-        /// removed first; `openWithSnapshot` then finds none, and the fold
+        /// removed first; `loadSnapshot` then finds none, and the fold
         /// replays from the start of the log.
         ///
         /// Owned batches remain valid; subscribed sinks are not called again.

@@ -90,13 +90,12 @@ pub fn main() !void {
         _ = try ledger.append(io, now, .{ .deposited = .{ .id = 1, .cents = 700 } }, .{});
     }
 
-    const opened = try Ledger.openWithSnapshot(gpa, io, path, .{ .schema_version = 1 });
-    const reopened = opened.journal;
+    const reopened = try Ledger.open(gpa, io, path, .{ .schema_version = 1 });
     defer reopened.deinit(io);
 
     var restored: Balances = .{};
     var from: chronicle.Seq = chronicle.beginning;
-    if (opened.snapshot) |snapshot| {
+    if (try reopened.loadSnapshot(gpa, io)) |snapshot| {
         defer snapshot.deinit();
         restored = std.mem.bytesToValue(Balances, snapshot.state[0..@sizeOf(Balances)]);
         from = snapshot.seq;

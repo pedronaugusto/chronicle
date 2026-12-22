@@ -462,7 +462,7 @@ fn tailers(io: Io, gpa: std.mem.Allocator, scratch: []const u8) !void {
     try check("tailer", "replayed", replayed);
 }
 
-/// `snapshot` of 1 MiB of state, then `openWithSnapshot`.
+/// `snapshot` of 1 MiB of state, then `open` and `loadSnapshot`.
 fn snapshots(io: Io, gpa: std.mem.Allocator, scratch: []const u8) !void {
     {
         const journal = try J.open(gpa, io, scratch, .{ .sync = .never });
@@ -480,9 +480,9 @@ fn snapshots(io: Io, gpa: std.mem.Allocator, scratch: []const u8) !void {
     var seq: chronicle.Records = .fromRaw(0);
     const started = now(io);
     for (0..rounds) |_| {
-        const opened = try J.openWithSnapshot(gpa, io, scratch, .{ .sync = .never });
-        defer opened.journal.deinit(io);
-        const taken = opened.snapshot orelse return error.NoSnapshot;
+        const journal = try J.open(gpa, io, scratch, .{ .sync = .never });
+        defer journal.deinit(io);
+        const taken = (try journal.loadSnapshot(gpa, io)) orelse return error.NoSnapshot;
         seq = try seq.add(try place(taken.seq));
         taken.deinit();
     }

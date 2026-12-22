@@ -504,6 +504,13 @@ pub fn Journal(comptime Event: type) type {
             /// and not the package's; a larger one is
             /// `error.SnapshotTooLarge`.
             max_snapshot_bytes: Bytes = .fromRaw(64 * 1024 * 1024),
+            /// Read and check the snapshot before the open repairs anything.
+            /// One that cannot be read refuses the open, and every segment
+            /// and document stays as it was: after a compaction the snapshot
+            /// is the only copy of the start. False opens the journal for its
+            /// records whatever the snapshot holds: `loadSnapshot` reports
+            /// the error, and `snapshot` replaces the file.
+            check_snapshot: bool = true,
             /// Size of the journal's write buffer. One `append` of a record
             /// larger than this costs an extra write syscall, nothing more.
             write_buffer_size: Bytes = .fromRaw(64 * 1024),
@@ -533,8 +540,8 @@ pub fn Journal(comptime Event: type) type {
         pub const Snapshot = struct {
             seq: Seq,
             state: []const u8,
-            /// Private: the allocator `openWithSnapshot` was given, which
-            /// owns `state`.
+            /// Private: the allocator `loadSnapshot` was given, which owns
+            /// `state`.
             gpa: Allocator,
 
             /// Free `state`.
@@ -546,9 +553,11 @@ pub fn Journal(comptime Event: type) type {
         pub const ReadError = Allocator.Error || MigrateError || Log.ScanError ||
             error{ ChecksumMismatch, CorruptRecord, TruncatedRecord, DiscontinuousSeq, BrokenChain, BrokenBatch, NewerSchema, OlderSchema };
 
-        pub const OpenError = ReadError || Log.OpenError;
+        pub const RefreshError = ReadError || Log.OpenError;
 
-        pub const OpenWithSnapshotError = OpenError || error{ CorruptSnapshot, SnapshotTooLarge };
+        pub const OpenError = RefreshError || error{ CorruptSnapshot, SnapshotTooLarge };
+
+        pub const LoadSnapshotError = RefreshError || error{ CorruptSnapshot, SnapshotTooLarge };
 
         pub const AppendError = Allocator.Error || Log.StageError || ReadError || error{
             PersistenceFailed,
@@ -636,7 +645,7 @@ pub fn Journal(comptime Event: type) type {
             atomic,
         };
 
-        pub const ReconcileError = OpenError;
+        pub const ReconcileError = RefreshError;
 
         pub const ReplayError = ReadError;
 
@@ -644,7 +653,7 @@ pub fn Journal(comptime Event: type) type {
 
         pub const ReplayAtError = ReplayError || error{StalePosition};
 
-        pub const SeekError = OpenError;
+        pub const SeekError = RefreshError;
 
         pub const SubscribeError = ReplayError || Io.Cancelable || error{HistoryDropped};
 
@@ -655,11 +664,11 @@ pub fn Journal(comptime Event: type) type {
         pub const TailerError = Allocator.Error || Io.Cancelable ||
             Log.WriteFileError || error{ InvalidName, CorruptCursor, UnsupportedFormat };
 
-        pub const CompactError = OpenError || Log.CompactError || Log.WriteFileError || error{PersistenceFailed};
+        pub const CompactError = RefreshError || Log.CompactError || Log.WriteFileError || error{PersistenceFailed};
 
         pub const DropError = Log.CompactError || ReadError || Log.WriteFileError;
 
-        pub const BackupError = OpenError || Log.BackupError;
+        pub const BackupError = RefreshError || Log.BackupError;
 
         pub const TruncateError = CompactError || Log.TruncateError;
 
@@ -751,13 +760,18 @@ pub fn Journal(comptime Event: type) type {
         pub fn open(self: *Self, gpa: Allocator, io: Io, path: []const u8, options: Options) OpenError!void {
             try self.openUnsettled(gpa, io, path, options);
             errdefer self.abandon(io);
+            // Before the repairs, so that a snapshot that cannot be read
+            // refuses the journal with its files as they were found.
+            if (options.check_snapshot) {
+                if (try self.loadSnapshot(gpa, io)) |found| found.deinit();
+            }
             try self.settle(io);
         }
 
         /// `open` up to the repairs the log found (`Log.settle`): a caller
         /// that may still refuse the journal settles once it has accepted it,
         /// and `abandon` leaves the files as they were found.
-        fn openUnsettled(self: *Self, gpa: Allocator, io: Io, path: []const u8, options: Options) OpenError!void {
+        fn openUnsettled(self: *Self, gpa: Allocator, io: Io, path: []const u8, options: Options) RefreshError!void {
             self.* = .{
                 .gpa = gpa,
                 .config = options,
@@ -813,27 +827,13 @@ pub fn Journal(comptime Event: type) type {
             if (options.verify == .full) _ = try self.verify(io);
         }
 
-        /// `open`, and the snapshot the journal holds.
-        pub fn openWithSnapshot(
-            self: *Self,
-            gpa: Allocator,
-            io: Io,
-            path: []const u8,
-            options: Options,
-        ) OpenWithSnapshotError!?Snapshot {
-            try self.openUnsettled(gpa, io, path, options);
-            errdefer self.abandon(io);
-            const found = snapshot_read: {
-                var guard = try self.state.acquire(io);
-                defer guard.deinit(io);
-                const s = guard.value();
-                break :snapshot_read try self.readSnapshot(s, io);
-            };
-            try self.settle(io);
-            return found;
+        pub fn loadSnapshot(self: *Self, gpa: Allocator, io: Io) LoadSnapshotError!?Snapshot {
+            var guard = try self.state.acquire(io);
+            defer guard.deinit(io);
+            return self.readSnapshot(guard.value(), gpa, io);
         }
 
-        fn settle(self: *Self, io: Io) OpenError!void {
+        fn settle(self: *Self, io: Io) RefreshError!void {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             try guard.value().log.settle(io);
@@ -1940,7 +1940,7 @@ pub fn Journal(comptime Event: type) type {
             return s.log.seqAtOrBefore(io, at);
         }
 
-        pub fn refresh(self: *Self, io: Io) OpenError!void {
+        pub fn refresh(self: *Self, io: Io) RefreshError!void {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
@@ -1961,7 +1961,7 @@ pub fn Journal(comptime Event: type) type {
         /// record once, and a waiter is woken as soon as the newest record
         /// moves. `.after_failure`, the records a sync may have lost are
         /// made durable before anybody is told of them.
-        fn readAgain(self: *Self, s: *State, io: Io, how: enum { as_it_is, after_failure }) OpenError!void {
+        fn readAgain(self: *Self, s: *State, io: Io, how: enum { as_it_is, after_failure }) RefreshError!void {
             // Before anything can fail: what the book says of the active
             // segment is of the one before, and `fillTail` may not be reached.
             s.streams.stale = true;
@@ -2473,8 +2473,8 @@ pub fn Journal(comptime Event: type) type {
         /// such a snapshot would later look current over a history it never
         /// saw. Gone first: a crash before the cut leaves a log with no
         /// snapshot, which replays from the start, never a stale one. A
-        /// snapshot that cannot be read is left for `openWithSnapshot` to
-        /// report.
+        /// snapshot that cannot be read is left for `open` and `loadSnapshot`
+        /// to report.
         fn retireSnapshotAfter(self: *Self, s: *State, io: Io, seq: Seq) TruncateError!void {
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena.deinit();
@@ -2749,7 +2749,7 @@ pub fn Journal(comptime Event: type) type {
 
         /// Read the newest records back into the tail, and check that they say
         /// what the segment names say.
-        fn fillTail(self: *Self, s: *State, io: Io) OpenError!void {
+        fn fillTail(self: *Self, s: *State, io: Io) RefreshError!void {
             const newest = s.log.lastSeq();
             if (newest != s.seq) {
                 s.seq = newest;
@@ -2799,9 +2799,9 @@ pub fn Journal(comptime Event: type) type {
         // Streams.
         //====================================================================
 
-        pub const StreamReadError = OpenError || error{StreamCompacted};
+        pub const StreamReadError = RefreshError || error{StreamCompacted};
 
-        pub const TruncateStreamError = OpenError || Log.WriteFileError || error{ ReadOnly, PersistenceFailed, StreamCompacted };
+        pub const TruncateStreamError = RefreshError || Log.WriteFileError || error{ ReadOnly, PersistenceFailed, StreamCompacted };
 
         /// The name of the file that keeps each truncated stream's point, in
         /// the journal's directory.
@@ -2810,7 +2810,7 @@ pub fn Journal(comptime Event: type) type {
         /// The version of `stream`'s newest record, or `no_version` for a
         /// stream with none. A stream truncated past all its records stands
         /// at the version before its truncation point.
-        pub fn streamVersion(self: *Self, io: Io, stream: Stream) OpenError!StreamVersion {
+        pub fn streamVersion(self: *Self, io: Io, stream: Stream) RefreshError!StreamVersion {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             return self.streamHead(guard.value(), io, stream.bytes);
@@ -2911,7 +2911,7 @@ pub fn Journal(comptime Event: type) type {
 
             /// The line at `place`, or null when it is not that of the record
             /// the place names.
-            fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) OpenError!?HeldLine {
+            fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) RefreshError!?HeldLine {
                 const gpa = walk.journal.gpa;
                 const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
                 // Part of a line, or a damaged one, has no header: which of
@@ -2928,7 +2928,7 @@ pub fn Journal(comptime Event: type) type {
             /// The places left to read, looked up again in the segments as
             /// they are: a record that is gone leaves the read, and one
             /// appended since it began does not join it.
-            fn findAgain(walk: *StreamRead, s: *State, io: Io) OpenError!void {
+            fn findAgain(walk: *StreamRead, s: *State, io: Io) RefreshError!void {
                 const self = walk.journal;
                 const left = walk.places.items[walk.next_place..];
                 var found: std.ArrayList(Place) = .empty;
@@ -2989,7 +2989,7 @@ pub fn Journal(comptime Event: type) type {
         /// Where the records of stream `id` from version `start` on are,
         /// oldest first, added to `places`. A segment whose records are all
         /// before `from` is not looked in.
-        fn placesOf(self: *Self, s: *State, io: Io, id: []const u8, start: StreamVersion, from: Seq, places: *std.ArrayList(StreamRead.Place)) OpenError!void {
+        fn placesOf(self: *Self, s: *State, io: Io, id: []const u8, start: StreamVersion, from: Seq, places: *std.ArrayList(StreamRead.Place)) RefreshError!void {
             try self.freshStreams(s, io);
             const segments = s.log.segments.items;
             if (segments.len == 0) return;
@@ -3348,7 +3348,7 @@ pub fn Journal(comptime Event: type) type {
         /// before the cut is made: a stream whose records are all gone keeps
         /// its version, and a read below what is left is
         /// `error.StreamCompacted` rather than a gap.
-        fn raiseFloors(self: *Self, s: *State, io: Io, cut: Seq, which: Cut) (OpenError || Log.WriteFileError)!void {
+        fn raiseFloors(self: *Self, s: *State, io: Io, cut: Seq, which: Cut) (RefreshError || Log.WriteFileError)!void {
             if (self.config.access == .read) return;
             try self.freshStreams(s, io);
             var ids: std.heap.ArenaAllocator = .init(self.gpa);
@@ -3406,7 +3406,7 @@ pub fn Journal(comptime Event: type) type {
         /// event leaves the files, the record's place in the sequence and
         /// in its stream stays, and so does every checksum after it. The
         /// active segment is sealed first when it holds one.
-        fn redactTruncated(self: *Self, s: *State, io: Io) (OpenError || Log.CompactError)!void {
+        fn redactTruncated(self: *Self, s: *State, io: Io) (RefreshError || Log.CompactError)!void {
             if (s.streams.truncations.count() == 0) return;
             try self.freshStreams(s, io);
             var active_holds = false;
@@ -3435,7 +3435,7 @@ pub fn Journal(comptime Event: type) type {
 
         /// Whether `segment`'s stream index has a record below its stream's
         /// truncation point that is not a stub already.
-        fn holdsTruncated(self: *Self, s: *State, io: Io, segment: Log.Segment) OpenError!bool {
+        fn holdsTruncated(self: *Self, s: *State, io: Io, segment: Log.Segment) RefreshError!bool {
             const index = try self.streamIndex(s, io, segment) orelse return false;
             defer index.deinit(self.gpa);
             var points = s.streams.truncations.iterator();
@@ -3469,7 +3469,7 @@ pub fn Journal(comptime Event: type) type {
 
         /// Each truncated stream's point, from the file that keeps them. The
         /// book's are replaced once the file has been read whole.
-        fn loadTruncations(self: *Self, s: *State, io: Io) OpenError!void {
+        fn loadTruncations(self: *Self, s: *State, io: Io) RefreshError!void {
             var points: streams.Truncations = .empty;
             defer streams.freeTruncations(self.gpa, &points);
             // As long as the streams truncated are many: the journal's own
@@ -3646,8 +3646,10 @@ pub fn Journal(comptime Event: type) type {
             }
         }
 
-        fn readSnapshot(self: *Self, s: *State, io: Io) OpenWithSnapshotError!?Snapshot {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        /// The snapshot beside the log, checked whole, its state owned
+        /// through `gpa`; null when there is none for the records held.
+        fn readSnapshot(self: *const Self, s: *State, gpa: Allocator, io: Io) LoadSnapshotError!?Snapshot {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
 
             const Document = struct { seq: u64, state: []const u8 };
@@ -3672,10 +3674,10 @@ pub fn Journal(comptime Event: type) type {
             if (values.below(s.seq, through)) return null;
             const decoder = std.base64.standard.Decoder;
             const size = decoder.calcSizeForSlice(document.state) catch return error.CorruptSnapshot;
-            const state = try self.gpa.alloc(u8, size);
-            errdefer self.gpa.free(state);
+            const state = try gpa.alloc(u8, size);
+            errdefer gpa.free(state);
             decoder.decode(state, document.state) catch return error.CorruptSnapshot;
-            return .{ .seq = through, .state = state, .gpa = self.gpa };
+            return .{ .seq = through, .state = state, .gpa = gpa };
         }
     };
 }

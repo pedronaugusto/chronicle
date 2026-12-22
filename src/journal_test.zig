@@ -4528,11 +4528,10 @@ test "a snapshot plus the records after it folds to the whole log" {
         for (11..16) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
     }
 
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(4, 1024));
-    const reopened = opened.journal;
+    const reopened = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer reopened.deinit(io);
 
-    const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
+    const snapshot = (try reopened.loadSnapshot(testing.allocator, io)) orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
     try expect.equal(Seq.fromRaw(10), snapshot.seq);
     var restored: Registry = std.mem.bytesToValue(Registry, snapshot.state[0..@sizeOf(Registry)]);
@@ -4584,11 +4583,10 @@ test "a snapshot newer than a truncated log is not restored" {
         try journal.truncateAfter(io, Seq.fromRaw(5));
     }
 
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(3, 1024));
-    const reopened = opened.journal;
+    const reopened = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer reopened.deinit(io);
     try expect.equal(Seq.fromRaw(5), try reopened.lastSeq(io));
-    try testing.expect(opened.snapshot == null);
+    try testing.expect((try reopened.loadSnapshot(testing.allocator, io)) == null);
 }
 
 test "a snapshot past a truncation is not restored over the history that replaced it" {
@@ -4606,11 +4604,10 @@ test "a snapshot past a truncation is not restored over the history that replace
         for (6..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "new"), .{});
     }
 
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(3, 1024));
-    const reopened = opened.journal;
+    const reopened = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer reopened.deinit(io);
     try expect.equal(Seq.fromRaw(10), try reopened.lastSeq(io));
-    try testing.expect(opened.snapshot == null);
+    try testing.expect((try reopened.loadSnapshot(testing.allocator, io)) == null);
 }
 
 test "a truncation that keeps a snapshot's records keeps the snapshot" {
@@ -4627,10 +4624,9 @@ test "a truncation that keeps a snapshot's records keeps the snapshot" {
         try journal.truncateAfter(io, Seq.fromRaw(5));
     }
 
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(3, 1024));
-    const reopened = opened.journal;
+    const reopened = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
     defer reopened.deinit(io);
-    const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
+    const snapshot = (try reopened.loadSnapshot(testing.allocator, io)) orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
     try expect.equal(Seq.fromRaw(5), snapshot.seq);
 }
@@ -4649,10 +4645,9 @@ test "snapshot refuses a document larger than its read limit" {
         try expect.failure(error.SnapshotTooLarge, journal.snapshot(io, &@as([64]u8, @splat('x'))));
     }
 
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, options);
-    const reopened = opened.journal;
+    const reopened = try Journal.open(testing.allocator, io, ws.path, options);
     defer reopened.deinit(io);
-    const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
+    const snapshot = (try reopened.loadSnapshot(testing.allocator, io)) orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
     try testing.expectEqualStrings("ok", snapshot.state);
 }
@@ -5078,10 +5073,9 @@ test "a temporary file a crash left behind is ignored" {
         try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
     }
 
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, ws.path, small(4, 1024));
-    const reopened = opened.journal;
+    const reopened = try Journal.open(testing.allocator, io, ws.path, small(4, 1024));
     defer reopened.deinit(io);
-    try testing.expect(opened.snapshot == null);
+    try testing.expect((try reopened.loadSnapshot(testing.allocator, io)) == null);
     try expect.equal(Seq.fromRaw(5), try reopened.lastSeq(io));
 }
 
@@ -5178,10 +5172,9 @@ test "a backup is a whole journal, snapshot and indexes and all" {
 
     // The copy opens, holds the same records byte for byte, and carries the
     // snapshot that was beside them.
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, copy_path, small(4, 1024));
-    const copy = opened.journal;
+    const copy = try Journal.open(testing.allocator, io, copy_path, small(4, 1024));
     defer copy.deinit(io);
-    const snapshot = opened.snapshot orelse return error.TestExpectedSnapshot;
+    const snapshot = (try copy.loadSnapshot(testing.allocator, io)) orelse return error.TestExpectedSnapshot;
     defer snapshot.deinit();
     try expect.equal(Seq.fromRaw(11), snapshot.seq);
 
@@ -5435,13 +5428,12 @@ test "a reader backup refreshes rotations and never copies an ahead snapshot" {
     try writer.snapshot(io, "state through ten");
 
     try expect.equal(Seq.fromRaw(10), try reader.backup(io, copy_path));
-    const opened = try Journal.openWithSnapshot(testing.allocator, io, copy_path, small(4, 1024));
-    const copied = opened.journal;
+    const copied = try Journal.open(testing.allocator, io, copy_path, small(4, 1024));
     defer copied.deinit(io);
     try expect.equal(Seq.fromRaw(10), try copied.lastSeq(io));
     // A reader cannot freeze a concurrent snapshot and segment view together,
     // so it leaves the optional snapshot out rather than copy one ahead.
-    try testing.expect(opened.snapshot == null);
+    try testing.expect((try copied.loadSnapshot(testing.allocator, io)) == null);
 }
 
 //========================================================================
@@ -5991,10 +5983,10 @@ test "the two documents beside the log say which shape they are in" {
     );
     try expect.failure(
         error.UnsupportedFormat,
-        Journal.openWithSnapshot(testing.allocator, io, ws.path, .{}),
+        Journal.open(testing.allocator, io, ws.path, .{ .sync = .never }),
     );
 
-    const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never });
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{ .sync = .never, .check_snapshot = false });
     defer journal.deinit(io);
     try ws.write(try ws.sub("reports.cursor"),
         \\{"fmt":2,"seq":1}
@@ -7270,7 +7262,7 @@ const snapshot_examples = [_][]const u8{
     "[1,2,3]",
 };
 
-test "openWithSnapshot over an arbitrary snapshot file" {
+test "an open over an arbitrary snapshot file" {
     for (snapshot_examples) |bytes| try checkSnapshot(testing.io, bytes);
     try shakedown.check(testing.allocator, {}, fuzzSnapshot, .{ .cases = 48 });
 }
@@ -7286,18 +7278,17 @@ fn checkSnapshot(io: std.Io, bytes: []const u8) anyerror!void {
     try ws.write(try ws.segment(1), a_header ++ a_record);
     try ws.write(try ws.sub(chronicle.snapshot_name), bytes);
 
-    // A snapshot is an optimisation. A bad one must be an error the caller can
-    // name -- never a journal that opens with a wrong starting point.
-    const opened = Journal.openWithSnapshot(testing.allocator, io, ws.path, .{}) catch |err| {
+    // A bad snapshot must be an error the caller can name -- never a journal
+    // that opens with a wrong starting point.
+    const journal = Journal.open(testing.allocator, io, ws.path, .{}) catch |err| {
         try expect.equal(error.CorruptSnapshot, err);
         return;
     };
-    const journal = opened.journal;
     defer journal.deinit(io);
     const copied_tail_37 = try journal.copySince(testing.allocator, io, Seq.fromRaw(0));
     defer copied_tail_37.deinit();
     try expect.equal(@as(usize, 1), copied_tail_37.records().len);
-    if (opened.snapshot) |snapshot| {
+    if (try journal.loadSnapshot(testing.allocator, io)) |snapshot| {
         defer snapshot.deinit();
         // Whatever sequence number the file claimed, a cursor is clamped to
         // what the journal holds rather than indexing past it.
@@ -8745,7 +8736,7 @@ test "an oversized stored snapshot is reported by its read bound" {
         _ = try journal.append(io, .fromRaw(1), created(1, "one"), .{});
         try journal.snapshot(io, &@as([100]u8, @splat('s')));
     }
-    try expect.failure(error.SnapshotTooLarge, Journal.openWithSnapshot(testing.allocator, io, ws.path, .{ .max_snapshot_bytes = Bytes.fromRaw(64) }));
+    try expect.failure(error.SnapshotTooLarge, Journal.open(testing.allocator, io, ws.path, .{ .max_snapshot_bytes = Bytes.fromRaw(64) }));
 }
 
 test "the shared document bound leaves an oversized cursor a corrupt cursor" {
@@ -8930,7 +8921,6 @@ fn ownsOnlyItsState(comptime Owner: type) bool {
 test "managed journal exposes no writable state or live value storage" {
     try testing.expect(ownsOnlyItsState(Journal));
     try testing.expect(@typeInfo(@typeInfo(@TypeOf(Journal.open)).@"fn".return_type.?).error_union.payload == *Journal);
-    try testing.expect(@FieldType(Journal.Opened, "journal") == *Journal);
 }
 
 test "managed replay exposes no writable state or live value storage" {
@@ -9031,10 +9021,9 @@ test "managed owners release every construction allocation" {
     }
     const Construct = struct {
         fn run(gpa: std.mem.Allocator, inner: Io, path: []const u8) !void {
-            const opened = try Journal.openWithSnapshot(gpa, inner, path, .{ .access = .read, .verify = .full });
-            const journal = opened.journal;
+            const journal = try Journal.open(gpa, inner, path, .{ .access = .read, .verify = .full });
             defer journal.deinit(inner);
-            if (opened.snapshot) |snapshot| snapshot.deinit();
+            if (try journal.loadSnapshot(gpa, inner)) |snapshot| snapshot.deinit();
             const tail = try journal.tailer(inner, "reports");
             defer tail.deinit();
             try testing.expectEqualStrings("reports", tail.name());
@@ -9625,8 +9614,8 @@ test "an open refused after it found what a power cut left cuts nothing, and an 
                 const snapshot = try std.mem.concat(testing.allocator, u8, &.{ ws.name, "/snapshot" });
                 defer testing.allocator.free(snapshot);
                 try ws.write(snapshot, "not a snapshot");
-                if (Journal.openWithSnapshot(testing.allocator, io, ws.path, options)) |opened| {
-                    opened.journal.deinit(io);
+                if (Journal.open(testing.allocator, io, ws.path, options)) |opened| {
+                    opened.deinit(io);
                     return error.TestExpectedError;
                 } else |_| {}
                 try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(5)));
