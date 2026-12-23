@@ -529,7 +529,7 @@ pub fn Journal(comptime Event: type) type {
             /// journal holds.
             stream_heads: u32 = 4096,
             /// What the active segment's field indexes may hold in memory:
-            /// each record's entry (16 bytes in an exact index, 24 in an
+            /// each record's entry (20 bytes in an exact index, 24 in an
             /// ordered one) and each distinct key's bytes. Null sizes it so a
             /// full segment's fit: as many records as `max_segment_bytes`
             /// holds at the shortest a record can be, each with an entry in

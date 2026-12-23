@@ -425,12 +425,14 @@ nothing; a refused reservation makes the next record start a segment
 (`Log.requestRotation`), counted as an early seal. A cleared index keeps its
 storage, charged, for the next segment. The default limit is what a full segment
 really allocates (`build.fullSegment`): `max_segment_bytes` over 32 bytes records,
-and per record of an exact index half again its entry (16), span (8) and key, 2.5
+and per record of an exact index half again its entry (20), span (12) and key, 2.5
 table slots of 5 bytes, and the larger of the entry and the key for a growth's
 old storage; of an ordered one half again its entry (24) and the entry again;
 plus 4 KiB an index. For a default 8 MiB segment of distinct keys that is
-20.06 MB with `u64` keys (measured peak 15.84 MB), 179.8 MB with 255-byte keys
-(140.6 MB) and 15.7 MB for an ordered index (12.4 MB). The indexes are stale, and
+24.25 MB with `u64` keys, 183.0 MB with 255-byte keys and 15.7 MB for an ordered index
+(measured peak 12.4 MB). An exact index's records of one key are linked, each to the one
+before it, so a lookup looks at its own key's alone, from the newest back to where it is to
+start; an ordered index's lookup looks at every record of the segment. The indexes are stale, and
 their segment seals without index files, when they may not hold all its records:
 it held records when the journal opened, a batch was taken back, the log was read
 again, compacted, rewritten or cut (`truncateAfter`), or the active segment is one a

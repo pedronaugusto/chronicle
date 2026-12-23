@@ -4,7 +4,8 @@
 //!
 //! The active segment's index lives in memory: each distinct key once, whole,
 //! in a key table found by the key's hash and compared byte for byte, and per
-//! record its key's number, seq, offset and extra column. Two keys that share
+//! record its key's number, seq, offset and the record of that key before it,
+//! so that a lookup looks at its own key's records alone. Two keys that share
 //! a hash are two entries of the table, so every record is filed under its
 //! own key and the seal reads nothing back. It allocates through a budget
 //! (`Budget`, `Options.index_memory`) that charges every byte its lists and
@@ -117,16 +118,21 @@ pub const BudgetError = error{IndexMemory};
 /// A key too long for an index: refused before its record is written.
 pub const KeyError = error{KeyTooLong};
 
-/// One record of a pending exact index, 16 bytes: its key's number in the key
-/// table, its seq as a count past the segment's first, and its offset.
-const ExactPosted = extern struct { key: u32, seq: u32, offset: u64 };
+/// One record of a pending exact index, 20 bytes: its key's number in the key
+/// table, its seq as a count past the segment's first, its offset, and where
+/// the record of its key before it is, or `none`.
+const ExactPosted = extern struct { key: u32, seq: u32, offset: u64 align(4), before: u32 };
+
+/// Where no record is.
+const none = std.math.maxInt(u32);
 
 /// One record of a pending ordered index, 24 bytes: its key, its offset, and
 /// its seq as a count past the segment's first.
 const OrderedPosted = extern struct { key: u64, offset: u64, seq: u32, pad: u32 = 0 };
 
-/// Where a distinct key's bytes lie in the table's heap.
-const KeySpan = struct { at: u32, len: u32 };
+/// Where a distinct key's bytes lie in the table's heap, and where its newest
+/// record is, or `none`.
+const KeySpan = struct { at: u32, len: u32, newest: u32 = none };
 
 /// What one index of a full segment really allocates, at most: as many
 /// records as `max_segment_bytes` holds at the shortest a record can be, in
@@ -136,7 +142,7 @@ const KeySpan = struct { at: u32, len: u32 };
 /// key table is a power of two of slots (a byte of metadata and a `u32`)
 /// at most 80% full, so up to 2.5 slots a key, and while it grows its old
 /// slots beside its new. Hence, per record, an exact index: half again its
-/// entry (16), its key's span (8) and its key, 2.5 slots (12.5), and the
+/// entry (20), its key's span (12) and its key, 2.5 slots (12.5), and the
 /// largest old storage held in a growth; an ordered one: half again its
 /// entry (24), and the entry again. And a page for the lists' and table's
 /// first storage. A product past 64 bits is no limit.
@@ -160,7 +166,7 @@ const table_slot_bytes = 1 + @sizeOf(u32);
 pub const first_storage: Bytes = .fromRaw(4096);
 
 comptime {
-    if (@sizeOf(ExactPosted) != 16 or @sizeOf(OrderedPosted) != 24 or @sizeOf(KeySpan) != 8) @compileError("chronicle: a pending record's sizes are what `fullSegment` counts");
+    if (@sizeOf(ExactPosted) != 20 or @sizeOf(OrderedPosted) != 24 or @sizeOf(KeySpan) != 12) @compileError("chronicle: a pending record's sizes are what `fullSegment` counts");
 }
 
 /// One index's entries for one segment, keys interned by `keyHash`, which is the
@@ -244,6 +250,7 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
         pub fn addExact(p: *Self, budget: *Budget, key: []const u8, seq: Seq, offset: Bytes) (Allocator.Error || BudgetError || KeyError)!void {
             if (key.len > format.max_key_bytes) return error.KeyTooLong;
             const counted = try p.past(seq);
+            if (p.exact.items.len >= none) return error.IndexMemory;
             const found = p.table.getKeyAdapted(key, ByBytes{ .pending = p });
             try p.reserveExact(budget, 1, if (found == null) key.len else 0);
             const number: u32 = found orelse number: {
@@ -253,7 +260,10 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
                 p.table.putAssumeCapacityContext(n, {}, .{ .pending = p });
                 break :number n;
             };
-            p.exact.appendAssumeCapacity(.{ .key = number, .seq = counted, .offset = offset.raw() });
+            const span = &p.spans.items[number];
+            const at: u32 = @intCast(p.exact.items.len);
+            p.exact.appendAssumeCapacity(.{ .key = number, .seq = counted, .offset = offset.raw(), .before = span.newest });
+            span.newest = at;
         }
 
         /// `seq` as a count past the segment's first: a segment of more than
@@ -272,21 +282,36 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
         }
 
         /// The records `asked` asks for, past `after` and at most `through`,
-        /// oldest first, into `out`.
+        /// oldest first, into `out`. An exact key's are followed from its
+        /// newest back to `after`, records being added in the order of their
+        /// seqs, and those of other keys not looked at; an ordered index's are
+        /// all looked at.
         pub fn postings(p: *const Self, gpa: Allocator, asked: *const read.Asked, after: Seq, through: Seq, out: *std.ArrayList(format.Posting)) Allocator.Error!void {
             out.clearRetainingCapacity();
             switch (asked.*) {
                 .none => {},
                 .exact => {
                     const number = p.table.getKeyAdapted(asked.keyBytes(), ByBytes{ .pending = p }) orelse return;
-                    for (p.exact.items) |posted| if (posted.key == number) try p.posting(gpa, posted.seq, posted.offset, after, through, out);
+                    var at = p.spans.items[number].newest;
+                    while (at != none) {
+                        const posted = p.exact.items[at];
+                        if (p.seqOf(posted.seq).compare(after) != .gt) break;
+                        try p.posting(gpa, posted.seq, posted.offset, after, through, out);
+                        at = posted.before;
+                    }
+                    std.mem.reverse(format.Posting, out.items);
                 },
                 .ordered => for (p.ordered.items) |posted| if (asked.holdsWord(posted.key)) try p.posting(gpa, posted.seq, posted.offset, after, through, out),
             }
         }
 
+        /// The seq of a record noted as `counted` past the segment's first.
+        fn seqOf(p: *const Self, counted: u32) Seq {
+            return p.base.advance(.fromRaw(counted)) catch aegis.assert.never("a record noted past the segment's first is a seq it was");
+        }
+
         fn posting(p: *const Self, gpa: Allocator, counted: u32, offset: u64, after: Seq, through: Seq, out: *std.ArrayList(format.Posting)) Allocator.Error!void {
-            const seq = p.base.advance(.fromRaw(counted)) catch aegis.assert.never("a record noted past the segment's first is a seq it was");
+            const seq = p.seqOf(counted);
             if (seq.compare(after) != .gt or seq.compare(through) == .gt) return;
             try out.append(gpa, .{ .seq = seq, .offset = .fromRaw(offset), .extra = 0 });
         }
@@ -294,15 +319,6 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
         /// How many records it holds.
         pub fn len(p: *const Self) usize {
             return p.exact.items.len + p.ordered.items.len;
-        }
-
-        /// The records past the first `kept` taken back: a batch staged and
-        /// taken back. Keys they interned stay for the segment's later
-        /// records, and the memory stays, charged.
-        pub fn rollback(p: *Self, kept: usize) void {
-            inline for (.{ &p.exact, &p.ordered }) |list| {
-                if (kept < list.items.len) list.shrinkRetainingCapacity(kept);
-            }
         }
 
         /// Every key and record dropped, to start the segment whose first
@@ -336,10 +352,10 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
             defer gpa.free(entries);
             switch (of.kind) {
                 .exact => for (entries, p.exact.items) |*e, posted| {
-                    e.* = .exact(p.keyBytes(posted.key), p.base.advance(.fromRaw(posted.seq)) catch aegis.assert.never("a record noted past the segment's first is a seq it was"), .fromRaw(posted.offset), 0);
+                    e.* = .exact(p.keyBytes(posted.key), p.seqOf(posted.seq), .fromRaw(posted.offset), 0);
                 },
                 .ordered => for (entries, p.ordered.items) |*e, posted| {
-                    e.* = .ordered(posted.key, p.base.advance(.fromRaw(posted.seq)) catch aegis.assert.never("a record noted past the segment's first is a seq it was"), .fromRaw(posted.offset));
+                    e.* = .ordered(posted.key, p.seqOf(posted.seq), .fromRaw(posted.offset));
                 },
             }
             return format.encode(gpa, of, entries, out);
@@ -419,6 +435,41 @@ test "room made before a record is noted leaves the noting nothing to allocate" 
     try p.addExact(&budget, "de", .fromRaw(2), .fromRaw(10));
     try p.addExact(&budget, "abc", .fromRaw(3), .fromRaw(20));
     try expect.equal(0, p.newKeyBytes("abc"));
+}
+
+test "a lookup by an exact key looks at that key's records alone, oldest first, however many the segment holds" {
+    const gpa = testing.allocator;
+    var budget: Budget = .init(gpa, values.furthest);
+    var p: Pending = .{};
+    defer p.deinit(&budget);
+    var out: std.ArrayList(format.Posting) = .empty;
+    defer out.deinit(gpa);
+    const asked: read.Asked = .exactKey("rare");
+    // Twice, the second segment in the storage of the first.
+    for ([_]u64{ 1, 5001 }) |base| {
+        p.clear(.fromRaw(base));
+        const rare = [_]u64{ base + 7, base + 2000, base + 4990 };
+        for (base..base + 5000) |seq| {
+            const key = if (std.mem.findScalar(u64, &rare, seq) != null) "rare" else "often";
+            try p.addExact(&budget, key, .fromRaw(seq), .fromRaw((seq - base) * 40));
+        }
+        // Every other record is made to say it is of the key asked for: one
+        // that were looked at would be among those found.
+        const number = p.exact.items[7].key;
+        for (p.exact.items) |*posted| posted.key = number;
+        try p.postings(gpa, &asked, .fromRaw(0), .fromRaw(base + 5000), &out);
+        try expect.equal(rare.len, out.items.len);
+        for (rare, out.items) |seq, found| {
+            try expect.equal(Seq.fromRaw(seq), found.seq);
+            try expect.equal(Bytes.fromRaw((seq - base) * 40), found.offset);
+        }
+        // Past the first of them, and up to the second. What the first says is
+        // before it is not looked at: it is made to name one that would be found.
+        p.exact.items[7].before = 8;
+        try p.postings(gpa, &asked, .fromRaw(rare[0]), .fromRaw(rare[1]), &out);
+        try expect.equal(1, out.items.len);
+        try expect.equal(Seq.fromRaw(rare[1]), out.items[0].seq);
+    }
 }
 
 fn sameHash(_: []const u8) u64 {

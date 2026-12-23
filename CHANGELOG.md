@@ -51,6 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `compact` no longer copies every segment that holds the stubs of a truncated stream only to find nothing to change in it. One where no truncation point has moved since the last looks at no segment for them.
 - `readStream` opens a segment once for all the stream's records in it, and not once for each.
 - `truncateStreamBefore` adds one line to the `truncations` file, where it wrote the points of every stream truncated before. A line a crash cut short is passed over; one that is damaged is refused, as before.
+- A read by an exact key looks at that key's records alone in the segment being written, where it looked at every record's. An exact index in memory takes 8 bytes a record more: the default `Options.index_memory` grows to match, one given by hand seals early at fewer records.
 
 ### Fixed
 
