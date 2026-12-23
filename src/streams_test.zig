@@ -279,6 +279,39 @@ test "streams past the heads kept in memory are found in the segments, each at i
     try expect.equal(chronicle.no_version, try journal.streamVersion(io, stream("s12")));
 }
 
+test "a stream no segment holds is looked up in the filters kept in memory, however many segments there are" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    for ([_]usize{ 4, 8 }) |sealed| {
+        var place = try Place.init();
+        defer place.deinit();
+        const journal = try Journal.open(testing.allocator, io, place.path, .{ .sync = .never, .max_segment_records = .fromRaw(2) });
+        defer journal.deinit(io);
+        for (0..2 * sealed + 1) |i| _ = try journal.append(io, .fromRaw(0), deposit(@intCast(i)), .{ .stream = .{ .id = stream("held") } });
+        try expect.equal(sealed + 1, try journal.segmentCount(io));
+
+        // The first lookup reads each sealed segment's stream index, once.
+        var opened = fio.count(.dirOpenFile);
+        try expect.equal(chronicle.no_version, try journal.streamVersion(io, stream("first")));
+        try expect.equal(opened + sealed, fio.count(.dirOpenFile));
+        // Every one after it, a new stream's append and a read among them, opens none.
+        opened = fio.count(.dirOpenFile);
+        try expect.equal(chronicle.no_version, try journal.streamVersion(io, stream("second")));
+        _ = try journal.append(io, .fromRaw(0), deposit(1), .{ .stream = .{ .id = stream("third"), .expect = .no_stream } });
+        const none = try journal.readStream(io, stream("fourth"), chronicle.no_version);
+        defer none.deinit();
+        try testing.expect(try none.next(io) == null);
+        try expect.equal(opened, fio.count(.dirOpenFile));
+        // What the segments do hold is still found in them.
+        const held = try journal.readStream(io, stream("held"), chronicle.no_version);
+        defer held.deinit();
+        var n: usize = 0;
+        while (try held.next(io)) |_| n += 1;
+        try expect.equal(2 * sealed + 1, n);
+    }
+}
+
 test "a batch into a stream takes its next versions, all or none" {
     const io = testing.io;
     var place = try Place.init();

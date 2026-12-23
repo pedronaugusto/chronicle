@@ -42,6 +42,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - A `subscribe` over a long history does not hold the journal's lock while it reads: appends go on beside it. The last 1024 records or fewer are handed over under the lock, and so is what is left after four passes over the files.
+- The first append to a new stream, and any lookup of a stream not in memory, no longer reads the stream index of every sealed segment: the filters are kept in memory, under `Options.summary_memory`, and a segment that cannot hold the stream is not opened.
 
 ### Fixed
 

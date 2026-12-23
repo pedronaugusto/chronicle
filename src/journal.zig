@@ -518,10 +518,12 @@ pub fn Journal(comptime Event: type) type {
             max_record_bytes: Bytes = .fromRaw(1024 * 1024),
             /// How many streams' newest versions to keep in memory, past those
             /// of the active segment: the ones touched most recently. A
-            /// stream not among them is looked up in the sealed segments'
-            /// stream indexes, a filter probe each and one read of each that
-            /// may hold it. Memory is a few hundred bytes a stream, whatever
-            /// number of streams the journal holds.
+            /// stream not among them is looked up in the sealed segments,
+            /// newest first: a probe of each one's stream filter, kept in
+            /// memory under `summary_memory` once read, and a read of the
+            /// stream index of each that may hold it, until one does. Memory
+            /// is a few hundred bytes a stream, whatever number of streams the
+            /// journal holds.
             stream_heads: u32 = 4096,
             /// What the active segment's field indexes may hold in memory:
             /// each record's entry (16 bytes in an exact index, 24 in an
@@ -532,8 +534,9 @@ pub fn Journal(comptime Event: type) type {
             /// longest for every record. Past it the active segment is sealed
             /// early.
             index_memory: ?Bytes = null,
-            /// What the summaries of sealed segments' field indexes, read for
-            /// lookups by key, may hold in memory.
+            /// What the summaries of sealed segments' stream indexes and field
+            /// indexes, read for lookups by stream and by key, may hold in
+            /// memory.
             summary_memory: Bytes = .fromRaw(16 * 1024 * 1024),
             /// How large a snapshot file may be to be written or read back. It holds
             /// whatever a fold serialises to, so this is the caller's number
@@ -3247,8 +3250,10 @@ pub fn Journal(comptime Event: type) type {
             try self.freshStreams(s, io);
             const segments = s.log.segments.items;
             if (segments.len == 0) return;
+            const asked: field_index.read.Asked = .exactKey(id);
             for (segments[0 .. segments.len - 1]) |segment| {
                 if (values.below(segment.last_seq, from)) continue;
+                if (!mayHoldStream(s, segment, &asked)) continue;
                 const index = try self.streamIndex(s, io, segment) orelse continue;
                 defer index.deinit(self.gpa);
                 const section = index.find(id) orelse continue;
@@ -3274,12 +3279,14 @@ pub fn Journal(comptime Event: type) type {
                 if (book.activeVersion(id)) |v| break :found v;
                 if (book.heads.get(id)) |head| break :found head.version;
                 const segments = s.log.segments.items;
+                const asked: field_index.read.Asked = .exactKey(id);
                 var v = no_version;
                 if (segments.len > 1) {
                     var i = segments.len - 1;
                     while (i > 0) {
                         i -= 1;
                         const segment = segments[i];
+                        if (!mayHoldStream(s, segment, &asked)) continue;
                         const index = try self.streamIndex(s, io, segment) orelse continue;
                         defer index.deinit(self.gpa);
                         if (index.find(id)) |section| {
@@ -3510,11 +3517,7 @@ pub fn Journal(comptime Event: type) type {
             const limit = segment.bytes.add(.fromRaw(4096)) catch values.furthest;
             if (aegis.own.readFile(io, s.log.dir.borrow().*, &name, self.gpa, limit)) |bytes| {
                 if (streams.Index.parse(.init(bytes), of)) |index| {
-                    if (index.streams == 0) {
-                        self.gpa.free(bytes);
-                        return null;
-                    }
-                    return index;
+                    return self.keepStreamFilter(s, segment, index);
                 } else |_| self.gpa.free(bytes);
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -3545,18 +3548,44 @@ pub fn Journal(comptime Event: type) type {
             defer out.deinit(self.gpa);
             try streams.encode(self.gpa, segment.base_seq, segment.bytes, placed.items, &out);
             const bytes = try out.toOwnedSlice(self.gpa);
-            errdefer self.gpa.free(bytes);
             // A segment that gives a stream's versions out of order is not
             // one this journal wrote: no index of it would be read.
-            const index = streams.Index.parse(.init(bytes), of) catch return error.CorruptRecord;
+            const index = streams.Index.parse(.init(bytes), of) catch {
+                self.gpa.free(bytes);
+                return error.CorruptRecord;
+            };
             if (self.config.access == .write) s.log.writeCache(io, &name, bytes) catch |err| {
                 std.log.debug("optional stream index maintenance: {t}", .{err});
             };
-            if (placed.items.len == 0) {
-                index.deinit(self.gpa);
-                return null;
-            }
-            return index;
+            return self.keepStreamFilter(s, segment, index);
+        }
+
+        /// `index`, just read or built, handed on once its filter is kept for
+        /// the lookups after this one. Null, and the index given back, when
+        /// the segment holds no stream's record: its filter admits none.
+        fn keepStreamFilter(self: *Self, s: *State, segment: Log.Segment, index: streams.Index) Allocator.Error!?streams.Index {
+            errdefer index.deinit(self.gpa);
+            try s.indexes.summaries.put(self.gpa, streamSummary(segment), index.index);
+            if (index.streams != 0) return index;
+            index.deinit(self.gpa);
+            return null;
+        }
+
+        /// Whether sealed segment `segment` may hold a record of the stream
+        /// `asked` for, by its stream index's filter in memory: false is
+        /// certain. One whose filter is not held may, and is read.
+        fn mayHoldStream(s: *State, segment: Log.Segment, asked: *const field_index.read.Asked) bool {
+            const found = s.indexes.summaries.get(streamSummary(segment)) orelse return true;
+            return switch (found) {
+                .summary => |summary| asked.admits(summary),
+                .stale => true,
+            };
+        }
+
+        /// What the summaries know `segment`'s stream index by: a number no
+        /// declared index has, since those count from zero.
+        fn streamSummary(segment: Log.Segment) field_index.read.Summaries.Of {
+            return .{ .base_seq = segment.base_seq.raw(), .segment_bytes = segment.bytes.raw(), .index = std.math.maxInt(u32) };
         }
 
         /// Read the active segment's records in streams again, if the book

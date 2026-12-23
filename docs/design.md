@@ -316,7 +316,11 @@ a segment that cannot give an index `parse` accepts is `CorruptRecord`. An index
 
 **Heads.** A stream's newest version is the active segment's, else the newest
 segment whose index holds it, read newest first. The ones found are kept in an
-LRU sized by `Options.stream_heads`; one that could not be kept is looked up again.
+LRU sized by `Options.stream_heads`; one that could not be kept is looked up again. The
+filter of each stream index read is kept among the summaries the field indexes use
+(below), under `Options.summary_memory`, so a segment that cannot hold a stream is passed
+over with no file opened: a new stream's first append reads no index that has been read
+since the segments last changed.
 
 **Reading one.** A read finds where the stream's records are when it begins and takes
 each line by its place as it goes, checked against the record's sequence number,

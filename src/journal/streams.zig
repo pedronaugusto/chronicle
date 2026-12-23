@@ -156,11 +156,6 @@ pub const Index = struct {
         gpa.free(index.index.file);
     }
 
-    /// Whether the index's filter says `id` may be in the segment.
-    pub fn mayHold(index: Index, id: []const u8) bool {
-        return index.index.mayHold(id);
-    }
-
     /// The records of stream `id` in the segment, oldest first, or null when
     /// it holds none.
     pub fn find(index: Index, id: []const u8) ?Section {
