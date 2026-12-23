@@ -325,7 +325,7 @@ pub fn Journal(comptime Event: type) type {
         /// `arena` is the arena that owns the record being built, and `event`
         /// is the record's `ev` member as its bytes, checked as JSON: a slice
         /// of the record's line, which lasts as long as the record does.
-        /// `event.parse(Old, arena, .{}, .{})` reads the old shape as a type,
+        /// `event.parse(Old, arena, .{})` reads the old shape as a type,
         /// with its strings borrowed from the line where they need no
         /// unescaping. What the hook allocates from `arena` — that parse, a
         /// string put together, a slice of the new form — lasts exactly as

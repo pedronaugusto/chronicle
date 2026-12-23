@@ -389,7 +389,7 @@ const Refusing = struct {
             next = false;
             return error.Unmigratable;
         }
-        return event.parse(Event, arena, .{}, .{}) catch |err| switch (err) {
+        return event.parse(Event, arena, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Unmigratable,
         };
