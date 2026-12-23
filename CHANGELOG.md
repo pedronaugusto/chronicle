@@ -48,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Opening a journal that was closed reads its newest records and not its newest segment, whose streams are read by the first call that names one: from the stream index a close now leaves beside it, or from the segment. `refresh`, `reconcile`, `truncateAfter` and `compact` no longer read that segment for its streams either, unless they need them.
 - A reader's `refresh` reads a sealed segment again only when its file has changed. It read the first line and the index of every one.
 - `compact` no longer copies every segment that holds the stubs of a truncated stream only to find nothing to change in it. One where no truncation point has moved since the last looks at no segment for them.
+- `readStream` opens a segment once for all the stream's records in it, and not once for each.
 
 ### Fixed
 

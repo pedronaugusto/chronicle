@@ -566,7 +566,12 @@ write_failed: bool,
 /// One open handle on a sealed segment's index, kept between seeks. A fold
 /// that seeks repeatedly stays in one segment for as long as it is reading
 /// it, so one handle is the whole of the win and a cache is not needed.
-held_index: ?HeldIndex,
+held_index: ?HeldFile,
+/// One open handle on a segment, kept between the lines read from it by their
+/// places (`lineOf`): a read of a stream asks for one line after another of
+/// the same segment. Let go before a segment's file is removed or replaced,
+/// and whenever the directory is read again.
+held_segment: ?HeldFile = null,
 /// What `load` found to repair and has not written yet: the zeros a crash
 /// left in a sealed segment, the commit it left unfinished in the newest, the
 /// segments an interrupted rotation or
@@ -727,7 +732,7 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
 
     errdefer {
         log.closeActive(io);
-        log.releaseIndex(io);
+        log.releaseHeld(io);
         log.segments.deinit(gpa);
         log.pending.deinit(gpa);
     }
@@ -839,7 +844,7 @@ fn segmentIndex(log: *const Self, base_seq: Seq) ?usize {
 /// since it does so at its open and after a change or a failure.
 fn load(log: *Self, io: Io) OpenError!void {
     log.closeActive(io);
-    log.releaseIndex(io);
+    log.releaseHeld(io);
     var known: std.ArrayList(Segment) = .empty;
     defer known.deinit(log.gpa);
     if (log.options.access == .read) std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
@@ -1578,11 +1583,35 @@ fn bisectSeq(log: *Self, io: Io, file: Io.File, entries: Records, seq: Seq) Io.C
     return found;
 }
 
-/// One sealed segment's index, open.
-const HeldIndex = struct {
+/// One segment's file, or its index, open.
+const HeldFile = struct {
     base_seq: Seq,
     file: OwnedFile,
 };
+
+/// Let go of both handles being held: the files they are on may change.
+fn releaseHeld(log: *Self, io: Io) void {
+    log.releaseIndex(io);
+    log.releaseSegment(io);
+}
+
+/// Let go of the segment's handle being held, if there is one.
+fn releaseSegment(log: *Self, io: Io) void {
+    if (log.held_segment) |*held| held.file.deinit(io);
+    log.held_segment = null;
+}
+
+/// The open file of segment `base_seq`, opening it if the one being held is
+/// another's.
+fn holdSegment(log: *Self, io: Io, base_seq: Seq) Io.File.OpenError!Io.File {
+    if (log.held_segment) |*held| {
+        if (held.base_seq == base_seq) return held.file.borrow().*;
+        log.releaseSegment(io);
+    }
+    const file = try log.dir.borrow().openFile(io, &segmentName(segment_extension, base_seq), .{});
+    log.held_segment = .{ .base_seq = base_seq, .file = .init(file) };
+    return log.held_segment.?.file.borrow().*;
+}
 
 /// Let go of the index handle being held, if there is one.
 fn releaseIndex(log: *Self, io: Io) void {
@@ -1842,10 +1871,11 @@ fn fileLength(log: *Self, io: Io, name: []const u8) OpenError!Bytes {
 
 /// The line of segment `base_seq` that begins at `offset`, owned by the
 /// caller and freed with the log's allocator; null when no segment has that
-/// name, or the segment ends before a whole line does.
+/// name, or the segment ends before a whole line does. The segment's file is
+/// kept open for the next one.
 pub fn lineOf(log: *Self, io: Io, base_seq: Seq, offset: Bytes) OpenError!?[]u8 {
     const at = log.segmentIndex(base_seq) orelse return null;
-    const line = try log.lineAt(io, log.segments.items[at], offset);
+    const line = try log.lineAtFrom(io, try log.holdSegment(io, base_seq), log.segments.items[at], offset);
     if (!line.terminated) {
         log.gpa.free(line.bytes);
         return null;
@@ -3772,6 +3802,7 @@ fn syncUnlinks(log: *Self, io: Io) SyncDirError!void {
 }
 
 fn deleteSegmentFiles(log: *Self, io: Io, base_seq: Seq) Io.Dir.DeleteFileError!void {
+    log.releaseSegment(io);
     try log.dir.borrow().deleteFile(io, &segmentName(segment_extension, base_seq));
     log.unlink_unsynced = true;
     log.dir.borrow().deleteFile(io, &segmentName(index_extension, base_seq)) catch |err| {
@@ -3904,7 +3935,7 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         // and appends after the cut can bring it back to that length with
         // other records: they go first, so that no crash leaves one beside the
         // segment cut. With one that cannot be removed nothing is cut.
-        log.releaseIndex(io);
+        log.releaseHeld(io);
         _ = try log.removeIndexes(io, holder.base_seq);
         try log.syncDir(io);
         const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, holder.base_seq), .{ .truncate = false });
@@ -4055,7 +4086,7 @@ pub fn redactSegment(
     // The caches go before the segment is replaced: a stub can leave the
     // segment as long as it was, and a cache of the old records must not
     // outlive them, by a crash or by a removal that failed.
-    log.releaseIndex(io);
+    log.releaseHeld(io);
     _ = try log.removeIndexes(io, base_seq);
     try log.syncDir(io);
     // The segment's length changes with its records.
@@ -4551,7 +4582,7 @@ pub fn deinit(log: *Self, io: Io) void {
         active.index_file.deinit(io);
         log.active = null;
     }
-    log.releaseIndex(io);
+    log.releaseHeld(io);
     if (log.lock_file) |*file| file.deinit(io);
     log.segments.deinit(log.gpa);
     log.pending.deinit(log.gpa);

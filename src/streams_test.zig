@@ -588,6 +588,26 @@ test "a stream read goes on through a compaction that moves its records" {
     }
 }
 
+test "a stream read opens a segment once, however many of its records it reads" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    for ([_]usize{ 10, 100 }) |records| {
+        var place = try Place.init();
+        defer place.deinit();
+        const journal = try Journal.open(testing.allocator, io, place.path, .{ .sync = .never });
+        defer journal.deinit(io);
+        for (0..records) |i| _ = try journal.append(io, .fromRaw(0), deposit(@intCast(i)), .{ .stream = .{ .id = stream("s") } });
+        const before = fio.count(.dirOpenFile);
+        const walk = try journal.readStream(io, stream("s"), chronicle.no_version);
+        defer walk.deinit();
+        var n: usize = 0;
+        while (try walk.next(io)) |record| : (n += 1) try expect.equal(@as(u32, @intCast(n)), record.event.deposited.amount);
+        try expect.equal(records, n);
+        try expect.equal(before + 1, fio.count(.dirOpenFile));
+    }
+}
+
 test "a stream read never gives another stream's record written where its own was" {
     const io = testing.io;
     var place = try Place.init();
