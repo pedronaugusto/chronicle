@@ -426,6 +426,100 @@ test "a stream truncated before a version is read from there, keeps its version,
     try expect.equal(StreamVersion.fromRaw(7), after.version.?);
 }
 
+test "a truncation point is added to its file, which stays in proportion to the streams truncated" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try Journal.open(testing.allocator, io, place.path, .{ .sync = .never });
+    defer journal.deinit(io);
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    var name: [16]u8 = undefined;
+    for (0..200) |i| {
+        const id = try std.mem.print(&name, "s{d}", .{i});
+        _ = try journal.append(io, .fromRaw(0), deposit(1), .{ .stream = .{ .id = stream(id) } });
+    }
+    try journal.truncateStreamBefore(io, stream("s0"), .fromRaw(2));
+    const first = try dir.statFile(io, "truncations", .{});
+    var bytes: u64 = first.size;
+    for (1..200) |i| {
+        const id = try std.mem.print(&name, "s{d}", .{i});
+        try journal.truncateStreamBefore(io, stream(id), .fromRaw(2));
+        bytes += "{\"s\":\"\",\"tb\":2}\n".len + id.len;
+    }
+    // The file of the first point still, with one line more for each: nothing
+    // was written twice. Each lies within 512 bytes a disk writes at once,
+    // with empty lines, fewer than a line is long, where one would not.
+    const last = try dir.statFile(io, "truncations", .{});
+    try expect.equal(first.inode, last.inode);
+    const added = try dir.readFileAlloc(io, "truncations", testing.allocator, .unlimited);
+    defer testing.allocator.free(added);
+    var filled: u64 = 0;
+    var start: usize = 0;
+    while (std.mem.findScalarPos(u8, added, start, '\n')) |newline| : (start = newline + 1) {
+        if (newline == start) filled += 1;
+        try expect.equal(start / 512, newline / 512);
+    }
+    try expect.equal(added.len, start);
+    try expect.equal(bytes + filled, last.size);
+    try testing.expect(filled > 0 and filled < (last.size / 512 + 1) * "{\"s\":\"s199\",\"tb\":2}\n".len);
+    // One stream's point moved again and again leaves no more lines than twice the streams and some.
+    for (3..1003) |version| try journal.truncateStreamBefore(io, stream("s0"), .fromRaw(version));
+    const file = try dir.readFileAlloc(io, "truncations", testing.allocator, .unlimited);
+    defer testing.allocator.free(file);
+    try testing.expect(std.mem.countScalar(u8, file, '\n') <= 2 * 200 + 64);
+
+    const reader = try Journal.open(testing.allocator, io, place.path, .{ .access = .read });
+    defer reader.deinit(io);
+    try expect.equal(StreamVersion.fromRaw(1001), try reader.streamVersion(io, stream("s0")));
+    try expect.failure(error.StreamCompacted, reader.readStream(io, stream("s199"), .fromRaw(1)));
+}
+
+test "a truncation point whose line a power cut left unfinished is passed over, and a damaged one is refused" {
+    const io = testing.io;
+    const whole = "{\"s\":\"a\",\"tb\":3}\n";
+    const Left = struct { end: []const u8, refused: bool };
+    for ([_]Left{
+        .{ .end = "", .refused = false },
+        .{ .end = "{\"s\":\"b\",\"tb\":2", .refused = false },
+        .{ .end = "\x00\x00\x00\x00", .refused = false },
+        .{ .end = "\n\n\n{\"s\":\"b\"", .refused = false },
+        // Damage: a line with its newline, the last or not.
+        .{ .end = "{\"s\":\"b\",\"tb\":x}\n", .refused = true },
+        .{ .end = "{\"s\":\x00\x00\x00\"tb\":2}\n", .refused = true },
+        .{ .end = "{\"s\":\"b\"\n" ++ whole, .refused = true },
+        .{ .end = "{\"s\":\"b\",\"tb\":x}\n{\"s\":\"b\"", .refused = true },
+    }) |left| {
+        var place = try Place.init();
+        defer place.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, place.path, .{});
+            defer journal.deinit(io);
+            for ([_][]const u8{ "a", "a", "a", "b", "b" }) |id| _ = try journal.append(io, .fromRaw(0), deposit(1), .{ .stream = .{ .id = stream(id) } });
+        }
+        var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+        defer dir.close(io);
+        const text = try std.mem.concat(testing.allocator, u8, &.{ whole, left.end });
+        defer testing.allocator.free(text);
+        try dir.writeFile(io, .{ .sub_path = "truncations", .data = text });
+        if (left.refused) {
+            try expect.failure(error.CorruptRecord, Journal.open(testing.allocator, io, place.path, .{}));
+            continue;
+        }
+        const journal = try Journal.open(testing.allocator, io, place.path, .{});
+        defer journal.deinit(io);
+        try expect.failure(error.StreamCompacted, journal.readStream(io, stream("a"), .fromRaw(2)));
+        const b = try journal.readStream(io, stream("b"), .fromRaw(1));
+        b.deinit();
+        // The next point is written with a file whole again.
+        try journal.truncateStreamBefore(io, stream("b"), .fromRaw(2));
+        const after = try dir.readFileAlloc(io, "truncations", testing.allocator, .unlimited);
+        defer testing.allocator.free(after);
+        try expect.equal(text.len - left.end.len + "{\"s\":\"b\",\"tb\":2}\n".len, after.len);
+        try testing.expect(std.mem.find(u8, after, "{\"s\":\"b\",\"tb\":2}\n") != null);
+    }
+}
+
 test "a stream id is refused unless it has one plain spelling" {
     try expect.failure(error.InvalidStream, Stream.of(""));
     try expect.failure(error.InvalidStream, Stream.of("a\"b"));
@@ -502,7 +596,9 @@ test "a compaction that finds only stubs below the truncation points writes no s
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();
     const io = fio.io();
-    const options: Journal.Options = .{ .max_segment_records = .fromRaw(3) };
+    // A buffer shorter than a record's line, so that a segment copied is seen
+    // to be, whatever becomes of the copy.
+    const options: Journal.Options = .{ .max_segment_records = .fromRaw(3), .write_buffer_size = .fromRaw(64) };
     // The compactions of a journal with stubs in it, and of one with none.
     var writes: [2][2]u64 = undefined;
     var opens: [2]u64 = undefined;
@@ -539,7 +635,9 @@ test "a compaction that finds only stubs below the truncation points writes no s
         for ([_][]const u8{ "\"amount\":1000", "\"amount\":1006", "\"amount\":1008" }) |gone| try testing.expect(std.mem.find(u8, bytes, gone) == null);
         try testing.expect(std.mem.find(u8, bytes, "\"amount\":1010") != null);
     }
-    try expect.equalSlices(u64, &writes[1], &writes[0]);
+    try expect.equal(writes[1][0], writes[0][0]);
+    // The truncation points alone, which the first compaction after an open writes again.
+    try testing.expect(writes[0][1] <= writes[1][1] + 2);
     try expect.equal(opens[1], opens[0]);
 }
 

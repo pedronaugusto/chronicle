@@ -3097,7 +3097,7 @@ pub fn Journal(comptime Event: type) type {
             // stream's place.
             const head = try self.streamHead(s, io, stream.bytes);
             try s.streams.setTruncation(stream.bytes, before);
-            self.writeTruncations(s, io) catch |err| {
+            self.writeTruncation(s, io, stream.bytes, before) catch |err| {
                 s.streams.restoreTruncation(stream.bytes, now);
                 return err;
             };
@@ -3771,6 +3771,9 @@ pub fn Journal(comptime Event: type) type {
             while (i + 1 < s.log.segments.items.len) : (i += 1) {
                 const segment = s.log.segments.items[i];
                 if (!try self.holdsTruncated(s, io, segment)) continue;
+                // A point an open found may be one no sync covered: it is
+                // durable before what is below it goes.
+                if (s.streams.points == null) try self.writeTruncations(s, io);
                 if (try s.log.redactSegment(io, segment.base_seq, s, stubOf)) rewrote = true;
             }
             s.streams.noteRedacted();
@@ -3817,8 +3820,14 @@ pub fn Journal(comptime Event: type) type {
             return true;
         }
 
-        /// Each truncated stream's point, from the file that keeps them. The
+        /// Each truncated stream's point, from the file that keeps them: a
+        /// line each, the last of a stream's lines being its point. The
         /// book's are replaced once the file has been read whole.
+        ///
+        /// A line is added by itself, where a power cut leaves all of it or
+        /// none (`writeTruncation`), so an end with no newline is of a call
+        /// that never returned, and is passed over. A line that has its
+        /// newline and does not read is damage, the last one too.
         fn loadTruncations(self: *Self, s: *State, io: Io) RefreshError!void {
             var points: streams.Truncations = .empty;
             defer streams.freeTruncations(self.gpa, &points);
@@ -3832,8 +3841,10 @@ pub fn Journal(comptime Event: type) type {
                 else => return error.CorruptRecord,
             };
             defer self.gpa.free(bytes);
-            var lines = std.mem.splitScalar(u8, bytes, '\n');
-            while (lines.next()) |line| {
+            var rest = bytes;
+            while (std.mem.findScalar(u8, rest, '\n')) |end| {
+                const line = rest[0..end];
+                rest = rest[end + 1 ..];
                 if (line.len == 0) continue;
                 const point = parseTruncation(line) orelse return error.CorruptRecord;
                 try streams.putTruncation(self.gpa, &points, point.id, point.before);
@@ -3862,15 +3873,53 @@ pub fn Journal(comptime Event: type) type {
             return .{ .id = (id orelse return null).bytes, .before = .fromRaw(before orelse return null) };
         }
 
+        const truncation_line = "{{\"s\":\"{s}\",\"tb\":{d}}}\n";
+
+        /// Stream `id`'s point, moved to `before` in the book, made durable:
+        /// a line at the end of the file, or the whole of it written again
+        /// where the file is not known to be as this journal left it, or is
+        /// mostly of points that have moved since.
+        ///
+        /// A line lies within one of the parts a disk writes at once. One that
+        /// would not starts at the next, the room before it filled with empty
+        /// lines that are durable first: a power cut could otherwise leave its
+        /// newline without its beginning, which reads as damage.
+        fn writeTruncation(self: *Self, s: *State, io: Io, id: []const u8, before: StreamVersion) (Allocator.Error || Log.OpenError || Log.WriteFileError)!void {
+            const book = &s.streams;
+            const file = book.points orelse return self.writeTruncations(s, io);
+            if (file.isMostlyOld(book.truncations.count())) return self.writeTruncations(s, io);
+            var buffer: [streams.max_id_bytes + 64]u8 = undefined;
+            const line = std.mem.print(&buffer, truncation_line, .{ id, before.raw() }) catch aegis.assert.never("an id is at most `max_id_bytes`, and a version at most 20 digits");
+            // One that fails may have left some of the line.
+            book.points = null;
+            var end = file.bytes;
+            const at_once = comptime Log.written_at_once.raw();
+            const room = at_once - end.raw() % at_once;
+            if (line.len > room) {
+                const empty: [at_once]u8 = @splat('\n');
+                try s.log.extendFile(io, truncations_name, end, empty[0..@intCast(room)]);
+                end = values.plus(end, .fromRaw(room));
+            }
+            try s.log.extendFile(io, truncations_name, end, line);
+            book.points = .{ .bytes = values.plus(end, .fromRaw(line.len)), .lines = file.lines + 1 };
+        }
+
+        comptime {
+            // The braces, names and quotes of a line, its newline, and a version's 20 digits.
+            if (streams.max_id_bytes + "{\"s\":\"\",\"tb\":}\n".len + 20 > Log.written_at_once.raw()) @compileError("chronicle: a truncation's line does not fit in what a disk writes at once");
+        }
+
         /// Every truncation point, written whole and atomically.
         fn writeTruncations(self: *Self, s: *State, io: Io) (Allocator.Error || Log.WriteFileError)!void {
             var out: std.Io.Writer.Allocating = .init(self.gpa);
             defer out.deinit();
             var it = s.streams.truncations.iterator();
             while (it.next()) |point| {
-                out.writer.print("{{\"s\":\"{s}\",\"tb\":{d}}}\n", .{ point.key_ptr.*, point.value_ptr.raw() }) catch return error.OutOfMemory;
+                out.writer.print(truncation_line, .{ point.key_ptr.*, point.value_ptr.raw() }) catch return error.OutOfMemory;
             }
+            s.streams.points = null;
             try s.log.writeAtomic(io, truncations_name, out.written());
+            s.streams.points = .{ .bytes = .fromRaw(out.written().len), .lines = s.streams.truncations.count() };
         }
 
         /// Drop the oldest records until the tail is inside both of its

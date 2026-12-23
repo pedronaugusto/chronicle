@@ -4179,6 +4179,21 @@ pub fn writeCache(log: *Self, io: Io, name: []const u8, bytes: []const u8) Self.
     });
 }
 
+/// Write `bytes` at `end`, the length of the file `name` beside the log, and
+/// make them durable before it returns. A crash leaves what was before them,
+/// and of them each part a disk writes at once (`written_at_once`) whole, or
+/// zeros, or nothing.
+pub fn extendFile(log: *Self, io: Io, name: []const u8, end: Bytes, bytes: []const u8) Self.OpenError!void {
+    const file = try log.dir.borrow().openFile(io, name, .{ .mode = .write_only });
+    defer file.close(io);
+    try file.writePositionalAll(io, bytes, end.raw());
+    _ = try syncFile(io, log.options.blocking, file, .full);
+}
+
+/// The bytes, at a multiple of as many, that a disk writes all of or none of:
+/// the smallest sector there is. Larger ones hold a whole number of them.
+pub const written_at_once: Bytes = .fromRaw(512);
+
 /// `writeAtomic` over `<path>/snapshot`, which only a writer may replace.
 pub fn writeSnapshot(log: *Self, io: Io, bytes: []const u8) Self.SnapshotError!void {
     if (log.options.access == .read) return error.ReadOnly;

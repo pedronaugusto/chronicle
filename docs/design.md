@@ -346,8 +346,18 @@ place, so a line that is not the record's sends the read back to the indexes for
 places left: the records that are gone leave it, and none appended since joins it.
 
 **Truncation.** `truncateStreamBefore` records the point in the `truncations` file
-(one `{"s":..,"tb":..}` line each, written through a temporary renamed into place)
-before it returns; a read starts at the point. Should the file not be written,
+(one `{"s":..,"tb":..}` line each, a stream's last line being its point)
+before it returns; a read starts at the point. The first point a journal moves after its
+open is written with all the others through a temporary renamed into place, and so are the
+points a compaction moves; one moved after that is a line added at the end and synced,
+until most lines are of points that have moved since, and the file is written whole again.
+So truncating many streams writes a line or two for each. An added line lies within 512
+bytes that a disk writes all of or none of: one that would cross into the next starts there,
+after empty lines synced before it. So a power cut leaves the old point or the new one, and
+a torn end has no newline: it is of a call that never returned, and is passed over. A line
+that has its newline and does not read is `CorruptRecord`, the last one too. An open cannot tell a line that was synced from one
+that was not, so a compaction that is to make stubs by points it only read writes them all
+first. Should the file not be written,
 the point in memory is put back as it was, which allocates nothing. `compact` and
 `dropSegmentsBefore` raise the point of every stream whose records they drop to
 just past the newest dropped, before dropping them, and put every point back when

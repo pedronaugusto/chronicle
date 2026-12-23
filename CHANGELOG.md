@@ -29,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `unsubscribe` takes the sink's pointer, returns nothing and cannot be canceled.
 - After `truncateAfter`, a sink that had a cut record is stale until `recover`.
 - `waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
+- The `truncations` file may hold more than one line for a stream, the last being its point. 0.12 reads such a file, but refuses the journal where a crash left the file a torn end: a journal that was once truncated by this version is not promised to open with 0.12.
 
 ### Added
 
@@ -49,6 +50,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A reader's `refresh` reads a sealed segment again only when its file has changed. It read the first line and the index of every one.
 - `compact` no longer copies every segment that holds the stubs of a truncated stream only to find nothing to change in it. One where no truncation point has moved since the last looks at no segment for them.
 - `readStream` opens a segment once for all the stream's records in it, and not once for each.
+- `truncateStreamBefore` adds one line to the `truncations` file, where it wrote the points of every stream truncated before. A line a crash cut short is passed over; one that is damaged is refused, as before.
 
 ### Fixed
 

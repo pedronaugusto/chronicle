@@ -433,6 +433,170 @@ pub const Operation = struct {
     }
 };
 
+/// Three streams, and their truncation points moved one after another: the
+/// first writes the `truncations` file whole, the others add a line each. The
+/// long names make lines that would cross from one sector into the next.
+const Points = struct {
+    h: ?*Seam = null,
+    arena: std.heap.ArenaAllocator = undefined,
+    /// The streams whose records are durable.
+    written: usize = 0,
+    /// The truncations that returned before the crash.
+    returned: usize = 0,
+
+    const Move = struct { stream: usize, before: u64 };
+
+    const long_a: [250]u8 = @splat('a');
+    const long_b: [250]u8 = @splat('b');
+    const ids = [_][]const u8{ &long_a, "s", &long_b };
+    const records = 4;
+    const moves = [_]Move{
+        .{ .stream = 0, .before = 2 },
+        .{ .stream = 1, .before = 2 },
+        .{ .stream = 2, .before = 2 },
+        .{ .stream = 0, .before = 3 },
+        .{ .stream = 1, .before = 3 },
+    };
+
+    fn stream(i: usize) chronicle.Stream {
+        return chronicle.Stream.of(ids[i]) catch unreachable; // unreachable: every id is letters, and short enough
+    }
+
+    pub fn promised(s: *const Points) u64 {
+        return s.written * 16 + s.returned;
+    }
+
+    /// A temporary file is never read: an open removes it.
+    pub fn class(_: *const Points, path: []const u8, _: []const u8) !?u64 {
+        return if (std.mem.startsWith(u8, Io.Dir.path.basenamePosix(path), Log.temp_prefix)) 0 else null;
+    }
+
+    pub fn setUp(s: *Points, sim: *shakedown.Sim) !void {
+        s.h = try Seam.create(sim.allocator(), sim.io(), .{ .trace = .off });
+        s.arena = .init(sim.allocator());
+        s.written = 0;
+        s.returned = 0;
+    }
+
+    pub fn tearDown(s: *Points) void {
+        if (s.h) |h| h.destroy();
+        s.h = null;
+        s.arena.deinit();
+    }
+
+    fn opened() Journal.Options {
+        var o = options();
+        o.max_segment_records = Records.fromRaw(ids.len * records);
+        return o;
+    }
+
+    pub fn run(s: *Points, base: Io) !void {
+        _ = base;
+        const io = s.h.?.io();
+        const journal = try Journal.open(s.arena.allocator(), io, "log", opened());
+        defer journal.deinit(io);
+        for (0..ids.len) |i| {
+            var entries: [records]Journal.Entry = undefined;
+            for (&entries, 1..) |*entry, n| entry.* = .{ .at = .fromRaw(@intCast(n)), .event = event(n) };
+            _ = try journal.appendAll(io, &entries, .{ .stream = .{ .id = stream(i) } });
+            s.written = i + 1;
+        }
+        for (moves, 1..) |move, n| {
+            try journal.truncateStreamBefore(io, stream(move.stream), .fromRaw(move.before));
+            s.returned = n;
+        }
+    }
+
+    pub fn recover(_: *Points, io: Io, gpa: std.mem.Allocator) !void {
+        const h = try Seam.create(gpa, io, .{});
+        defer h.destroy();
+        const journal = try Journal.open(gpa, h.io(), "log", opened());
+        journal.deinit(h.io());
+    }
+
+    /// Each stream's point after the first `n` moves.
+    fn after(n: usize) [ids.len]u64 {
+        var points: [ids.len]u64 = @splat(1);
+        for (moves[0..n]) |move| points[move.stream] = move.before;
+        return points;
+    }
+
+    /// Each stream's point as a read finds it: the first version it may start at.
+    fn found(io: Io, journal: *Journal) ![ids.len]u64 {
+        var points: [ids.len]u64 = undefined;
+        for (&points, 0..) |*point, i| point.* = for (1..records + 1) |version| {
+            const read = journal.readStream(io, stream(i), .fromRaw(version)) catch |err| switch (err) {
+                error.StreamCompacted => continue,
+                else => return err,
+            };
+            read.deinit();
+            break version;
+        } else return error.StreamGone;
+        return points;
+    }
+
+    pub fn check(s: *Points, io: Io, gpa: std.mem.Allocator) !void {
+        const h = try Seam.create(gpa, io, .{});
+        defer h.destroy();
+        const hooked = h.io();
+        if (s.written < ids.len) {
+            const journal = try Journal.open(gpa, hooked, "log", .{ .access = .read, .verify = .full });
+            return journal.deinit(hooked);
+        }
+        var points: [ids.len]u64 = undefined;
+        {
+            const journal = try Journal.open(gpa, hooked, "log", .{ .access = .read, .verify = .full });
+            defer journal.deinit(hooked);
+            points = try found(hooked, journal);
+        }
+        // Every point whose call returned, and of the one cut short the old or
+        // the new.
+        const old = after(s.returned);
+        const new = after(@min(s.returned + 1, moves.len));
+        if (!std.mem.eql(u64, &points, &old) and !std.mem.eql(u64, &points, &new)) return error.PointLost;
+        // Whatever end the file was left with, the points moved next are read
+        // back with the others: one by the first write after an open, one by a
+        // line added.
+        {
+            const journal = try Journal.open(gpa, hooked, "log", opened());
+            defer journal.deinit(hooked);
+            for ([_]usize{ 1, 2 }) |i| {
+                try journal.truncateStreamBefore(hooked, stream(i), .fromRaw(records));
+                points[i] = records;
+            }
+        }
+        const journal = try Journal.open(gpa, hooked, "log", .{ .access = .read, .verify = .full });
+        defer journal.deinit(hooked);
+        try expect.equalSlices(u64, &points, &try found(hooked, journal));
+    }
+};
+
+test "every crash: the truncation points of streams, each the old one or the new" {
+    var ctx: Points = .{};
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    const done = shakedown.everyCrash(testing.allocator, &ctx, .{
+        .sim = .{ .fs = .{ .names = names }, .watchdog = null },
+        .max_states = 512,
+        .max_steps = 1_000_000,
+        .diagnostics = &report,
+    }) catch |err| {
+        if (report.failure) |f| std.debug.print("every crash of a stream's point: {t} at {any}\n{s}\n", .{ f.err, f.injected, f.trace });
+        return err;
+    };
+    // Every state of every point was tried.
+    try expect.equal(@as(u64, 0), done.bounded);
+    // What the sweep is for: a line that would have crossed into the next sector.
+    const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+    defer sim.deinit();
+    try ctx.setUp(sim);
+    defer ctx.tearDown();
+    try expect.equal(.finished, std.meta.activeTag(sim.run(Points.run, .{ &ctx, sim.io() })));
+    const file = try sim.fs().read(testing.allocator, "log/truncations");
+    defer testing.allocator.free(file);
+    try testing.expect(std.mem.find(u8, file, "\n\n") != null);
+}
+
 /// Whether an open takes an index file of these bytes for one that was sealed.
 fn believed(bytes: []const u8) !bool {
     const Read = struct {

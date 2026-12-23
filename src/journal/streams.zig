@@ -386,6 +386,11 @@ pub const Book = struct {
     /// In memory alone, so the first compaction after an open looks at every
     /// truncated stream again. Owns its keys.
     redacted: Truncations = .empty,
+    /// The file that keeps the points, as this journal wrote it, whole and
+    /// durable; null when the next write is to be one of all of it: after an
+    /// open, which cannot tell what it found from a line no sync covered, and
+    /// after a write that failed.
+    points: ?PointsFile = null,
     /// Where a stream index is built before it is written.
     buf: std.ArrayList(u8) = .empty,
     /// The length of the active segment that the stream index beside it
@@ -514,6 +519,19 @@ pub const Book = struct {
             const removed = book.truncations.fetchRemove(id) orelse return;
             book.gpa.free(removed.key);
         } else if (book.truncations.getPtr(id)) |point| point.* = was;
+    }
+};
+
+/// How long the file of the truncation points is, and how many lines it has.
+pub const PointsFile = struct {
+    bytes: Bytes,
+    lines: u64,
+
+    /// Whether it is written whole again rather than given one more line: once
+    /// most of its lines are of points that have moved since, so that what is
+    /// written for a point stays a line or two, however many there are.
+    pub fn isMostlyOld(file: PointsFile, points: usize) bool {
+        return file.lines >= 2 * @as(u64, points) + 64;
     }
 };
 
