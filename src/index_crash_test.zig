@@ -89,6 +89,13 @@ pub const Operation = struct {
     /// the journal held is given back here.
     arena: std.heap.ArenaAllocator = undefined,
 
+    /// `recover` and `check` look at the disk alone: a read by key is compared
+    /// with the replay of the same journal, never with what the run had done.
+    /// So a disk an earlier crash point left is not recovered again.
+    pub fn promised(_: *const Operation) u64 {
+        return 0;
+    }
+
     pub fn setUp(s: *Operation, sim: *shakedown.Sim) !void {
         s.h = try Seam.create(sim.allocator(), sim.io(), .{ .trace = .off });
         s.arena = .init(sim.allocator());
@@ -225,8 +232,9 @@ fn everyCrash(kind: Kind) !void {
         }
         return err;
     };
-    // Every point was run and recovered from at least once.
+    // Every point was run and recovered from at least once, and no disk twice.
     try testing.expect(done.runs > 0);
+    try testing.expectEqual(@as(u64, 0), done.rejudged);
 }
 
 test "every crash of appends whose seals write index files leaves reads by key right" {

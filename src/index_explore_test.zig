@@ -104,15 +104,9 @@ fn scenario(io: Io, plan: Scenario) !void {
     const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
     defer h.destroy();
     const hooked = h.io();
-    {
-        const journal = try Journal.open(testing.allocator, hooked, "log", options);
-        defer journal.deinit(hooked);
-        try put(journal, hooked, 1);
-    }
     const journal = try Journal.open(testing.allocator, hooked, "log", options);
     defer journal.deinit(hooked);
-    // Segment 1 held a record when the journal opened: it seals without files.
-    try put(journal, hooked, 2);
+    // Segment 1 held records when the journal opened: it seals without files.
     try put(journal, hooked, 3);
     for (std.enums.values(Step)) |step| if (plan.steps.get(step) == .before) try take(journal, hooked, step);
     {
@@ -137,9 +131,58 @@ fn scenario(io: Io, plan: Scenario) !void {
     try read(hooked, journal);
 }
 
-fn body(plan: Scenario, c: *shakedown.Case) anyerror!void {
+/// The journal every run of a search opens, as files: segment 1 is full, not
+/// yet sealed. No other task runs while it is written, so it is written once
+/// and no run of the search does it again.
+const Files = struct {
+    arena: std.heap.ArenaAllocator,
+    all: std.ArrayList(File) = .empty,
+
+    const File = struct { path: []const u8, bytes: []const u8 = "" };
+
+    fn write(f: *Files, io: Io) !void {
+        const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+        defer h.destroy();
+        const hooked = h.io();
+        {
+            const journal = try Journal.open(testing.allocator, hooked, "log", options);
+            defer journal.deinit(hooked);
+            try put(journal, hooked, 1);
+            try put(journal, hooked, 2);
+        }
+        const dir = try Io.Dir.cwd().openDir(io, "log", .{ .iterate = true });
+        defer dir.close(io);
+        var entries = dir.iterate();
+        const gpa = f.arena.allocator();
+        while (try entries.next(io)) |entry| try f.all.append(gpa, .{ .path = try std.mem.concat(gpa, u8, &.{ "log/", entry.name }) });
+    }
+
+    /// Each file is durable where it is put.
+    fn putOn(f: *const Files, sim: *shakedown.Sim) !void {
+        for (f.all.items) |file| try sim.fs().write(file.path, file.bytes);
+    }
+
+    fn init() !Files {
+        var f: Files = .{ .arena = .init(testing.allocator) };
+        errdefer f.arena.deinit();
+        const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+        defer sim.deinit();
+        switch (sim.run(write, .{ &f, sim.io() })) {
+            .finished => {},
+            .failed => |err| return err,
+            else => return error.Unfinished,
+        }
+        for (f.all.items) |*file| file.bytes = try sim.fs().read(f.arena.allocator(), file.path);
+        return f;
+    }
+};
+
+const Search = struct { plan: Scenario, files: *const Files };
+
+fn body(search: Search, c: *shakedown.Case) anyerror!void {
     const sim = try c.sim(.{ .fs = .{ .names = names } });
-    switch (sim.run(scenario, .{ sim.io(), plan })) {
+    try search.files.putOn(sim);
+    switch (sim.run(scenario, .{ sim.io(), search.plan })) {
         .finished => {},
         .failed => |err| return err,
         else => return error.Unfinished,
@@ -154,7 +197,9 @@ fn body(plan: Scenario, c: *shakedown.Case) anyerror!void {
 const preemptions_of_longest: u8 = if (builtin.target.cpu.arch == .riscv64) 1 else 2;
 
 fn explore(plan: Scenario, preemptions: u8) !void {
-    const searched = try shakedown.explore(testing.allocator, plan, body, .{ .preemptions = preemptions });
+    var files: Files = try .init();
+    defer files.arena.deinit();
+    const searched = try shakedown.explore(testing.allocator, Search{ .plan = plan, .files = &files }, body, .{ .preemptions = preemptions });
     try testing.expect(searched.complete);
     // The tasks take turns: one schedule would prove nothing.
     try testing.expect(searched.runs > 1);
