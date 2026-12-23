@@ -40,7 +40,7 @@ const implementation = @import("journal.zig");
 /// `unknown` arm of this type holds, and an `Event` of its own for a journal
 /// that carries events it does not read. It is strand's `json.Raw`, read back
 /// as a slice of the record's line; `strand.json.parseLeaky(T, arena,
-/// raw.bytes, .{}, .{})` reads it as a type.
+/// raw.bytes, .{})` reads it as a type.
 pub const Raw = strand.json.Raw;
 
 /// Where a record sits in the sequence, and so where a reader has got to.

@@ -2565,15 +2565,14 @@ pub fn Journal(comptime Event: type) type {
                 error.StreamTooLong => return error.StreamTooLong,
                 else => return error.MalformedDocument,
             };
-            const accept: json.Accept = .{ .ignore_unknown_fields = true };
-            const how: json.ParseOptions = .{ .limits = .sized(values.limit(limit)) };
+            const how: json.ParseOptions = .{ .ignore_unknown_fields = true, .limits = .sized(values.limit(limit)) };
             const Versioned = struct { fmt: u32 };
-            const version = json.parseLeaky(Versioned, arena, bytes, accept, how) catch |err| switch (err) {
+            const version = json.parseLeaky(Versioned, arena, bytes, how) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.MalformedDocument,
             };
             if (version.fmt != document_format) return error.UnsupportedFormat;
-            return json.parseLeaky(Document, arena, bytes, accept, how) catch |err| switch (err) {
+            return json.parseLeaky(Document, arena, bytes, how) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.MalformedDocument,
             };
@@ -2846,10 +2845,12 @@ pub fn Journal(comptime Event: type) type {
         /// The record's line written into `encoding` as strand writes a
         /// `Line`, null optionals included, and left open: the checksum is
         /// its last member. Its shape is the one for what the record is in:
-        /// a batch, a stream, both or neither.
+        /// a batch, a stream, both or neither. What strand holds of a wide
+        /// event while it writes it is on the journal's allocator, and given
+        /// back before this returns.
         fn openLine(self: *const Self, encoding: *Encoding, seq: Seq, at: Time, back_link: u32, event: Event, batch: ?envelope.Batch, place: ?StreamAt) AppendError!json.OpenObject {
             const out = &encoding.output;
-            const value_options: json.WriteOptions = .{ .limits = .sized(values.limit(self.config.max_record_bytes)) };
+            const value_options: json.WriteOptions = .{ .gpa = self.gpa, .limits = .sized(values.limit(self.config.max_record_bytes)) };
             const v = self.config.schema_version;
             return (if (batch) |b| (if (place) |in| json.writeObjectOpen(&out.writer, LineInStreamBatch{
                 .seq = seq.raw(),
@@ -2964,7 +2965,6 @@ pub fn Journal(comptime Event: type) type {
                 Event,
                 arena.?.allocator(),
                 stored[span.from..span.to],
-                .{},
                 eventParse(stored.len),
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -3865,7 +3865,7 @@ pub fn Journal(comptime Event: type) type {
             // past the line in a build that does not check.
             aegis.assert.invariant(ev.from <= ev.to and ev.to <= line.len, "an event's span lies inside the line it was read from");
             if (version == decoding.schema_version) {
-                return json.parseLeaky(Event, arena, line[ev.from..ev.to], .{}, eventParse(line.len)) catch |err| switch (err) {
+                return json.parseLeaky(Event, arena, line[ev.from..ev.to], eventParse(line.len)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.CorruptRecord,
                 };
@@ -3879,7 +3879,7 @@ pub fn Journal(comptime Event: type) type {
         /// The record's `ev` member as its bytes, checked as JSON: a slice of
         /// the record's line, which lasts as long as the record does.
         fn retainedEv(arena: Allocator, ev: Span, line: []const u8) ReadError!Raw {
-            return json.parseLeaky(Raw, arena, line[ev.from..ev.to], .{}, eventParse(line.len)) catch |err| switch (err) {
+            return json.parseLeaky(Raw, arena, line[ev.from..ev.to], eventParse(line.len)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.CorruptRecord,
             };
@@ -3892,7 +3892,7 @@ pub fn Journal(comptime Event: type) type {
                 .json_value => return @unionInit(
                     Event,
                     "unknown",
-                    json.parseLeaky(json.Value, arena, line[ev.from..ev.to], .{}, eventParse(line.len)) catch |err| switch (err) {
+                    json.parseLeaky(json.Value, arena, line[ev.from..ev.to], eventParse(line.len)) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => return error.CorruptRecord,
                     },

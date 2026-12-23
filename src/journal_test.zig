@@ -2365,7 +2365,7 @@ test "a record from an older schema goes through migrate" {
 
         fn f(arena: std.mem.Allocator, from_version: u32, event: chronicle.Raw) Journal.MigrateError!Event {
             if (from_version != 1) return error.Unmigratable;
-            const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}, .{}) catch |err| switch (err) {
+            const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Unmigratable,
             };
@@ -2450,7 +2450,7 @@ test "an older record kept as its bytes is a slice of its line, and checked" {
             fn f(arena: std.mem.Allocator, from_version: u32, event: chronicle.Raw) chronicle.Journal(Keeping).MigrateError!Keeping {
                 if (from_version != 1) return error.Unmigratable;
                 const V1 = union(enum) { created: struct { id: u32, title: []const u8 } };
-                const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}, .{}) catch return error.Unmigratable;
+                const old = strand.json.parseLeaky(V1, arena, event.bytes, .{}) catch return error.Unmigratable;
                 return .{ .created = .{ .id = old.created.id, .name = old.created.title } };
             }
         }.f;
@@ -7655,7 +7655,7 @@ fn fuzzDamage(_: void, c: *shakedown.Case) anyerror!void {
 fn isJson(bytes: []const u8) bool {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    _ = strand.json.parseLeaky(strand.json.Value, arena.allocator(), bytes, .{}, .{}) catch return false;
+    _ = strand.json.parseLeaky(strand.json.Value, arena.allocator(), bytes, .{}) catch return false;
     return true;
 }
 
@@ -8696,11 +8696,38 @@ test "copySince preserves exact migrated Raw bytes" {
     try testing.expect(std.mem.find(u8, batch.records()[0].bytes, "\"ev\":{}") != null);
 }
 
+test "an event of any width is appended and read back as it was given" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    // Two hundred names in one object, more than strand writes without an allocator.
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    for (0..200) |i| try text.writer.print("{c}\"k{d}\":{d}", .{ @as(u8, if (i == 0) '{' else ','), i, i });
+    try text.writer.writeByte('}');
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const value = try strand.json.parseLeaky(strand.json.Value, arena.allocator(), text.written(), .{});
+    const raw = try strand.json.parseLeaky(strand.json.Raw, arena.allocator(), text.written(), .{});
+
+    inline for (.{ value, raw }, .{ "value", "raw" }) |event, name| {
+        const J = chronicle.Journal(@TypeOf(event));
+        const journal = try J.open(testing.allocator, io, try ws.beside(name), .{});
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(1), event, .{});
+        const batch = try journal.copySince(testing.allocator, io, chronicle.beginning);
+        defer batch.deinit();
+        try expect.equalDeep(event, batch.records()[0].event);
+        try testing.expect(std.mem.find(u8, batch.records()[0].bytes, text.written()) != null);
+    }
+}
+
 test "copySince owns dynamic Value keys strings containers and number spelling" {
     const J = chronicle.Journal(strand.json.Value);
     const Migration = struct {
         fn migrate(a: std.mem.Allocator, _: u32, _: chronicle.Raw) J.MigrateError!strand.json.Value {
-            return strand.json.parseLeaky(strand.json.Value, a, "{\"key\":[\"text\",1e2]}", .{}, .{}) catch |err| switch (err) {
+            return strand.json.parseLeaky(strand.json.Value, a, "{\"key\":[\"text\",1e2]}", .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Unmigratable,
             };

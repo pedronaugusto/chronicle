@@ -60,9 +60,9 @@ fn checkEnvelope(line: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const any: json.Accept = .{ .duplicates = null };
+    const Any = json.Reading(.{ .duplicates = .by_type });
     const fields = read({}, line);
-    const parsed = json.parseLeaky(json.Value, a, line, any, .{}) catch {
+    const parsed = Any.parseLeaky(json.Value, a, line, .{}) catch {
         try expect.failure(error.NotRecord, fields);
         return;
     };
@@ -77,10 +77,10 @@ fn checkEnvelope(line: []const u8) !void {
     }
     const found = try fields;
     for (members) |member| inline for (names[0..7]) |name| if (std.mem.eql(u8, member.key, name)) {
-        try expect.equalDeep(member.value, try json.parseLeaky(json.Value, a, @field(found, name).?, any, .{}));
+        try expect.equalDeep(member.value, try Any.parseLeaky(json.Value, a, @field(found, name).?, .{}));
     };
     for (members) |member| if (std.mem.eql(u8, member.key, "ev")) {
-        try expect.equalDeep(member.value, try json.parseLeaky(json.Value, a, line[found.ev.?.from..found.ev.?.to], any, .{}));
+        try expect.equalDeep(member.value, try Any.parseLeaky(json.Value, a, line[found.ev.?.from..found.ev.?.to], .{}));
     };
     const last = if (members.len == 0) null else members[members.len - 1];
     const closes = last != null and std.mem.eql(u8, last.?.key, "c") and last.?.value == .number and json.intOf(u32, last.?.value.number) != null;
