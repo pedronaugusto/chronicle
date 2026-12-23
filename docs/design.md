@@ -302,8 +302,16 @@ end at `last_version` (`maxInt(i64)`); an append that would pass it is
 
 **Where a stream's records are.** The active segment's are kept in memory (the
 book's `placed`, read again from the segment whenever the book may be stale, such
-as after an append that failed). Each sealed segment has a stream index beside it,
-`<base>.sdx`, written when it is sealed: the field index format's exact index
+as after an append that failed). An open reads none of them: the first call that names
+a stream does, so a journal with no streams pays nothing, and damage in that segment is
+refused there. A close that leaves the whole segment durable writes its stream index
+beside it, and a call after the next open takes that one instead of the segment, when the
+`.idx` says these bytes were synced and nothing was appended since. An open that finds no
+such word removes the stream index, durably, before it appends: what a power cut left
+could grow to the length it describes with other records. Each sealed segment has a
+stream index beside it too,
+`<base>.sdx`, written when it is sealed, or by the first lookup that needs it where no
+call had named a stream by then: the field index format's exact index
 named `stream` (below, under Field indexes), its keys the streams' ids, kept
 whole, its extra column each record's version, written under a temporary name
 and renamed into place with no sync. It is read whole through

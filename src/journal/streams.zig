@@ -382,9 +382,13 @@ pub const Book = struct {
     truncations: Truncations = .empty,
     /// Where a stream index is built before it is written.
     buf: std.ArrayList(u8) = .empty,
-    /// Whether `placed` and `last` may not describe the active segment: a
-    /// record whose place could not be noted, a batch taken back. The next
-    /// lookup reads the active segment again first.
+    /// The length of the active segment that the stream index beside it
+    /// describes, where this book was read from one or written to one.
+    filed: ?Bytes = null,
+    /// Whether `placed` and `last` may not describe the active segment: one
+    /// found with records in it that no lookup has asked about, a record
+    /// whose place could not be noted, a batch taken back. The next lookup
+    /// reads the active segment, or its stream index, first.
     stale: bool = true,
 
     pub fn init(gpa: Allocator, heads: u32) Book {
@@ -404,6 +408,7 @@ pub const Book = struct {
     /// Describe an empty active segment named `base`.
     pub fn resetActive(book: *Book, base: Seq) void {
         book.stale = false;
+        book.filed = null;
         book.active_base = base;
         book.placed.clearRetainingCapacity();
         book.last.clearRetainingCapacity();
@@ -422,6 +427,22 @@ pub const Book = struct {
         }
         slot.value_ptr.* = entry.version;
         book.placed.appendAssumeCapacity(.{ .id = slot.key_ptr.*, .entry = entry });
+    }
+
+    /// The active segment `base`, `bytes` long, as `index`, its stream index,
+    /// says it is.
+    pub fn take(book: *Book, base: Seq, bytes: Bytes, index: Index) Allocator.Error!void {
+        book.resetActive(base);
+        errdefer book.stale = true;
+        var it = index.iterator();
+        while (it.next()) |section| for (0..section.len()) |i| try book.place(section.id, section.at(i));
+        // An index is in order of id: `placed` is in the order appended.
+        std.sort.pdq(Placed, book.placed.items, {}, struct {
+            fn before(_: void, a: Placed, b: Placed) bool {
+                return a.entry.seq.compare(b.entry.seq) == .lt;
+            }
+        }.before);
+        book.filed = bytes;
     }
 
     /// Forget the records placed after the first `len`: a batch that was

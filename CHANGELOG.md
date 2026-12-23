@@ -44,6 +44,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `subscribe` over a long history does not hold the journal's lock while it reads: appends go on beside it. The last 1024 records or fewer are handed over under the lock, and so is what is left after four passes over the files.
 - The first append to a new stream, and any lookup of a stream not in memory, no longer reads the stream index of every sealed segment: the filters are kept in memory, under `Options.summary_memory`, and a segment that cannot hold the stream is not opened.
 - With more sealed segments than `Options.summary_memory` has room for, reads by key go on finding most of the summaries that fit: the one dropped is drawn at random. Before, the least recently used was dropped, which was the next one asked for, so every read opened every index file.
+- An open no longer meets a damaged record in the middle of the newest segment, past the records it keeps in memory: it is refused by the read that meets it, as one in an older segment is. `Options.verify = .full` or `verify` reads all of them.
+- Opening a journal that was closed reads its newest records and not its newest segment, whose streams are read by the first call that names one: from the stream index a close now leaves beside it, or from the segment. `refresh`, `reconcile`, `truncateAfter` and `compact` no longer read that segment for its streams either, unless they need them.
 
 ### Fixed
 

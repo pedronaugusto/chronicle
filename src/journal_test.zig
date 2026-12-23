@@ -7879,6 +7879,72 @@ test "sealed and active seeks both read an index and skip the segment prefix" {
     }
 }
 
+test "opening a log that was synced and closed reads its newest records alone, however long its segment is" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    const options: Journal.Options = .{
+        .sync = .on_segment,
+        .tail_records = Records.fromRaw(8),
+        .read_buffer_size = Bytes.fromRaw(4096),
+        .max_segment_bytes = Bytes.fromRaw(1 << 30),
+    };
+    var reads: [2]u64 = undefined;
+    for ([_]u64{ 1_000, 8_000 }, &reads) |count, *read| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..count + 1) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "a name"), .{ .durability = .deferred });
+            try expect.equal(@as(usize, 1), try journal.segmentCount(io));
+        }
+        const before = fio.count(.fileReadPositional);
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        read.* = fio.count(.fileReadPositional) - before;
+        try expect.equal(Seq.fromRaw(count), try journal.lastSeq(io));
+    }
+    // The seven thousand records more are over a hundred and fifty buffers.
+    // The index of them is a few thousand bytes longer, and is read.
+    try testing.expect(reads[1] <= reads[0] + 16);
+}
+
+test "a damaged record in the middle of the newest segment is refused by the read that meets it, not by the open" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    // An entry for each record, or the tail of one would read the others.
+    const options: Journal.Options = .{ .tail_records = Records.fromRaw(1), .index_interval_bytes = Bytes.fromRaw(16) };
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        for (1..7) |id| _ = try journal.append(io, .fromRaw(@intCast(id)), created(@intCast(id), "name"), .{});
+    }
+    const bytes = try ws.read(try ws.segment(1));
+    const changed = std.mem.find(u8, bytes, "{\"seq\":2,").?;
+    bytes[changed + std.mem.find(u8, bytes[changed..], "name").?] = 'N';
+    try ws.write(try ws.segment(1), bytes);
+    // Closed as it was, and with no index to say so.
+    for ([_]bool{ true, false }) |closed| {
+        if (!closed) try ws.root.deleteFile(io, try ws.index(1));
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            try expect.equal(Seq.fromRaw(6), try journal.lastSeq(io));
+            try expect.failure(error.ChecksumMismatch, journal.verify(io));
+            const walk = try journal.replay(io, chronicle.beginning);
+            defer walk.deinit(io);
+            try expect.equal(Seq.fromRaw(1), (try walk.next(io)).?.seq);
+            try expect.failure(error.ChecksumMismatch, walk.next(io));
+        }
+        var full = options;
+        full.verify = .full;
+        try expect.failure(error.ChecksumMismatch, Journal.open(testing.allocator, io, ws.path, full));
+        try testing.expectEqualStrings(bytes, try ws.read(try ws.segment(1)));
+    }
+}
+
 test "opening a log that was synced and closed costs no scan of it, and one closed under .never costs one" {
     const io = testing.io;
     var ws = try Workspace.init("log");

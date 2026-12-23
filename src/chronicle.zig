@@ -12,9 +12,10 @@
 //!
 //! The lines live in a directory of segment files, each named after the first
 //! record in it, beside an index that turns a cursor into a seek and a lock
-//! that keeps a second writer out. Opening a journal reads the newest segment
-//! and one line of each older one, not the log; folding one streams from the
-//! disk a record at a time.
+//! that keeps a second writer out. Opening a journal that was closed reads its
+//! newest records and one line of each segment; one that was not has its
+//! newest segment read once besides, never the log. Folding one streams from
+//! the disk a record at a time.
 //!
 //! The log is the state. Any number of readers fold the same records into
 //! whatever shape they need, from disk at startup and live afterwards, and a
@@ -661,11 +662,16 @@ pub fn Journal(comptime Event: type) type {
         /// record, deleting the newest segment's index (`indexName`) lets the
         /// open drop it: that record is the price.
         ///
-        /// What this reads is the newest segment — bounded by
-        /// `Options.max_segment_bytes` — plus one line of each older segment,
-        /// and it parses only the records that fit in the tail. A record older
-        /// than that is checked when something reads it. Memory is the tail
-        /// plus the largest record, not the log.
+        /// What this reads is one line of each segment and the records that
+        /// fit in the tail, and the newest segment once besides — bounded by
+        /// `Options.max_segment_bytes` — unless its index says that it was
+        /// synced and closed. A record older than the tail is checked when
+        /// something reads it: a damaged one in the middle of the newest
+        /// segment is refused by the read that meets it, as one in an older
+        /// segment is, and `Options.verify = .full` asks for all of them here.
+        /// The first call that names a stream reads the newest segment's
+        /// streams, from the index a close left or from the segment. Memory is
+        /// the tail plus the largest record, not the log.
         ///
         /// The snapshot beside the log is read and checked before anything is
         /// repaired. One that cannot be read refuses the open, no segment and
@@ -1263,7 +1269,8 @@ pub fn Journal(comptime Event: type) type {
         /// This is how a `.read` journal tails a writer in another process. A
         /// `Replay` already reads to the end of every segment it knows about,
         /// so this is what a reader needs when the writer has *rotated*. It
-        /// costs a walk of the newest segment, as `open` does.
+        /// costs what `open` does: a walk of the newest segment, while a
+        /// writer has it open.
         ///
         /// Records it finds after the newest one this journal knew are
         /// handed to every subscribed sink, and a `waitPast` they move past

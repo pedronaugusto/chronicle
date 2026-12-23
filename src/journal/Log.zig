@@ -550,6 +550,10 @@ rotate_requested: bool = false,
 /// two agree again, and left standing by a failure in between. Until a
 /// `reload` gets to its end nothing may be appended, dropped or copied by it.
 rearranging: bool = false,
+/// The length the newest segment was found with, where its index says that a
+/// sync of those bytes returned and is of those records; null where it does
+/// not (`isAsClosed`).
+closed: ?Bytes = null,
 /// A segment has been unlinked and the directory not synced since. The sync
 /// goes before the next unlink; see `dropSegment`.
 unlink_unsynced: bool = false,
@@ -806,6 +810,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     log.name_unsynced = true;
     log.head_unsynced = true;
     log.vouched = false;
+    log.closed = null;
     try log.listSegments(io);
 
     if (log.segments.items.len == 0) {
@@ -824,6 +829,7 @@ fn load(log: *Self, io: Io) OpenError!void {
         log.name_unsynced = false;
         log.head_unsynced = false;
         log.vouched = true;
+        log.closed = log.segments.items[log.segments.items.len - 1].bytes;
         return;
     };
     // Under `Options.sync = .never` nothing asks, until a cursor or a snapshot
@@ -3227,6 +3233,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
     fresh.header_bytes = started.header_bytes;
     fresh.bytes = started.header_bytes;
     log.segments.appendAssumeCapacity(fresh);
+    log.closed = null;
     log.rearranging = false;
 }
 
@@ -3331,6 +3338,7 @@ fn openActive(log: *Self, io: Io) OpenError!void {
                 if (!line.terminated) return error.TruncatedRecord;
                 break :chain (try provenRecord(line.unparsed())).c;
             };
+            if (indexed.synced and indexed.last_checksum == log.chain) log.closed = segment.bytes;
             return;
         }
         const scanned = try (try log.scanSegment(io, segment.*, .newest, null)).settled();
@@ -3389,6 +3397,11 @@ fn resumeActive(log: *Self, io: Io, segment: *Segment, kept: ?Bytes) OpenError!?
     if (kept == null and try log.mayHaveOldIndex(io, segment.*)) {
         log.releaseIndex(io);
         _ = try log.removeIndexes(io, segment.base_seq);
+        try syncDirHandle(io, log.options.blocking, log.dir.borrow().*);
+    } else if (kept == null and !synced and try log.removeFile(io, &segmentName(stream_index_extension, segment.base_seq))) {
+        // So does a stream index a close or a rotation left beside a segment
+        // no index says was synced: what is cut from it, and appended in its
+        // place, may be as long as what the stream index was made from.
         try syncDirHandle(io, log.options.blocking, log.dir.borrow().*);
     }
 
@@ -4065,8 +4078,16 @@ pub fn removeSnapshot(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirErro
 
 /// Whether the newest segment is known to be durable as it stands: its records,
 /// its name and its first line. What its index says of it when it is sealed.
-fn isWholeDurable(log: *const Self) bool {
+pub fn isWholeDurable(log: *const Self) bool {
     return log.isDurable(log.lastSeq()) and !log.name_unsynced and !log.head_unsynced;
+}
+
+/// Whether the newest segment is as it was closed: its index said that these
+/// bytes were synced, and none was appended since. What a close wrote beside
+/// it is of these records then.
+pub fn isAsClosed(log: *const Self) bool {
+    const closed = log.closed orelse return false;
+    return log.segments.items[log.segments.items.len - 1].bytes == closed;
 }
 
 /// Whether every record through `seq` is known to be durable.
@@ -4384,7 +4405,9 @@ pub fn finish(log: *Self, io: Io) Self.FinishError!void {
     }
 }
 
-pub fn deinit(log: *Self, io: Io) void {
+/// `finish` for a log about to be let go (`deinit`), which can fail at nothing:
+/// what does not work is left for the next open to find.
+pub fn close(log: *Self, io: Io) void {
     if (log.active) |*active| {
         // A record that is not in the file is none a sync can answer for.
         var written = true;
@@ -4426,20 +4449,14 @@ pub fn deinit(log: *Self, io: Io) void {
             std.log.debug("optional index maintenance: {t}", .{err});
         };
     }
-    log.release(io);
-    log.* = undefined;
 }
 
-/// Lets go of a log whose open its caller refused, as it was found: nothing
-/// written, the space a writer reserved kept, the index not sealed, the
-/// repairs `load` found (`pending`) not made. A refused open must leave the
-/// files as it found them, and `deinit` is a writer's close, which trims the
-/// reservation.
-pub fn abandon(log: *Self, io: Io) void {
-    log.release(io);
-}
-
-fn release(log: *Self, io: Io) void {
+/// Lets go of the log as it is: nothing written, the space a writer reserved
+/// kept, the index not sealed, the repairs `load` found (`pending`) not made.
+/// A writer's `close` goes before it. A log whose open its caller refused has
+/// none: a refused open must leave the files as it found them, and a close
+/// trims the reservation.
+pub fn deinit(log: *Self, io: Io) void {
     if (log.active) |*active| {
         active.file.deinit(io);
         active.index_file.deinit(io);

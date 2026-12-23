@@ -61,9 +61,12 @@ pub const index_extension = Log.index_extension;
 pub const cursor_extension = Log.cursor_extension;
 
 pub const Verify = enum {
-    /// The newest segment and one line of each older one, which is enough to
-    /// know the sequence runs from the first record to the last without a gap.
-    /// The cost is one segment.
+    /// One line of each segment, which is enough to know the sequence runs
+    /// from the first record to the last without a gap, and the newest
+    /// records, as many as the tail keeps. The newest segment is read once
+    /// besides, unless its index says that it was synced and closed. A
+    /// damaged record further back, in the newest segment as in an older one,
+    /// is refused by the read that meets it. The cost is one segment at most.
     quick,
     /// Every record of every segment, through the checks a replay makes: the
     /// checksum, the envelope, the schema version and the sequence. The cost
@@ -860,7 +863,7 @@ pub fn Journal(comptime Event: type) type {
                 // No other task has the journal yet, and a refused open leaves
                 // the log as it found it.
                 const s = self.state.teardown();
-                s.log.abandon(io);
+                s.log.deinit(io);
                 self.release(s);
             }
             {
@@ -900,6 +903,7 @@ pub fn Journal(comptime Event: type) type {
             if (s.log.write_failed) return error.WriteFailed;
             errdefer s.log.write_failed = true;
             try s.log.finish(io);
+            self.fileStreams(s, io);
         }
 
         pub fn deinit(self: *Self, io: Io) void {
@@ -908,19 +912,21 @@ pub fn Journal(comptime Event: type) type {
             var guard = self.state.acquireUncancelable(io);
             defer guard.deinit(io);
             const s = guard.value();
+            s.log.close(io);
+            self.fileStreams(s, io);
             s.log.deinit(io);
             self.release(s);
         }
 
         /// `deinit` for a journal whose open its caller refused: the log let
-        /// go as it was found (`Log.abandon`).
+        /// go as it was found, not closed (`Log.close`).
         fn abandon(self: *Self, io: Io) void {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             var guard = self.state.acquireUncancelable(io);
             defer guard.deinit(io);
             const s = guard.value();
-            s.log.abandon(io);
+            s.log.deinit(io);
             self.release(s);
         }
 
@@ -3046,8 +3052,7 @@ pub fn Journal(comptime Event: type) type {
             } else if (s.log.baseSeq() != s.seq) {
                 return error.DiscontinuousSeq;
             }
-            // Before the tail is taken: a failure here leaves the old one.
-            try self.rescanStreams(s, io);
+            forgetStreams(s);
             s.tail.deinit(self.gpa);
             s.tail = rebuilt;
         }
@@ -3459,7 +3464,10 @@ pub fn Journal(comptime Event: type) type {
         /// Note a record just staged: a stream's record joins the active
         /// segment's, and a segment the log has just sealed gets its stream
         /// index. Never fails: what cannot be noted leaves the book stale,
-        /// and the next lookup reads the active segment again.
+        /// and the next lookup reads the active segment again. A segment
+        /// sealed while the book is stale gets none, and the first lookup
+        /// that needs it builds it: a journal nobody asks for a stream
+        /// spends nothing on them.
         fn noteStaged(self: *Self, s: *State, io: Io, place: ?StreamAt, seq: Seq, line_len: usize) void {
             const book = &s.streams;
             const segments = s.log.segments.items;
@@ -3468,7 +3476,15 @@ pub fn Journal(comptime Event: type) type {
                 return;
             }
             const active = segments[segments.len - 1];
-            if (!book.stale and active.base_seq != book.active_base) self.sealStreams(s, io);
+            if (active.base_seq != book.active_base) {
+                if (!book.stale) self.sealStreams(s, io) else if (active.base_seq == seq) {
+                    // The first record of a segment: the book is of this one
+                    // whole from here on. The one before it was not listed,
+                    // so a head from an older one may not be the newest.
+                    book.heads.clear();
+                    book.resetActive(active.base_seq);
+                }
+            }
             if (book.stale) return;
             const in = place orelse return;
             const offset = active.bytes.sub(.fromRaw(line_len + 1)) catch {
@@ -3496,6 +3512,27 @@ pub fn Journal(comptime Event: type) type {
             book.resetActive(segments[segments.len - 1].base_seq);
         }
 
+        /// Leave the newest segment's stream index beside it, for the next
+        /// open to take (`takeStreams`): once the segment is closed, and only
+        /// when every byte of it is durable, or what a power cut leaves of it
+        /// could grow to the same length with other records. Nothing is
+        /// written where no lookup asked for a stream, nor over one that says
+        /// the same.
+        fn fileStreams(self: *Self, s: *State, io: Io) void {
+            const book = &s.streams;
+            if (self.config.access == .read or book.stale or s.log.write_failed or s.log.active == null) return;
+            const segments = s.log.segments.items;
+            const active = segments[segments.len - 1];
+            if (active.base_seq != book.active_base or active.count().eql(values.no_records) or !s.log.isWholeDurable()) return;
+            if (book.filed) |bytes| if (bytes == active.bytes) return;
+            self.writeStreamIndex(s, io, active, book.placed.items) catch |err| {
+                // A cache: the next open that needs it reads the segment.
+                std.log.debug("optional stream index maintenance: {t}", .{err});
+                return;
+            };
+            book.filed = active.bytes;
+        }
+
         fn writeStreamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment, placed: []const streams.Placed) (Allocator.Error || Log.WriteFileError)!void {
             const buf = &s.streams.buf;
             try streams.encode(self.gpa, segment.base_seq, segment.bytes, placed, buf);
@@ -3509,21 +3546,9 @@ pub fn Journal(comptime Event: type) type {
         /// beside it, when the journal writes). Null for a segment holding
         /// no stream's record.
         fn streamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment) ReadError!?streams.Index {
+            if (try self.streamIndexBeside(s, io, segment)) |index| return self.keepStreamFilter(s, segment, index);
             const of: streams.Index.Of = .{ .base_seq = segment.base_seq, .bytes = segment.bytes };
             const name = Log.segmentName(Log.stream_index_extension, segment.base_seq);
-            // An index is never longer than its segment and a header: each
-            // record it places took more bytes in the segment than its
-            // entry does. A longer file is not its index.
-            const limit = segment.bytes.add(.fromRaw(4096)) catch values.furthest;
-            if (aegis.own.readFile(io, s.log.dir.borrow().*, &name, self.gpa, limit)) |bytes| {
-                if (streams.Index.parse(.init(bytes), of)) |index| {
-                    return self.keepStreamFilter(s, segment, index);
-                } else |_| self.gpa.free(bytes);
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
-                else => {},
-            }
 
             // Built from the segment: each line's place in its stream.
             var ids: std.heap.ArenaAllocator = .init(self.gpa);
@@ -3560,6 +3585,25 @@ pub fn Journal(comptime Event: type) type {
             return self.keepStreamFilter(s, segment, index);
         }
 
+        /// The stream index beside `segment`, owned by the caller, when there
+        /// is one that describes its bytes.
+        fn streamIndexBeside(self: *Self, s: *State, io: Io, segment: Log.Segment) (Allocator.Error || Io.Cancelable)!?streams.Index {
+            const name = Log.segmentName(Log.stream_index_extension, segment.base_seq);
+            // An index is never longer than its segment and a header: each
+            // record it places took more bytes in the segment than its
+            // entry does. A longer file is not its index.
+            const limit = segment.bytes.add(.fromRaw(4096)) catch values.furthest;
+            const bytes = aegis.own.readFile(io, s.log.dir.borrow().*, &name, self.gpa, limit) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => return null,
+            };
+            return streams.Index.parse(.init(bytes), .{ .base_seq = segment.base_seq, .bytes = segment.bytes }) catch {
+                self.gpa.free(bytes);
+                return null;
+            };
+        }
+
         /// `index`, just read or built, handed on once its filter is kept for
         /// the lookups after this one. Null, and the index given back, when
         /// the segment holds no stream's record: its filter admits none.
@@ -3588,26 +3632,41 @@ pub fn Journal(comptime Event: type) type {
             return .{ .base_seq = segment.base_seq.raw(), .segment_bytes = segment.bytes.raw(), .index = std.math.maxInt(u32) };
         }
 
+        /// The book of a log just read: no head kept, since what the segments
+        /// hold may have changed, and the active segment's streams read when
+        /// something first asks for one (`freshStreams`).
+        fn forgetStreams(s: *State) void {
+            const book = &s.streams;
+            book.heads.clear();
+            book.stale = true;
+            const segments = s.log.segments.items;
+            if (segments.len == 0) return book.resetActive(values.beginning);
+            const active = segments[segments.len - 1];
+            // One with no records has none to read.
+            if (active.count().eql(values.no_records)) book.resetActive(active.base_seq);
+        }
+
         /// Read the active segment's records in streams again, if the book
-        /// may not describe them.
+        /// may not describe them. Damage in that segment is met here.
         fn freshStreams(self: *Self, s: *State, io: Io) ReadError!void {
             if (!s.streams.stale) return;
             try self.rescanStreams(s, io);
         }
 
-        /// The book from the files: the active segment's streams read again,
-        /// and no head kept, since what the segments hold may have changed.
+        /// The book from the files: the active segment's streams, from the
+        /// stream index a close left where it is as it was closed, and else
+        /// from its records. No head is kept, since what the segments hold
+        /// may have changed.
         fn rescanStreams(self: *Self, s: *State, io: Io) ReadError!void {
-            _ = self;
             const book = &s.streams;
-            book.heads.clear();
-            book.stale = true;
+            forgetStreams(s);
+            if (!book.stale) return;
             const segments = s.log.segments.items;
-            if (segments.len == 0) {
-                book.resetActive(values.beginning);
-                return;
-            }
             const active = segments[segments.len - 1];
+            if (s.log.isAsClosed()) if (try self.streamIndexBeside(s, io, active)) |index| {
+                defer index.deinit(self.gpa);
+                return book.take(active.base_seq, active.bytes, index);
+            };
             book.resetActive(active.base_seq);
             errdefer book.stale = true;
             var scan = try s.log.scanIdle();
@@ -3615,6 +3674,8 @@ pub fn Journal(comptime Event: type) type {
             if (!try s.log.scanAtInto(io, &scan, active.base_seq, values.no_bytes)) return;
             while (try scan.next(io)) |line| {
                 const header = try line.parse({}, parseHeader);
+                // A reader's file may have grown past what it has taken in.
+                if (header.seq.compare(active.last_seq) == .gt) break;
                 const in = header.in_stream orelse continue;
                 const bytes = line.readForParse();
                 try book.place(bytes[in.id.from..in.id.to], .{ .version = in.version, .seq = header.seq, .offset = scan.line_start });

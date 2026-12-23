@@ -312,6 +312,71 @@ test "a stream no segment holds is looked up in the filters kept in memory, howe
     }
 }
 
+test "a clean close leaves the newest segment's stream index, and the first call after an open takes it" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    // An entry for each record, or the open's tail of one would read the others.
+    const options: Journal.Options = .{ .tail_records = .fromRaw(1), .index_interval_bytes = .fromRaw(16) };
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, options);
+        defer journal.deinit(io);
+        for (0..6) |i| _ = try journal.append(io, .fromRaw(0), deposit(@intCast(1000 + i)), .{ .stream = .{ .id = stream(if (i % 2 == 0) "even" else "odd") } });
+    }
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    var name: [64]u8 = undefined;
+    // A record changed since: what reads the segment is refused, and only that.
+    const segment = try dir.readFileAlloc(io, &chronicle.segmentName(.fromRaw(1)), testing.allocator, .unlimited);
+    defer testing.allocator.free(segment);
+    segment[std.mem.find(u8, segment, ":1002}").? + 1] = '9';
+    try dir.writeFile(io, .{ .sub_path = &chronicle.segmentName(.fromRaw(1)), .data = segment });
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, options);
+        defer journal.deinit(io);
+        try expect.equal(StreamVersion.fromRaw(3), try journal.streamVersion(io, stream("even")));
+        try expect.equal(StreamVersion.fromRaw(3), try journal.streamVersion(io, stream("odd")));
+        var buf: [4]u32 = undefined;
+        try expect.equalSlices(u32, &.{ 1001, 1003, 1005 }, try amounts(journal, "odd", chronicle.no_version, &buf));
+    }
+    // Without it, the first call that names a stream reads the segment.
+    try dir.deleteFile(io, sdxName(&name, 1));
+    const journal = try Journal.open(testing.allocator, io, place.path, options);
+    defer journal.deinit(io);
+    try expect.equal(Seq.fromRaw(6), try journal.lastSeq(io));
+    try expect.failure(error.ChecksumMismatch, journal.streamVersion(io, stream("odd")));
+}
+
+test "the newest segment's stream index goes when nothing says the segment was synced, and is not taken past an append" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, .{});
+        defer journal.deinit(io);
+        for (0..3) |i| _ = try journal.append(io, .fromRaw(0), deposit(@intCast(i)), .{ .stream = .{ .id = stream("s") } });
+    }
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    var name: [64]u8 = undefined;
+    try dir.access(io, sdxName(&name, 1), .{});
+    {
+        // It stays for a journal that appends to no stream, and says less than there is.
+        const journal = try Journal.open(testing.allocator, io, place.path, .{});
+        defer journal.deinit(io);
+        _ = try journal.append(io, .fromRaw(0), deposit(3), .{});
+        _ = try journal.append(io, .fromRaw(0), deposit(4), .{ .stream = .{ .id = stream("s"), .expect = .{ .exact = .fromRaw(3) } } });
+        try expect.equal(StreamVersion.fromRaw(4), try journal.streamVersion(io, stream("s")));
+    }
+    try dir.access(io, sdxName(&name, 1), .{});
+    // As a writer that was killed leaves it: an index that says nothing yet.
+    try dir.writeFile(io, .{ .sub_path = &chronicle.indexName(.fromRaw(1)), .data = "" });
+    const journal = try Journal.open(testing.allocator, io, place.path, .{});
+    defer journal.deinit(io);
+    try expect.failure(error.FileNotFound, dir.access(io, sdxName(&name, 1), .{}));
+    try expect.equal(StreamVersion.fromRaw(4), try journal.streamVersion(io, stream("s")));
+}
+
 test "a batch into a stream takes its next versions, all or none" {
     const io = testing.io;
     var place = try Place.init();
