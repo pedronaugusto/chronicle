@@ -998,6 +998,7 @@ const Reopened = struct {
             }
             // Every state was tried.
             try testing.expect(count < 512);
+            try testing.expect(!states.bounded);
         }
     }
 };
@@ -1123,6 +1124,7 @@ fn everyCrashOfTheNextOpen(start: Reopened, before: ?shakedown.Sim.Fs.Snapshot, 
             try from.everyPowerCut(disk, &seen);
         }
         try testing.expect(count < 512);
+        try testing.expect(!states.bounded);
     }
     // The shards are of points there are.
     try testing.expect(at > shard.count);
