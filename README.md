@@ -77,9 +77,9 @@ chronicle depends on a pinned strand package for record encoding and decoding: a
 the expected shape, and a type with a meaning of its own declares strand's
 `strandSerialize` and `strandDeserialize`. A journal
 takes an allocator that must outlive it and owns a directory, active segment files, a
-bounded in-memory tail and a mutex. Journal, replay, tailer, copied batch and
+bounded in-memory tail and a mutex. Journal, replay, follower, tailer, copied batch and
 reader-list results are opaque pointer owners: release each exactly once. Release
-replays and tailers before the journal. `finish` makes the active segment durable and
+replays, followers and tailers before the journal. `finish` makes the active segment durable and
 reports what failed, leaving the journal open; `deinit` releases it, writing the same as
 best it can.
 
@@ -88,10 +88,11 @@ Unix epoch). With the default `sync = .always`, it syncs the record before publi
 or returning its sequence number; `appendAll` shares a record sync across a batch. A `.group` batch cut by a crash leaves a prefix; an
 `.atomic` batch names its first and last records in each of its records, stays in one
 segment, and is dropped whole by an open that finds the log ending inside it. Readers
-beside the writer read an atomic batch only once it is whole. `appendIf` and
-`appendAllIf` append only while the newest record is still the one the caller expected,
-and otherwise return `error.WrongExpectedSeq` with the newest sequence number.
-`appendDeferred` publishes before durability and requires a later flush. The
+beside the writer read an atomic batch only once it is whole. With `.expect`, either
+appends only while the newest record is still the one the caller expected, and otherwise
+returns `error.WrongExpectedSeq`; `.diagnostics` then says what the newest is. With
+`.durability = .deferred`, either publishes at once and syncs nothing: the records are
+durable with the next append that is, a rotation, a snapshot or `finish`. The
 `.on_segment` policy syncs at sealing and at `finish`; `.never` leaves record writeback to the
 operating system. Structural replacement flushes still apply under both policies. After a
 power cut a `.never` journal may not open; `.on_segment` is the cheap policy whose journal
@@ -131,10 +132,11 @@ what the disk may have lost again. The next open cannot know of a failed sync: r
 stop using the journal, before going on. Schema versions newer than
 the reader are refused; older records require a migration hook or an `unknown` arm.
 
-Many streams share one journal, as an event store's do. `appendTo` and `appendAllTo`
-append into a `chronicle.Stream` at its next versions only while the stream holds what the
-caller expected (`.any`, `.no_stream`, `.exists`, or `.exact` with a version), and
-otherwise return `error.WrongExpectedVersion` and write nothing. A stream's id is 1 to 255
+Many streams share one journal, as an event store's do. With `.stream = .{ .id = stream,
+.expect = ... }`, `append` and `appendAll` append into a `chronicle.Stream` at its next
+versions only while the stream holds what the caller expected (`.any`, `.no_stream`,
+`.exists`, or `.exact` with a version), and otherwise return `error.WrongExpectedVersion`
+and write nothing. A stream's id is 1 to 255
 bytes of printable ASCII without `"` or `\`, so it has one spelling in JSON. Each record
 carries its stream and `StreamVersion` (`s`, `sv`) inside its checksum, and a global
 `replay` sees them in `Record.stream`. `readStream` reads one stream oldest first. Beside
@@ -168,9 +170,16 @@ sealed before an index was declared, or before its version was raised, has none)
 `indexStatus` counts per index the segments with and without one. A read by key is not ended by a compaction
 beside it: it reads the records compaction keeps.
 
-`subscribe` streams disk history and then live appends through the same sink under the
-journal lock. Sink records last for the callback, which must not call back into the
-journal. Replay records last until the next read, re-arm or replay release. `position`
+`subscribe` streams disk history and then live appends through the same sink. A long
+history is read without the journal lock, so appends go on beside it. A `Sink` is embedded
+in the fold it feeds; its records last for the callback, which must not call back into the
+journal. A sink may fail, and the append stands: the sink is then stale, which
+`status().stale_sinks` counts, and `recover` hands it what it missed, or has it start
+again through its `resetFn`. Where the history it needs was compacted away or cut, that is
+`error.HistoryDropped` or `error.HistoryRewritten`, never a fold that is silently partial.
+`follow` returns a reader that goes on as the log grows, across compactions: `wait` waits
+for the next record, and `lost` names the first of those removed before it read them.
+Replay records last until the next read, re-arm or replay release. `position`
 and `rearmAt` resume a replay after validating its prior record; changed history can
 yield `StalePosition`. `copySince` returns an independent owned batch from the memory
 tail; check `complete()` before treating it as the whole interval.
@@ -182,8 +191,11 @@ integer, and `chronicle.beginning` is the place before the first record, which a
 that has handled nothing stands at. Arithmetic on them is checked in every build. What the
 package reads raw, and why, is in [docs/design.md](docs/design.md).
 
-Snapshots store caller-supplied state bytes and the sequence they cover. Restore the
-bytes, then replay after that sequence. Named tailers persist committed cursors.
+Snapshots store caller-supplied state bytes and the sequence they cover. `loadSnapshot`
+hands one out at any time: restore the bytes, then subscribe after that sequence. `open`
+refuses a journal whose snapshot cannot be read, and leaves every record as it was, since
+after a compaction the snapshot is the only copy of the start; `.check_snapshot = false`
+opens it for the records that are left. Named tailers persist committed cursors.
 Compaction, segment removal and backup are explicit calls; the journal does not decide
 which history a reader may discard. [examples/migrate.zig](examples/migrate.zig)
 exercises schema migration.

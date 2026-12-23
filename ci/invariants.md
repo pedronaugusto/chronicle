@@ -1,11 +1,30 @@
 # Journal invariants
 
-- The public journal, batches, replay walks, tailers and reader lists are opaque
+- The public journal, batches, replay walks, followers, tailers and reader lists are opaque
   owners at stable allocated addresses. Each is released once, after its users
   stop. The implementation's lock, an aegis `BlockingGuarded` over one `State`,
-  protects the journal sequence, tail, sinks, persistence failure flag, nudge
-  count, log and the buffers records are written through, and is reachable only
-  through a guard. `waitPast` waits on an aegis `Condition` associated with it.
+  protects the journal sequence, tail, sinks and their positions, persistence
+  failure flag, nudge count, count of rearrangements, log and the buffers records
+  are written through, and is reachable only through a guard. `waitPast` waits on
+  one aegis `Condition` associated with it, with one deadline taken before it
+  first waits; `recover` and `unsubscribe` wait on another, `recovered`, for a sink
+  another task is bringing on.
+- A sink is handed a record only when it is the next after its own position, which
+  moves only when the call succeeded. No sink's failure is an append's, and an
+  append reads no file for a sink. A sink is called by one task at a time: by
+  whoever holds the lock, or by the `subscribe` or `recover` that has it, and by
+  nobody once `unsubscribe` has returned.
+- A sink whose next record was removed is `HistoryDropped`. One that had a record
+  a truncation cut is stale until `recover` starts it again, or says
+  `HistoryRewritten` where it has no `resetFn`.
+- A walk made without the lock for a sink or a follower ends at the newest record
+  published when it was chosen. Its failure is reported only if `State.moves` has
+  not changed since; the count is bumped, under the lock, before the records in
+  the files are cut, rewritten, removed or read again.
+- A follower returns each record after its cursor in order, or names the first one
+  missing. The record after the last returned links back to it.
+- A writer's open checks the snapshot before it cuts, trims or removes anything; one
+  that is refused leaves every record, snapshot and cursor file as it was.
 - Records are newline-delimited JSON. Sequence numbers are positive signed-64
   integers, advance without gaps, and link each CRC32C checksum to the preceding
   record or segment root. Atomic batch bounds contain the record's sequence and

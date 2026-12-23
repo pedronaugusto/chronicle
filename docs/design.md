@@ -17,8 +17,8 @@ number could stand where an offset was wanted and compile. They are
 - `Seq` (`aegis.id.Id`): a position in the sequence. Record 1 is the first of a
   journal that has never been compacted, and zero is the place before it, which
   `beginning` names. It has equality and an order, and nothing else: it cannot
-  be added to a count or passed for a byte offset. A cursor, an `Expected.last`,
-  a snapshot's `seq`, a segment's name and a record's number are all `Seq`.
+  be added to a count or passed for a byte offset. A cursor, what an append
+  expects, a snapshot's `seq`, a segment's name and a record's number are all `Seq`.
 - `Bytes` (`aegis.units.Bytes`): a length or an offset in a file or a buffer,
   and every size in `Options`.
 - `Records` (`aegis.units.Count`): how many records, whether a segment's limit,
@@ -135,8 +135,8 @@ batch. A record without `u` says that everything before its commit is durable. S
 
 - A record appended on its own under `.always`, and an atomic batch after a synced
   record, carry nothing.
-- The records of a `.group` batch after its first, the records after an
-  `appendDeferred`, those of `.on_segment` after the first of a segment, and nearly all of
+- The records of a `.group` batch after its first, the records after a
+  deferred append, those of `.on_segment` after the first of a segment, and nearly all of
   `.never` carry it.
 - The first record of a segment comes after the rotation, which syncs what is before it
   and the new name, or under `.never` neither. So whether a record starts a segment is
@@ -161,7 +161,7 @@ sync after a kill, once in an open, and only in one that appends. The same goes 
 first record into a segment that holds nothing but its header, or nothing but records
 with `u`.
 
-A record appended by `appendDeferred` as the first of such an open carries `u`: it waits
+A record appended with `.durability = .deferred` as the first of such an open carries `u`: it waits
 for no sync. A stub says nothing: its record's `u` went with its event.
 
 Not covered, since the files cannot say it, and each taken for durable:
@@ -474,30 +474,33 @@ the early seals for `index_memory`.
 
 Everything about a journal that changes once it is open sits in one `State`
 (`journal.zig`) behind aegis's `BlockingGuarded`: the log and its segments, the
-tail, the sinks, the newest sequence number, the failed-write latch, the nudge
-count and the buffers a record is written through. `BlockingGuarded` is an
+tail, the sinks and how far each has got, the newest sequence number, the
+failed-write latch, the nudge count, the count of times the records were moved and
+the buffers a record is written through. `BlockingGuarded` is an
 `Io.Mutex` that owns its data: there is no way to the state but a guard, and a
 guard is released explicitly with the `Io` it was taken with. What does not
 change after open, the allocator and the `Options`, is read without it.
 
 Because the state is only reachable through a guard, a helper that needs the lock
 says so in its signature and cannot be called without one. A method that only
-reads or changes state is a method of `State` (`expect`, `tailSince`, `clearTail`,
+reads or changes state is a method of `State` (`feed`, `tailSince`, `clearTail`,
 `dropTailBefore`, `unstage`); one that also needs the allocator or the options
 takes the journal and the state (`fillTail`, `encode`, `publish`, `deliver`).
-These used to be marked by a comment, "called under the lock", that the tests and
-the thread sanitizer held; the compiler holds it now.
 
 ### The wait
 
-`waitPast` is the one place a task lets the lock go and takes it back, and it does
-so through aegis's `Condition`:
+`waitPast` lets the lock go and takes it back, and it does so through aegis's
+`Condition`:
 
 ```zig
+const deadline = timeout.toDeadline(io);
 while (values.atMost(guard.value().seq, cursor) and guard.value().nudges == nudged) {
-    self.changed.wait(io, &guard, .none) catch ...;
+    guard.wait(&self.changed, io, deadline) catch ...;
 }
 ```
+
+The deadline is taken once, before the loop: a wake that was for nothing does not
+start the timeout again.
 
 `wait` registers the waiter, releases the guard's lock, parks, and returns with the
 lock held again on every path, a cancellation included. A borrow of the state does
@@ -506,19 +509,19 @@ An append or a nudge broadcasts under the lock, after it has published what the
 reader is waiting for, so a reader that has checked and not yet parked cannot be
 missed: it registers before it lets the lock go.
 
-This replaced a futex word, a waiter count and a count of wakes that the package
-kept for itself, written when Zig 0.16's `Io.Condition` lost a cancel that landed
-in the same instant as a broadcast. The condition aegis ships looks for a pending
-cancellation before it parks and after it wakes, and forwards a signal it was
-given if it is canceled, which is the contract that code was written to have;
+The condition looks for a pending cancellation before it parks and after it wakes,
+and forwards a signal it was given if it is canceled;
 `a reader stopped as a record arrives is stopped` runs three thousand rounds of
 exactly that race against it. Its waiter registry is unlimited here (`changed` is
 made with the largest limit): a waiter is a caller's stack frame, so the callers
 bound it, and `waitPast` has no error to report a limit with.
 
+`recover` and `unsubscribe` wait the same way on a second condition, `recovered`,
+for a sink that another task is subscribing or recovering.
+
 An append that nobody waits on costs the condition's own lock taken and released,
 and no system call; the suite counts the `Io`'s futex calls through shakedown's
-`FaultIo` to hold that, in place of the counters the journal used to keep for it.
+`FaultIo` to hold that.
 
 ### What takes the lock for no state
 
@@ -527,6 +530,56 @@ are fixed at open; a tailer's committed cursor moves only under its own `commit`
 which holds the lock). They take it anyway: an observation of the journal waits its
 turn and is canceled there like every other call, and the tests hold the lock to
 prove that.
+
+## A sink's place
+
+`journal/subscriptions.zig` holds, for each sink, the last record it has and
+whether it can be relied on, and does no I/O. A record goes to a sink only if it is
+the next after the sink's own place, and the place moves only when the call
+succeeded. So one sink's failure is its own: the others are handed the record, and
+the append that made it returns, since the record is committed.
+
+**An append feeds sinks from the tail and nowhere else.** One that failed is offered
+its record again with the next append, for as long as the tail holds it; one the tail
+does not reach back to waits for `recover`. What an append costs for a sink that is
+behind is bounded by `tail_records` and `tail_bytes`, never by the history.
+
+**A fold with a `resetFn` is void once a call to it failed.** It may have changed half
+of itself, so nothing is handed to it until `recover` has it start again. That runs in
+`recover` and not in the next append, which would hold the lock for the whole history,
+and which may be hours away while the fold is read. A fold without one promises to be
+as it was before the record it failed at.
+
+**What is gone is an error.** A sink whose next record was compacted away is
+`HistoryDropped`, at `subscribe` too, from `beginning` as from anywhere else. One that
+had a record a `truncateAfter` cut is stale from the cut: its number will be another
+record's. A stale sink does not hold a compaction back, or a broken fold would let the
+log grow for ever.
+
+**A long history is read without the lock.** `subscribe` and `recover` have the sinks
+to themselves, on places of their own, and walk the files pass after pass while
+appends go on: each pass is chosen under the lock and ends at the newest record
+published then. Once at most 1024 records are left, or four passes were made, the rest
+is handed on under the lock, in the hold that gives the sinks back, so the next append
+follows the last record read. A pass that fails is an error only if the journal has
+not moved its records since the pass was chosen (`State.moves`); if it has, the next
+pass begins where that one got to. A cut made meanwhile is noted with the sink and
+looked at before each pass and at the end. It is held against any sink that is past
+it: a record read during the cut may be the one that was cut or the one that took its
+number, and the walk cannot say which.
+
+## A follower
+
+`follow` is `replay` that goes on. Each pass is a walk bounded by the newest record
+published, so bytes a failed write left are never read as records. Between passes it
+keeps the last record's place, number and checksum: the place finds the next record
+without a search, and where a compaction moved it, the number does. The checksum is
+what tells a history that was cut and grown again: the record after the last one read
+links back to it, or its segment's root does, and a compaction keeps both.
+
+It reports removed records through `lost` and not as an error, because the reader goes
+on. Once the record after its own has been removed as well, no link names its record,
+and a cut before that is reported as records lost.
 
 ## What was left out, and why
 
@@ -537,7 +590,7 @@ prove that.
   would need durability and recovery of its own, and pruning by summaries keeps
   reads of selective keys close to it.
 - **Unique constraints.** A journal records what happened; uniqueness is the
-  application's, through `appendIf`.
+  application's, through an append's `.expect`.
 
 - **`own.Owned` for an encoded record.** A `Built` record's arena moves from a
   local to the tail array, whose elements are moved by `removePrefix`, or is

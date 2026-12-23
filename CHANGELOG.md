@@ -6,6 +6,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `append` takes `AppendOptions` last, and `appendAll` takes `AppendAllOptions` where it took a `Commit`: `append(io, at, event, .{})`, `appendAll(io, entries, .{ .commit = .atomic })`. Both return `Appended`, whose number is `.seq`.
+- `appendDeferred` is gone: `append(io, at, event, .{ .durability = .deferred })`.
+- `appendIf` is gone: `append(io, at, event, .{ .expect = seq })`.
+- `appendAllIf` is gone: `appendAll(io, entries, .{ .expect = seq })`.
+- `appendTo` is gone: `append(io, at, event, .{ .stream = .{ .id = stream, .expect = expected } })`.
+- `appendAllTo` is gone: `appendAll(io, entries, .{ .stream = .{ .id = stream, .expect = expected } })`.
+- `Expected` is gone: the `expect` option says what the newest record must be, and what was found is in `AppendDiagnostics.newest`, which the `diagnostics` option points at.
+- `AppendIfError` and `StreamAppendError` are gone: `AppendError`, which holds the expectation errors and those of reading the stream indexes.
+- `Appended.version` is optional: null when no stream was named.
+- `openWithSnapshot` is gone: `open`, then `loadSnapshot(gpa, io)`.
+- `Opened` and `OpenWithSnapshotError` are gone: `open` returns the journal and `loadSnapshot` the snapshot, each with an error set of its own, `OpenError` and `LoadSnapshotError`.
+- `OpenError` holds `CorruptSnapshot` and `SnapshotTooLarge`. `refresh`, `reconcile` and the seeks return `RefreshError`, which does not.
+- `open` refuses a journal whose snapshot cannot be read, before it repairs anything; `.check_snapshot = false` opens it.
+- `Sink.ctx` and `Sink.f` are gone: embed the `Sink` in the fold, set `applyFn`, and find the fold with `@fieldParentPtr`. `applyFn` takes the `Io` too, and may fail. A fold whose bytes are its snapshot keeps them in a struct apart from the sink, which holds addresses.
+- `subscribe` takes a slice of sink pointers and a cursor: `subscribe(io, &.{&fold.sink}, chronicle.beginning)`.
+- `subscribeFrom` is gone: `subscribe(io, &.{&fold.sink}, from)`.
+- `subscribeAll` and `subscribeAllFrom` are gone: `subscribe(io, &sinks, from)`.
+- `subscribe` from `beginning` on a log whose start is gone is `error.HistoryDropped`, as from any other cursor. A fold that wants what is left passes `try (try journal.oldestSeq(io)).predecessor()`.
+- `unsubscribe` takes the sink's pointer, returns nothing and cannot be canceled.
+- After `truncateAfter`, a sink that had a cut record is stale until `recover`.
+- `waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
+
+### Added
+
+- Options for an append: `expect`, `stream`, `durability` and `diagnostics`, any of them together, for one record and for a batch. A refused append fills `AppendDiagnostics` with the newest sequence number and the stream's version, read under the lock that refused it. A batch may be `.deferred` as a record may.
+- A sink may fail (`SinkError`), and the append that called it stands. The sink is then stale: `Status.stale_sinks` counts it, the others are handed the record all the same, and the next append offers it that record again from memory. `Sink.resetFn` is for a fold that may be left half changed: it is called no more until `recover` has it start again, from the snapshot or from nothing.
+- `recover(io, sinks)` brings stale sinks to the newest record, from the disk where memory no longer reaches, and returns `RecoverError`: a sink's own error, `HistoryDropped` where a `compact` or `dropSegmentsBefore` removed records it needs, or `HistoryRewritten` where a `truncateAfter` cut one it had and it has no `resetFn`.
+- `follow(io, from)` returns a `Follower`: `next` gives the next published record or null, across compactions, `wait` waits for one with a timeout, `lost` names the first record missing before the last one returned, and `cursor` is where it stands. A `truncateAfter` that cut a record it had returned is `error.HistoryRewritten`.
+- `loadSnapshot(gpa, io)` hands out the snapshot at any time, while the journal is written too.
+- `Options.check_snapshot`: whether `open` reads and checks the snapshot before it repairs anything. On by default.
+
+### Changed
+
+- A `subscribe` over a long history does not hold the journal's lock while it reads: appends go on beside it. The last 1024 records or fewer are handed over under the lock, and so is what is left after four passes over the files.
+
+### Fixed
+
+- A `truncateAfter` no longer leaves a sink holding a record that was cut and then handed the one that took its number.
+- A `subscribe` no longer fails for a record another sink had not been handed: each has its own position.
+- A sink is never moved past records a compaction removed before it was handed them: it is stale, and `recover` says `HistoryDropped`.
+
 ## [0.12.0] - 2026-12-22
 
 ### Breaking
