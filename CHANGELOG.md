@@ -46,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With more sealed segments than `Options.summary_memory` has room for, reads by key go on finding most of the summaries that fit: the one dropped is drawn at random. Before, the least recently used was dropped, which was the next one asked for, so every read opened every index file.
 - An open no longer meets a damaged record in the middle of the newest segment, past the records it keeps in memory: it is refused by the read that meets it, as one in an older segment is. `Options.verify = .full` or `verify` reads all of them.
 - Opening a journal that was closed reads its newest records and not its newest segment, whose streams are read by the first call that names one: from the stream index a close now leaves beside it, or from the segment. `refresh`, `reconcile`, `truncateAfter` and `compact` no longer read that segment for its streams either, unless they need them.
+- A reader's `refresh` reads a sealed segment again only when its file has changed. It read the first line and the index of every one.
 
 ### Fixed
 

@@ -281,6 +281,15 @@ finds an `.idx` describing more bytes than its segment has, or finds none, remov
 in the same way before it creates one: written over, the old one would be out of sight and
 still on the disk, for a power cut to bring back once the segment was as long as it says.
 
+**A reader keeps what it proved.** `refresh` reads the directory again, and a sealed
+segment's file only when it is not the one read before (`Log.keepProven`): its inode, its
+length and its two times say so. The length alone would not, since a stub can be as long as
+its record, nor the inode, which a file that is gone leaves to the next. A change in the
+tick of the filesystem's clock that the last one was made in would not show either, so a
+file is remembered only when the newest segment's is from a later tick. The index beside
+the segment is proved again by the next lookup, since another process may have built it
+again. A writer reads them all: it does so at its open, and after a change or a failure.
+
 **A removal waits for the newest segment's name.** An open cannot tell whether the name of
 the segment it found was ever synced, and a power cut can keep an unlink and lose a name
 made before it. So `dropSegmentsBefore` and `compact` sync the directory before their first

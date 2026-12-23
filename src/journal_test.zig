@@ -7879,6 +7879,59 @@ test "sealed and active seeks both read an index and skip the segment prefix" {
     }
 }
 
+test "a reader's refresh opens no sealed segment it has read, however many there are" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var opens: [2]u64 = undefined;
+    for ([_]u64{ 8, 32 }, &opens) |sealed, *opened| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const options: Journal.Options = .{ .sync = .never, .tail_records = Records.fromRaw(1), .max_segment_records = Records.fromRaw(2) };
+        const writer = try Journal.open(testing.allocator, io, ws.path, options);
+        defer writer.deinit(io);
+        try fill(io, writer, 1, 2 * sealed, "n");
+        // Past the tick of a filesystem's clock that the last seal was made in.
+        try io.sleep(.fromMilliseconds(50), .awake);
+        try fill(io, writer, 2 * sealed + 1, 2 * sealed + 1, "n");
+        var reading = options;
+        reading.access = .read;
+        const reader = try Journal.open(testing.allocator, io, ws.path, reading);
+        defer reader.deinit(io);
+        try expect.equal(sealed + 1, try reader.segmentCount(io));
+        const before = fio.count(.dirOpenFile);
+        try reader.refresh(io);
+        opened.* = fio.count(.dirOpenFile) - before;
+        // What was kept is what is there: every record is still read.
+        try expect.equal(Records.fromRaw(2 * sealed + 1), try reader.verify(io));
+    }
+    try expect.equal(opens[0], opens[1]);
+}
+
+test "a reader's refresh reads a sealed segment again when its file was changed and kept its length" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const options: Journal.Options = .{ .sync = .never, .tail_records = Records.fromRaw(1), .max_segment_records = Records.fromRaw(2) };
+    const writer = try Journal.open(testing.allocator, io, ws.path, options);
+    defer writer.deinit(io);
+    try fill(io, writer, 1, 4, "name");
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try fill(io, writer, 5, 5, "name");
+    var reading = options;
+    reading.access = .read;
+    const reader = try Journal.open(testing.allocator, io, ws.path, reading);
+    defer reader.deinit(io);
+    try reader.refresh(io);
+
+    const bytes = try ws.read(try ws.segment(1));
+    bytes[std.mem.findLast(u8, bytes, "name").?] = 'N';
+    try ws.write(try ws.segment(1), bytes);
+    // With its index gone, what is read of it is its last record.
+    try ws.root.deleteFile(io, try ws.index(1));
+    try expect.failure(error.ChecksumMismatch, reader.refresh(io));
+}
+
 test "opening a log that was synced and closed reads its newest records alone, however long its segment is" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();

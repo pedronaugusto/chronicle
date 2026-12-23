@@ -360,6 +360,39 @@ pub const Segment = struct {
     /// How many bytes the file's first line takes, newline included: where
     /// the records start.
     header_bytes: Bytes,
+    /// Its file as a reader's last `load` found it, before it read what the
+    /// file holds (`keepProven`). Null where that does not tell the file from
+    /// one put in its place since.
+    seen: ?Seen = null,
+
+    /// What tells a file from another under its name, and from itself after a
+    /// write. A file that is gone may leave its inode to the next one, and a
+    /// stub may be as long as its record: the times tell those apart.
+    const Seen = struct {
+        inode: Io.File.INode,
+        size: u64,
+        mtime: Io.Timestamp,
+        ctime: Io.Timestamp,
+
+        fn of(stat: Io.File.Stat) Seen {
+            return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime };
+        }
+
+        fn latest(seen: Seen) i96 {
+            return @max(seen.mtime.nanoseconds, seen.ctime.nanoseconds);
+        }
+
+        fn eql(a: Seen, b: Seen) bool {
+            return a.inode == b.inode and a.size == b.size and
+                a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+        }
+    };
+
+    /// Whether what it holds is known (`describeSealed`): its first line has
+    /// been read, and is no line of no bytes.
+    fn isDescribed(segment: Segment) bool {
+        return segment.header_bytes != values.no_bytes;
+    }
 
     /// A segment as the directory first names it: a file whose length and
     /// contents nothing has read yet.
@@ -800,9 +833,16 @@ fn segmentIndex(log: *const Self, base_seq: Seq) ?usize {
 /// Close the active segment, forget every segment, and read the directory
 /// again. The directory handle and the lock are kept, so this is also how
 /// `compact` picks up the files it has just rearranged.
+///
+/// A reader keeps what it proved of each sealed segment whose file is the one
+/// it read: it does this at every `refresh`. A writer proves them all again,
+/// since it does so at its open and after a change or a failure.
 fn load(log: *Self, io: Io) OpenError!void {
     log.closeActive(io);
     log.releaseIndex(io);
+    var known: std.ArrayList(Segment) = .empty;
+    defer known.deinit(log.gpa);
+    if (log.options.access == .read) std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
     log.segments.clearRetainingCapacity();
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
@@ -821,6 +861,7 @@ fn load(log: *Self, io: Io) OpenError!void {
     // Every segment but the last was sealed by a rotation, which makes it
     // durable before it writes anything else: its length and its last record
     // are whatever they were then, and one read each says what it covers.
+    if (log.options.access == .read) try log.keepProven(io, known.items);
     try log.describeSealedSegments(io, log.segments.items[0 .. log.segments.items.len - 1]);
     try log.resolveOverlaps(io);
     try log.openActive(io);
@@ -875,13 +916,55 @@ fn sealedProof(log: *Self, io: Io, at: usize) OpenError!?Seq {
     return ((try log.provenIndex(io, at, true)) orelse return null).proof;
 }
 
-/// Prove clean sealed segments in parallel. Each proof touches only its own
-/// segment and opens its own files; an unusual shape, stale index, or I/O
-/// failure is retried through the full sequential path so its exact error and
-/// repair behavior stay unchanged.
+/// Describe each sealed segment whose file is the one that `known`, the
+/// segments before this load, says was read: by what was read then. Its index
+/// is not taken so: another process may have built it again since, and the
+/// next lookup proves it.
+///
+/// The file's identity is asked for before the file is read, so a change
+/// between the two shows at the next load. One made in the same tick of the
+/// filesystem's clock as the last would not show, so a file is remembered only
+/// when the newest segment's, asked first, is from a later tick: whatever is
+/// changed after that carries that tick or a later one.
+fn keepProven(log: *Self, io: Io, known: []const Segment) OpenError!void {
+    const segments = log.segments.items;
+    if (segments.len < 2) return;
+    const newest = (try log.seenOf(io, segments[segments.len - 1].base_seq)) orelse return;
+    // Both are in order of their first records.
+    var at: usize = 0;
+    for (segments[0 .. segments.len - 1]) |*segment| {
+        const seen = (try log.seenOf(io, segment.base_seq)) orelse continue;
+        if (seen.latest() >= newest.latest()) continue;
+        segment.seen = seen;
+        while (at < known.len and known[at].base_seq.compare(segment.base_seq) == .lt) at += 1;
+        if (at == known.len) continue;
+        const before = known[at];
+        if (before.base_seq != segment.base_seq or !before.isDescribed()) continue;
+        // A length taken as shorter than the file's left out its end.
+        if (before.bytes.raw() != seen.size) continue;
+        if (before.seen == null or !before.seen.?.eql(seen)) continue;
+        segment.* = before;
+        segment.index = .unchecked;
+    }
+}
+
+/// The file of segment `base_seq` as it is now, or null when it cannot be
+/// asked: what reads the segment then says why.
+fn seenOf(log: *Self, io: Io, base_seq: Seq) Io.Cancelable!?Segment.Seen {
+    const stat = log.dir.borrow().statFile(io, &segmentName(segment_extension, base_seq), .{}) catch |err| {
+        try cancelOf(err);
+        return null;
+    };
+    return .of(stat);
+}
+
+/// Prove clean sealed segments in parallel, those not described yet
+/// (`keepProven`). Each proof touches only its own segment and opens its own
+/// files; an unusual shape, stale index, or I/O failure is retried through the
+/// full sequential path so its exact error and repair behavior stay unchanged.
 fn describeSealedSegments(log: *Self, io: Io, segments: []Segment) OpenError!void {
     if (segments.len < 4) {
-        for (segments) |*segment| try log.describeSealed(io, segment);
+        for (segments) |*segment| if (!segment.isDescribed()) try log.describeSealed(io, segment);
         return;
     }
 
@@ -901,6 +984,7 @@ fn describeSealedSegments(log: *Self, io: Io, segments: []Segment) OpenError!voi
         const to = @min(from + batch_size, segments.len);
         var group: Io.Group = .init;
         for (segments[from..to], files[from..to], indexes[from..to]) |segment, *file_proof, *index_proof| {
+            if (segment.isDescribed()) continue;
             group.async(io, inspectCleanSegmentFile, .{ dir, io, segment.base_seq, file_proof });
             group.async(io, inspectCleanIndex, .{ dir, io, segment.base_seq, index_proof });
         }
@@ -909,6 +993,7 @@ fn describeSealedSegments(log: *Self, io: Io, segments: []Segment) OpenError!voi
     }
 
     for (segments, files, indexes) |*segment, file_proof, index_proof| {
+        if (segment.isDescribed()) continue;
         if (file_proof) |file| if (index_proof) |index| {
             if (file.bytes == index.segment_bytes) {
                 segment.bytes = file.bytes;

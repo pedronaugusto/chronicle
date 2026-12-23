@@ -1269,8 +1269,9 @@ pub fn Journal(comptime Event: type) type {
         /// This is how a `.read` journal tails a writer in another process. A
         /// `Replay` already reads to the end of every segment it knows about,
         /// so this is what a reader needs when the writer has *rotated*. It
-        /// costs what `open` does: a walk of the newest segment, while a
-        /// writer has it open.
+        /// costs a walk of the newest segment, while a writer has it open. An
+        /// older segment is read again only when its file is not the one read
+        /// before: one question of the filesystem each.
         ///
         /// Records it finds after the newest one this journal knew are
         /// handed to every subscribed sink, and a `waitPast` they move past
