@@ -380,6 +380,12 @@ pub const Book = struct {
     /// The version below which each truncated stream's records are not
     /// read. Owns its keys.
     truncations: Truncations = .empty,
+    /// Each stream's truncation point when a compaction last made stubs of
+    /// what was below it: none of its records below this one is left. No
+    /// append makes one, since its version is never below the stream's point.
+    /// In memory alone, so the first compaction after an open looks at every
+    /// truncated stream again. Owns its keys.
+    redacted: Truncations = .empty,
     /// Where a stream index is built before it is written.
     buf: std.ArrayList(u8) = .empty,
     /// The length of the active segment that the stream index beside it
@@ -401,6 +407,7 @@ pub const Book = struct {
         book.ids.deinit();
         book.heads.deinit();
         freeTruncations(book.gpa, &book.truncations);
+        freeTruncations(book.gpa, &book.redacted);
         book.buf.deinit(book.gpa);
         book.* = undefined;
     }
@@ -463,6 +470,37 @@ pub const Book = struct {
     /// it has never been truncated.
     pub fn truncation(book: *const Book, id: []const u8) StreamVersion {
         return book.truncations.get(id) orelse no_version;
+    }
+
+    /// Whether the record of stream `id` at `version` is below the stream's
+    /// truncation point and may not be a stub yet.
+    pub fn isDue(book: *const Book, id: []const u8, version: StreamVersion) bool {
+        return version.compare(book.truncation(id)) == .lt and version.compare(book.redactedBelow(id)) != .lt;
+    }
+
+    /// Whether any truncated stream may have such a record.
+    pub fn anyDue(book: *const Book) bool {
+        var points = book.truncations.iterator();
+        while (points.next()) |point| {
+            if (book.redactedBelow(point.key_ptr.*).compare(point.value_ptr.*) == .lt) return true;
+        }
+        return false;
+    }
+
+    /// The version below which every record of stream `id` is a stub.
+    pub fn redactedBelow(book: *const Book, id: []const u8) StreamVersion {
+        return book.redacted.get(id) orelse no_version;
+    }
+
+    /// Every record below its stream's truncation point is a stub now. A point
+    /// there is no room to keep is one the next compaction looks at again.
+    pub fn noteRedacted(book: *Book) void {
+        var points = book.truncations.iterator();
+        while (points.next()) |point| {
+            putTruncation(book.gpa, &book.redacted, point.key_ptr.*, point.value_ptr.*) catch |err| {
+                return log.debug("redacted points not kept ({t}): the next compaction looks again", .{err});
+            };
+        }
     }
 
     pub fn setTruncation(book: *Book, id: []const u8, before: StreamVersion) Allocator.Error!void {

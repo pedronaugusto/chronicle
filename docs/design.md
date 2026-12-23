@@ -360,7 +360,12 @@ stream's point (the active segment is sealed first) through airlock's
 publish-by-rename. Such a record becomes `{seq,at,v,p,[bf,bl],s,sv,"x":1,"sc":..,"c":..}`:
 `sc` is the checksum of the stub's bytes before it and `c` is the record's own,
 unchanged, which the record after it links to. Nothing after a stub is
-rewritten, and `verify` checks a stub against `sc` and the chain through `c`. A
+rewritten, and `verify` checks a stub against `sc` and the chain through `c`. The
+stream index does not say which records are stubs, so the book keeps, in memory, the
+point each stream had when a compaction last made them: no record is ever appended below
+its stream's point, so what is below that one is stubs, and a compaction looks only for
+records between it and a point that has moved since. After an open it looks once at every
+segment that may hold one, and writes none where nothing changes. A
 segment with a stub in it is format 2 in its header, so chronicle 0.10 refuses it
 rather than read a stub as a record.
 

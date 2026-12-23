@@ -3749,13 +3749,15 @@ pub fn Journal(comptime Event: type) type {
         /// truncation point, with that record's stub in its place: the
         /// event leaves the files, the record's place in the sequence and
         /// in its stream stays, and so does every checksum after it. The
-        /// active segment is sealed first when it holds one.
+        /// active segment is sealed first when it holds one. A stream whose
+        /// point has not moved since this was last done has only stubs below
+        /// it, and no segment is looked at for it.
         fn redactTruncated(self: *Self, s: *State, io: Io) (RefreshError || Log.CompactError)!void {
-            if (s.streams.truncations.count() == 0) return;
+            if (!s.streams.anyDue()) return;
             try self.freshStreams(s, io);
             var active_holds = false;
             for (s.streams.placed.items) |p| {
-                if (p.entry.version.compare(s.streams.truncation(p.id)) == .lt) active_holds = true;
+                if (s.streams.isDue(p.id, p.entry.version)) active_holds = true;
             }
             if (active_holds) {
                 try s.log.sealActive(io);
@@ -3771,6 +3773,7 @@ pub fn Journal(comptime Event: type) type {
                 if (!try self.holdsTruncated(s, io, segment)) continue;
                 if (try s.log.redactSegment(io, segment.base_seq, s, stubOf)) rewrote = true;
             }
+            s.streams.noteRedacted();
             if (rewrote) {
                 try s.log.reload(io);
                 s.indexes.summaries.clear(self.gpa);
@@ -3778,14 +3781,17 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// Whether `segment`'s stream index has a record below its stream's
-        /// truncation point that is not a stub already.
+        /// truncation point that may not be a stub yet. The index does not
+        /// say which are: a stub keeps its stream and its version.
         fn holdsTruncated(self: *Self, s: *State, io: Io, segment: Log.Segment) RefreshError!bool {
             const index = try self.streamIndex(s, io, segment) orelse return false;
             defer index.deinit(self.gpa);
             var points = s.streams.truncations.iterator();
             while (points.next()) |point| {
-                const section = index.find(point.key_ptr.*) orelse continue;
-                if (section.at(0).version.compare(point.value_ptr.*) == .lt) return true;
+                const id = point.key_ptr.*;
+                if (s.streams.redactedBelow(id).compare(point.value_ptr.*) != .lt) continue;
+                const section = index.find(id) orelse continue;
+                for (0..section.len()) |i| if (s.streams.isDue(id, section.at(i).version)) return true;
             }
             return false;
         }

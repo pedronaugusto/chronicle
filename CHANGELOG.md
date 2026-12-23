@@ -47,6 +47,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An open no longer meets a damaged record in the middle of the newest segment, past the records it keeps in memory: it is refused by the read that meets it, as one in an older segment is. `Options.verify = .full` or `verify` reads all of them.
 - Opening a journal that was closed reads its newest records and not its newest segment, whose streams are read by the first call that names one: from the stream index a close now leaves beside it, or from the segment. `refresh`, `reconcile`, `truncateAfter` and `compact` no longer read that segment for its streams either, unless they need them.
 - A reader's `refresh` reads a sealed segment again only when its file has changed. It read the first line and the index of every one.
+- `compact` no longer copies every segment that holds the stubs of a truncated stream only to find nothing to change in it. One where no truncation point has moved since the last looks at no segment for them.
 
 ### Fixed
 

@@ -4022,6 +4022,17 @@ pub fn redactSegment(
     if (at == log.segments.items.len - 1 and log.active != null) return false;
     const segment = log.segments.items[at];
     const head = try log.readSegmentHeader(io, segment);
+    var stub: std.ArrayList(u8) = .empty;
+    defer stub.deinit(log.gpa);
+    // Nothing is written until a record is found that is to be another.
+    {
+        var scan = try log.scanOver(&.{segment}, values.no_bytes, .live, null);
+        defer scan.deinit(io);
+        while (try scan.next(io)) |line| {
+            stub.clearRetainingCapacity();
+            if (try stubOf(context, line.readForParse(), &stub)) break;
+        } else return false;
+    }
 
     const name = segmentName(segment_extension, base_seq);
     var pending = try airlock.create(io, log.dir.borrow().*, &name, .{ .temp = .{ .random = temp_prefix } });
@@ -4033,21 +4044,14 @@ pub fn redactSegment(
     try writer.writeAll(header.line(&buffer));
     try writer.writeByte('\n');
 
-    var stub: std.ArrayList(u8) = .empty;
-    defer stub.deinit(log.gpa);
-    var changed = false;
     var scan = try log.scanOver(&.{segment}, values.no_bytes, .live, null);
     defer scan.deinit(io);
     while (try scan.next(io)) |line| {
         stub.clearRetainingCapacity();
         const bytes = line.readForParse();
-        if (try stubOf(context, bytes, &stub)) {
-            changed = true;
-            try writer.writeAll(stub.items);
-        } else try writer.writeAll(bytes);
+        try writer.writeAll(if (try stubOf(context, bytes, &stub)) stub.items else bytes);
         try writer.writeByte('\n');
     }
-    if (!changed) return false;
     // The caches go before the segment is replaced: a stub can leave the
     // segment as long as it was, and a cache of the old records must not
     // outlive them, by a crash or by a removal that failed.

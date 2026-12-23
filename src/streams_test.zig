@@ -498,6 +498,51 @@ test "compaction takes a truncated stream's events out of the files and leaves e
     try expect.equal(StreamVersion.fromRaw(5), try journal.streamVersion(io, stream("person-7")));
 }
 
+test "a compaction that finds only stubs below the truncation points writes no segment, and opens none for them" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    const options: Journal.Options = .{ .max_segment_records = .fromRaw(3) };
+    // The compactions of a journal with stubs in it, and of one with none.
+    var writes: [2][2]u64 = undefined;
+    var opens: [2]u64 = undefined;
+    for ([_]bool{ true, false }, &writes, &opens) |truncated, *written, *opened| {
+        var place = try Place.init();
+        defer place.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, place.path, options);
+            defer journal.deinit(io);
+            for (0..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(1000 + i)), .{ .stream = .{ .id = stream(if (i % 2 == 0) "person-7" else "keep") } });
+            if (truncated) try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(4));
+            try journal.compact(io, chronicle.beginning);
+            // The stream indexes that went with the segments rewritten are built again here, not in what is counted.
+            const warm = try journal.readStream(io, stream("keep"), chronicle.no_version);
+            warm.deinit();
+            const before = fio.count(.fileWritePositional);
+            const opened_before = fio.count(.dirOpenFile);
+            try journal.compact(io, chronicle.beginning);
+            written[0] = fio.count(.fileWritePositional) - before;
+            opened.* = fio.count(.dirOpenFile) - opened_before;
+        }
+        // An open does not know what is a stub: the segments are looked at, and not written.
+        const journal = try Journal.open(testing.allocator, io, place.path, options);
+        defer journal.deinit(io);
+        const before = fio.count(.fileWritePositional);
+        try journal.compact(io, chronicle.beginning);
+        written[1] = fio.count(.fileWritePositional) - before;
+        if (!truncated) continue;
+        // A point that moves on makes stubs of what it passed.
+        try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(6));
+        try journal.compact(io, chronicle.beginning);
+        const bytes = try segmentBytes(place.path, testing.allocator);
+        defer testing.allocator.free(bytes);
+        for ([_][]const u8{ "\"amount\":1000", "\"amount\":1006", "\"amount\":1008" }) |gone| try testing.expect(std.mem.find(u8, bytes, gone) == null);
+        try testing.expect(std.mem.find(u8, bytes, "\"amount\":1010") != null);
+    }
+    try expect.equalSlices(u64, &writes[1], &writes[0]);
+    try expect.equal(opens[1], opens[0]);
+}
+
 /// The amounts `walk` has still to give, in order.
 fn rest(walk: *Journal.StreamRead, out: []u32) ![]u32 {
     var n: usize = 0;
