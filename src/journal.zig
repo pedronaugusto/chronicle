@@ -2351,10 +2351,10 @@ pub fn Journal(comptime Event: type) type {
         /// the newest, in one pass under the lock: from the tail where that
         /// reaches back far enough for all of them, from the disk where it
         /// does not. One whose next record is gone, or that holds nothing to
-        /// go on from, takes none. A place moves with each record its sink took, so after a
-        /// failure to read it says where to go on from; a sink's own failure
-        /// is left in its place. A log that does not hold every record up to
-        /// the newest is `error.DiscontinuousSeq`.
+        /// go on from, takes none. A place moves with each record its sink
+        /// took, so after a failure to read it says where to go on from; a
+        /// sink's own failure is left in its place. A log that does not hold
+        /// every record up to the newest is `error.DiscontinuousSeq`.
         fn deliver(self: *Self, s: *State, io: Io, places: []Subscriptions.Place, until: Until) ReplayError!void {
             var from = Subscriptions.begin(places, s.log.baseSeq(), s.seq) orelse return;
             if (!s.tailSince(from).complete) {

@@ -88,9 +88,9 @@ pub fn FollowerOwner(comptime State: type) type {
         /// where it started at that one. What was built from the records is
         /// of a history that is gone: release the follower, and follow again
         /// from a record both histories hold. Records read ahead of the cut
-        /// may still come before the error. Where the record
-        /// after the last one returned has been removed too, nothing is left
-        /// to tell a cut by, and `lost` reports what is missing.
+        /// may still come before the error. Where the record after the last
+        /// one returned has been removed too, nothing is left to tell a cut
+        /// by, and `lost` reports what is missing.
         ///
         /// After any other error `next` reads the same record again. A
         /// `.read` journal whose writer compacts in another process meets

@@ -407,11 +407,11 @@ pub fn Journal(comptime Event: type) type {
         /// cannot be read, which `Options.check_snapshot = false` leaves for
         /// `loadSnapshot` to report.
         ///
-        /// * `CorruptSnapshot` — the snapshot file is not the object
+        /// * `CorruptSnapshot`: the snapshot file is not the object
         ///   `snapshot` writes.
-        /// * `SnapshotTooLarge` — it is longer than
+        /// * `SnapshotTooLarge`: it is longer than
         ///   `Options.max_snapshot_bytes`.
-        /// * `UnsupportedFormat` — it was written in a document format this
+        /// * `UnsupportedFormat`: it was written in a document format this
         ///   version does not read, or a segment was in a framing it does not.
         pub const OpenError = State.OpenError;
 
