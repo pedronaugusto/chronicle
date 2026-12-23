@@ -47,8 +47,6 @@ fn start(runtime: *reactor.Runtime) !void {
         error.BackendUnavailable => return error.SkipZigTest,
         else => |e| return e,
     };
-    errdefer runtime.deinit();
-    try runtime.start();
 }
 
 fn waitPast(io: Io, journal: *Journal, cursor: Seq) Journal.WaitError!Seq {
