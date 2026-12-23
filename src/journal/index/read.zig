@@ -125,10 +125,14 @@ pub const Summary = union(enum) {
 };
 
 /// The summaries of sealed segments' indexes, read for lookups by key and
-/// kept under a limit, the least recently used dropped past it and read
-/// again from their files when asked for. A segment is known by its first
-/// record and its length, so a segment rewritten to another length is
-/// another; whatever rewrites one in place clears them.
+/// kept under a limit, one drawn at random dropped past it and read again
+/// from its file when asked for. A segment is known by its first record and
+/// its length, so a segment rewritten to another length is another; whatever
+/// rewrites one in place clears them.
+///
+/// At random, because a read asks the segments in order and the next asks
+/// them in the same order again: the least recently used is then the one
+/// asked for soonest, and past the limit none would ever be found held.
 pub const Summaries = struct {
     /// Which segment's index: its first record, its length, and the index's
     /// place in the declarations.
@@ -141,15 +145,17 @@ pub const Summaries = struct {
         stale,
     };
 
-    const Held = struct { found: Found, used: u64 };
+    /// What one summary is charged besides its filter: its slot, and what
+    /// the map keeps to find it.
+    const slot_bytes = @sizeOf(Of) + @sizeOf(Found) + 24;
 
-    /// What one summary is charged besides its filter: its slot.
-    const slot_bytes = @sizeOf(Of) + @sizeOf(Held) + 16;
-
-    held: std.AutoHashMapUnmanaged(Of, Held) = .empty,
+    /// In an array, so that one is drawn without a walk over the others.
+    held: std.array_hash_map.Auto(Of, Found) = .empty,
     limit: Bytes,
     charged: usize = 0,
-    clock: u64 = 0,
+    /// What draws the summary to drop. The same draws in every process: they
+    /// decide what is read again, never what a read returns.
+    draws: std.Random.SplitMix64 = .init(0),
 
     pub fn init(limit: Bytes) Summaries {
         return .{ .limit = limit };
@@ -161,12 +167,9 @@ pub const Summaries = struct {
         s.* = undefined;
     }
 
-    /// What is held for `of`, if anything, marked as just used.
-    pub fn get(s: *Summaries, of: Of) ?Found {
-        const held = s.held.getPtr(of) orelse return null;
-        s.clock += 1;
-        held.used = s.clock;
-        return held.found;
+    /// What is held for `of`, if anything.
+    pub fn get(s: *const Summaries, of: Of) ?Found {
+        return s.held.get(of);
     }
 
     /// `index`'s summary kept for `of`, its filter copied. One that would not
@@ -182,8 +185,7 @@ pub const Summaries = struct {
             else => summary,
         };
         errdefer if (owned == .filter) gpa.free(owned.filter);
-        s.clock += 1;
-        try s.held.put(gpa, of, .{ .found = .{ .summary = owned }, .used = s.clock });
+        try s.held.put(gpa, of, .{ .summary = owned });
         s.charged += cost;
     }
 
@@ -192,21 +194,19 @@ pub const Summaries = struct {
         s.drop(gpa, of);
         if (slot_bytes > values.limit(s.limit)) return;
         s.makeRoom(gpa, slot_bytes);
-        s.clock += 1;
-        try s.held.put(gpa, of, .{ .found = .stale, .used = s.clock });
+        try s.held.put(gpa, of, .stale);
         s.charged += slot_bytes;
     }
 
     /// Whatever is held for `of` dropped.
     pub fn drop(s: *Summaries, gpa: Allocator, of: Of) void {
-        const removed = s.held.fetchRemove(of) orelse return;
+        const removed = s.held.fetchSwapRemove(of) orelse return;
         s.release(gpa, removed.value);
     }
 
     /// Every summary dropped: the segments were read again or rewritten.
     pub fn clear(s: *Summaries, gpa: Allocator) void {
-        var it = s.held.valueIterator();
-        while (it.next()) |held| s.release(gpa, held.*);
+        for (s.held.values()) |found| s.release(gpa, found);
         s.held.clearRetainingCapacity();
         s.charged = 0;
     }
@@ -215,8 +215,8 @@ pub const Summaries = struct {
         return s.held.count();
     }
 
-    fn release(s: *Summaries, gpa: Allocator, held: Held) void {
-        switch (held.found) {
+    fn release(s: *Summaries, gpa: Allocator, found: Found) void {
+        switch (found) {
             .summary => |summary| {
                 s.charged -= slot_bytes + summary.bytes();
                 if (summary == .filter) gpa.free(summary.filter);
@@ -225,18 +225,15 @@ pub const Summaries = struct {
         }
     }
 
-    /// The least recently used dropped until `cost` more fits.
+    /// Summaries drawn at random dropped until `cost` more fits, each at the
+    /// same cost however many are held.
     fn makeRoom(s: *Summaries, gpa: Allocator, cost: usize) void {
         const limit = values.limit(s.limit);
-        while (s.charged + cost > limit) {
-            var oldest: ?Of = null;
-            var used: u64 = std.math.maxInt(u64);
-            var it = s.held.iterator();
-            while (it.next()) |e| if (e.value_ptr.used < used) {
-                used = e.value_ptr.used;
-                oldest = e.key_ptr.*;
-            };
-            s.drop(gpa, oldest orelse return);
+        while (s.charged + cost > limit and s.held.count() != 0) {
+            const drawn: usize = @intCast(std.Random.limitRangeBiased(u64, s.draws.next(), s.held.count()));
+            const found = s.held.values()[drawn];
+            s.held.swapRemoveAt(drawn);
+            s.release(gpa, found);
         }
     }
 };
@@ -278,7 +275,7 @@ test "a read asks for its key's postings past where it stands, by seq, and a sum
     try testing.expect(Asked.between(3, 2) == .none);
 }
 
-test "summaries are kept under their limit, the least recently used dropped first" {
+test "summaries are kept under their limit, another dropped for one that does not fit" {
     const gpa = testing.allocator;
     const file = try encoded(&.{.exact("a", .fromRaw(1), .fromRaw(10), 0)}, .exact);
     defer gpa.free(file);
@@ -288,17 +285,42 @@ test "summaries are kept under their limit, the least recently used dropped firs
     defer s.deinit(gpa);
     try s.put(gpa, .{ .base_seq = 1, .segment_bytes = 1, .index = 0 }, index);
     try s.put(gpa, .{ .base_seq = 2, .segment_bytes = 1, .index = 0 }, index);
-    _ = s.get(.{ .base_seq = 1, .segment_bytes = 1, .index = 0 });
     try s.put(gpa, .{ .base_seq = 3, .segment_bytes = 1, .index = 0 }, index);
     try expect.equal(2, s.count());
-    try testing.expect(s.get(.{ .base_seq = 2, .segment_bytes = 1, .index = 0 }) == null);
-    try testing.expect(s.get(.{ .base_seq = 1, .segment_bytes = 1, .index = 0 }) != null);
+    try expect.equal(2 * one, s.charged);
+    try testing.expect(s.get(.{ .base_seq = 3, .segment_bytes = 1, .index = 0 }) != null);
+    const first = s.get(.{ .base_seq = 1, .segment_bytes = 1, .index = 0 }) != null;
+    const second = s.get(.{ .base_seq = 2, .segment_bytes = 1, .index = 0 }) != null;
+    try testing.expect(first != second);
     try s.markStale(gpa, .{ .base_seq = 3, .segment_bytes = 1, .index = 0 });
     try testing.expect(s.get(.{ .base_seq = 3, .segment_bytes = 1, .index = 0 }).? == .stale);
     var tiny: Summaries = .init(.fromRaw(1));
     defer tiny.deinit(gpa);
     try tiny.put(gpa, .{ .base_seq = 1, .segment_bytes = 1, .index = 0 }, index);
     try expect.equal(0, tiny.count());
+}
+
+test "segments asked for in the same order again and again find most of their summaries held, with room for most of them" {
+    const gpa = testing.allocator;
+    const file = try encoded(&.{.exact("a", .fromRaw(1), .fromRaw(10), 0)}, .exact);
+    defer gpa.free(file);
+    const index = try format.Index.parse(.init(file), .{ .base_seq = .fromRaw(1), .segment_bytes = .fromRaw(4096), .name = "k", .version = 1, .kind = .exact });
+    const segments = 100;
+    const rounds = 20;
+    var s: Summaries = .init(.fromRaw(90 * (Summaries.slot_bytes + index.summary.len)));
+    defer s.deinit(gpa);
+    var found: usize = 0;
+    for (0..rounds + 1) |round| for (0..segments) |segment| {
+        const of: Summaries.Of = .{ .base_seq = segment + 1, .segment_bytes = 1, .index = 0 };
+        if (s.get(of) != null) {
+            // The first round has nothing to find.
+            try testing.expect(round != 0);
+            found += 1;
+        } else try s.put(gpa, of, index);
+        try testing.expect(s.charged <= values.limit(s.limit));
+    };
+    // Dropping the least recently used finds none.
+    try testing.expect(found > rounds * segments / 2);
 }
 
 test "the summaries of segments of a million distinct keys each stay under the default summary memory" {
@@ -315,7 +337,7 @@ test "the summaries of segments of a million distinct keys each stay under the d
         try s.put(gpa, .{ .base_seq = segment, .segment_bytes = 1, .index = 0 }, index);
         try testing.expect(s.charged <= values.limit(limit));
     }
-    // About ten such summaries fit; the newest are kept.
+    // About ten such summaries fit, the one just put among them.
     try testing.expect(s.count() >= 8 and s.count() < 40);
     try testing.expect(s.get(.{ .base_seq = 39, .segment_bytes = 1, .index = 0 }) != null);
 }

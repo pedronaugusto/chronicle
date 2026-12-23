@@ -423,7 +423,9 @@ where it stands, each segment chosen under the journal's lock and read without
 it. The active segment's postings come from its indexes in memory, at most to the
 last committed record. A sealed segment's summary (its filter, or its lowest and
 highest key) is held in memory, keyed by the segment's first record and length,
-under `Options.summary_memory`, the least recently used dropped past it; a
+under `Options.summary_memory`, one drawn at random dropped past it. (Reads ask
+the segments in the same order each time, so the least recently used would be the
+one asked for next, and past the limit no summary would be found held.) A
 segment it rules out is passed over with no file opened. One it admits has its
 index file read whole and parsed, and its postings past where the read stands
 read in seq order (an ordered index's range is sorted from key order), each by a
