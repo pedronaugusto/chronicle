@@ -1017,6 +1017,38 @@ test "a backup carries the streams' truncation points" {
     try expect.equalSlices(u32, &.{ 2, 3 }, try amounts(journal, "p", chronicle.no_version, &buf));
 }
 
+test "a backup into the directory of an earlier one leaves none of the indexes built there" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    const copy = try testing.allocator.print("{s}-copy", .{place.path});
+    defer testing.allocator.free(copy);
+    const options: Journal.Options = .{ .max_segment_records = .fromRaw(2) };
+    const journal = try Journal.open(testing.allocator, io, place.path, options);
+    defer journal.deinit(io);
+    for (1..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("p") } });
+    _ = try journal.backup(io, copy);
+    var dir = try Io.Dir.cwd().openDir(io, copy, .{});
+    defer dir.close(io);
+    var buf: [8]u32 = undefined;
+    {
+        const copied = try Journal.open(testing.allocator, io, copy, options);
+        defer copied.deinit(io);
+        try expect.equalSlices(u32, &.{ 1, 2, 3, 4, 5 }, try amounts(copied, "p", chronicle.no_version, &buf));
+    }
+    var name: [64]u8 = undefined;
+    try dir.access(io, sdxName(&name, 1), .{});
+    // An index another program that opened the copy declares, and files that are nobody's index.
+    try dir.writeFile(io, .{ .sub_path = "00000000000000000001.account.cdx", .data = "an index" });
+    const others = [_][]const u8{ "1.account.cdx", "00000000000000000001.cdx", "00000000000000000001.Notes.cdx" };
+    for (others) |other| try dir.writeFile(io, .{ .sub_path = other, .data = "a note" });
+
+    _ = try journal.backup(io, copy);
+    for ([_]u64{ 1, 3 }) |base| try expect.failure(error.FileNotFound, dir.access(io, sdxName(&name, base), .{}));
+    try expect.failure(error.FileNotFound, dir.access(io, "00000000000000000001.account.cdx", .{}));
+    for (others) |other| try dir.access(io, other, .{});
+}
+
 /// Appends into three streams with any expectation, a reopen now and then,
 /// against a model of each stream's version and records: an append writes
 /// only while its stream holds what it expected, all of a batch or none,

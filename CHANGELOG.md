@@ -75,6 +75,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A refused `appendAll` keeps the index entries of the records before it, so after a close the next open takes the newest segment's index and does not read the segment.
 - `seqAtOrBefore` and `seqAtOrAfter` on a reader answer with a record the reader knows, and not with one the writer has added since its last `refresh`.
 - A `compact` that cuts inside a segment with stubs in it writes the new one with the same format in its header, so a version that does not know stubs refuses it.
+- A `backup` into the directory of an earlier one removes the stream and field indexes built there, as it does the segments they describe.
 
 ## [0.12.0] - 2026-12-22
 

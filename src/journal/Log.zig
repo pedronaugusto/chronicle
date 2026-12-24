@@ -660,6 +660,16 @@ fn parseNumberedName(name: []const u8, extension: []const u8) ?Seq {
     return seq;
 }
 
+/// Whether `name` is a field index file's (`field_index.build.FileName`),
+/// whichever index it is of: a journal need not declare the ones it finds.
+fn isFieldIndexName(name: []const u8) bool {
+    const extension = field_index.format.extension;
+    if (name.len < name_digits + 1 + extension.len or name[name_digits] != '.') return false;
+    if (!std.mem.endsWith(u8, name, extension)) return false;
+    return parseNumberedName(name[0..name_digits], "") != null and
+        field_index.format.validName(name[name_digits + 1 .. name.len - extension.len]);
+}
+
 //========================================================================
 // Opening.
 //========================================================================
@@ -4312,8 +4322,9 @@ pub const BackupError = OpenError || airlock.FileId.Error || airlock.Batch.Error
 ///
 /// What "consistent" means here, exactly:
 ///
-/// * Segment, index and snapshot files from an earlier backup in `dest_path`
-///   are removed first. Locks and reader cursors there are left alone.
+/// * Segment and snapshot files from an earlier backup in `dest_path`, and
+///   every index beside its segments, are removed first. Locks and reader
+///   cursors there are left alone.
 /// * Every sealed segment goes whole. A sealed segment was made durable by the
 ///   rotation that left it and cannot change again.
 /// * The newest segment goes up to its last complete record *at the moment of
@@ -4533,7 +4544,9 @@ fn clearBackup(log: *Self, io: Io, dest: Io.Dir) OpenError!void {
         if (entry.kind == .directory) continue;
         const managed = std.mem.eql(u8, entry.name, snapshot_name) or
             parseNumberedName(entry.name, segment_extension) != null or
-            parseNumberedName(entry.name, index_extension) != null;
+            parseNumberedName(entry.name, index_extension) != null or
+            parseNumberedName(entry.name, stream_index_extension) != null or
+            isFieldIndexName(entry.name);
         if (managed) try names.append(a, try a.dupe(u8, entry.name));
     }
     for (names.items) |name| try dest.deleteFile(io, name);
