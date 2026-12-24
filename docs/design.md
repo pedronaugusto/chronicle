@@ -292,6 +292,11 @@ file is remembered only when the newest segment's is from a later tick. The inde
 the segment is proved again by the next lookup, since another process may have built it
 again. A writer reads them all: it does so at its open, and after a change or a failure.
 
+**The segments known are described ones.** The directory is read into a list of its
+own, and until each segment in it has been read the log keeps the one it had: a refresh
+that fails part-way leaves a list whose every segment says what it holds. A segment a
+truncation unlinks or shortens is taken out of the list or shortened there with its file.
+
 **A removal waits for the newest segment's name.** An open cannot tell whether the name of
 the segment it found was ever synced, and a power cut can keep an unlink and lose a name
 made before it. So `dropSegmentsBefore` and `compact` sync the directory before their first

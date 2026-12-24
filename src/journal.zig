@@ -2134,7 +2134,10 @@ pub fn Journal(comptime Event: type) type {
             // A writer's points are the file's already. A reader's are read
             // after the segments: a writer moves a point before it cuts what
             // is below it, so a cut the segments show has its point here.
-            if (self.config.access == .read) try self.loadTruncations(s, io);
+            if (self.config.access == .read) {
+                s.streams.points_unread = true;
+                try self.loadTruncations(s, io);
+            }
             try self.fillTail(s, io);
             // The records found, and what a sink missed before them.
             s.subscriptions.offerAgain();
@@ -3270,6 +3273,7 @@ pub fn Journal(comptime Event: type) type {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
             const s = guard.value();
+            try self.freshPoints(s, io);
             const floor = s.streams.truncation(stream.bytes);
             if (from != no_version and (from.compare(floor) == .lt)) return error.StreamCompacted;
             const start = if ((from.compare(floor) == .lt)) floor else from;
@@ -3688,10 +3692,18 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// Read the active segment's records in streams again, if the book
-        /// may not describe them. Damage in that segment is met here.
+        /// may not describe them, and the truncation points. Damage in that
+        /// segment is met here.
         fn freshStreams(self: *Self, s: *State, io: Io) ReadError!void {
+            try self.freshPoints(s, io);
             if (!s.streams.stale) return;
             try self.rescanStreams(s, io);
+        }
+
+        /// Read the truncation points where a refresh that read the segments
+        /// did not get to them.
+        fn freshPoints(self: *Self, s: *State, io: Io) ReadError!void {
+            if (s.streams.points_unread) try self.loadTruncations(s, io);
         }
 
         /// The book from the files: the active segment's streams, from the
@@ -3869,14 +3881,18 @@ pub fn Journal(comptime Event: type) type {
         /// none (`writeTruncation`), so an end with no newline is of a call
         /// that never returned, and is passed over. A line that has its
         /// newline and does not read is damage, the last one too.
-        fn loadTruncations(self: *Self, s: *State, io: Io) RefreshError!void {
+        fn loadTruncations(self: *Self, s: *State, io: Io) (Allocator.Error || Io.Cancelable || error{CorruptRecord})!void {
             var points: streams.Truncations = .empty;
             defer streams.freeTruncations(self.gpa, &points);
             // As long as the streams truncated are many: the journal's own
             // file, held whole in memory once read, as the book holds it.
             const bytes = aegis.own.readFile(io, s.log.dir.borrow().*, truncations_name, self.gpa, values.furthest) catch |err| switch (err) {
                 // No stream has been truncated.
-                error.FileNotFound => return std.mem.swap(streams.Truncations, &s.streams.truncations, &points),
+                error.FileNotFound => {
+                    std.mem.swap(streams.Truncations, &s.streams.truncations, &points);
+                    s.streams.points_unread = false;
+                    return;
+                },
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => return error.CorruptRecord,
@@ -3891,6 +3907,7 @@ pub fn Journal(comptime Event: type) type {
                 try streams.putTruncation(self.gpa, &points, point.id, point.before);
             }
             std.mem.swap(streams.Truncations, &s.streams.truncations, &points);
+            s.streams.points_unread = false;
         }
 
         const Truncation = struct { id: []const u8, before: StreamVersion };

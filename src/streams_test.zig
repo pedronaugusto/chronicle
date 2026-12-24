@@ -920,6 +920,34 @@ test "a reader's refresh reads the streams' truncation points again" {
     try expect.failure(error.StreamCompacted, reader.readStream(io, stream("p"), .fromRaw(1)));
 }
 
+test "a reader whose refresh did not get to the truncation points reads them before it answers for a stream" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var place = try Place.init();
+    defer place.deinit();
+    const options: Journal.Options = .{ .max_segment_records = .fromRaw(2) };
+    const writer = try Journal.open(testing.allocator, io, place.path, options);
+    defer writer.deinit(io);
+    for (1..5) |i| _ = try writer.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("p") } });
+    _ = try writer.append(io, .fromRaw(5), deposit(5), .{});
+    var reading = options;
+    reading.access = .read;
+    const reader = try Journal.open(testing.allocator, io, place.path, reading);
+    defer reader.deinit(io);
+
+    // Every record of the stream goes.
+    try writer.compact(io, .fromRaw(4));
+    try fio.setPlan(&.{.{
+        .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .suffix = "truncations" } } },
+        .fault = .{ .fail = error.AccessDenied },
+    }});
+    try expect.failure(error.CorruptRecord, reader.refresh(io));
+    try fio.setPlan(&.{});
+    try expect.failure(error.StreamCompacted, reader.readStream(io, stream("p"), .fromRaw(1)));
+    try expect.equal(StreamVersion.fromRaw(4), try reader.streamVersion(io, stream("p")));
+}
+
 test "a backup carries the streams' truncation points" {
     const io = testing.io;
     var place = try Place.init();

@@ -842,13 +842,23 @@ fn segmentIndex(log: *const Self, base_seq: Seq) ?usize {
 /// A reader keeps what it proved of each sealed segment whose file is the one
 /// it read: it does this at every `refresh`. A writer proves them all again,
 /// since it does so at its open and after a change or a failure.
+///
+/// Until the directory has been read whole the segments known are the ones
+/// from before, and an error leaves those: each was described, so a read finds
+/// its records, or finds its file gone and says so. A segment listed and not
+/// described yet says it holds nothing, and a read would pass over it.
 fn load(log: *Self, io: Io) OpenError!void {
     log.closeActive(io);
     log.releaseHeld(io);
     var known: std.ArrayList(Segment) = .empty;
+    std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
     defer known.deinit(log.gpa);
-    if (log.options.access == .read) std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
-    log.segments.clearRetainingCapacity();
+    const chain = log.chain;
+    errdefer {
+        log.closeActive(io);
+        std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
+        log.chain = chain;
+    }
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
     log.durable = values.beginning;
@@ -3798,6 +3808,15 @@ fn dropOldest(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirError)!void 
     try log.syncUnlinks(io);
 }
 
+/// `dropSegment` for the newest segment, which leaves the inventory with its
+/// file as the oldest does.
+fn dropNewest(log: *Self, io: Io) (Io.Dir.DeleteFileError || SyncDirError)!void {
+    try log.syncUnlinks(io);
+    try log.deleteSegmentFiles(io, log.segments.items[log.segments.items.len - 1].base_seq);
+    _ = log.segments.pop();
+    try log.syncUnlinks(io);
+}
+
 /// Before a segment goes: make the unlinks no directory sync has followed
 /// durable, one an earlier call was refused included, and the newest segment's
 /// name. A power cut could otherwise keep the unlink and not the name, and
@@ -3911,15 +3930,9 @@ pub fn dropSegmentsBefore(log: *Self, io: Io, seq: Seq) Self.CompactError!u64 {
 /// for the record that comes next -- the shape a `compact` that keeps nothing
 /// leaves.
 pub fn truncateTo(log: *Self, io: Io, cut: Cut) Self.TruncateError!void {
-    const holder = log.segments.items[log.segmentIndex(cut.base_seq) orelse aegis.assert.never("a cut names a segment the log holds")];
+    const holder = &log.segments.items[log.segmentIndex(cut.base_seq) orelse aegis.assert.never("a cut names a segment the log holds")];
     log.closeActive(io);
-    var i = log.segments.items.len;
-    while (i > 0) {
-        i -= 1;
-        const segment = log.segments.items[i];
-        if (segment.base_seq.compare(holder.base_seq) != .gt) break;
-        try log.dropSegment(io, segment.base_seq);
-    }
+    while (log.segments.items[log.segments.items.len - 1].base_seq.compare(holder.base_seq) == .gt) try log.dropNewest(io);
 
     const cuts = cut.offset != holder.bytes;
     if (cuts) {
@@ -3933,6 +3946,10 @@ pub fn truncateTo(log: *Self, io: Io, cut: Cut) Self.TruncateError!void {
         const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, holder.base_seq), .{ .truncate = false });
         defer file.close(io);
         try file.setLength(io, cut.offset.raw());
+        // What the log knows of it, should it not be read back.
+        holder.bytes = cut.offset;
+        holder.last_seq = cut.after;
+        holder.index = .unchecked;
     }
     try log.load(io);
     // What is left is durable before the cut returns. The sync is one of the
@@ -3941,9 +3958,9 @@ pub fn truncateTo(log: *Self, io: Io, cut: Cut) Self.TruncateError!void {
     try log.settle(io);
 }
 
-/// Where the log is cut to end in a record: the segment the cut falls inside,
-/// by its first record, and the bytes of it that stay.
-pub const Cut = struct { base_seq: Seq, offset: Bytes };
+/// Where the log is cut to end in the record `after`: the segment the cut
+/// falls inside, by its first record, and the bytes of it that stay.
+pub const Cut = struct { after: Seq, base_seq: Seq, offset: Bytes };
 
 /// The cut that leaves `seq` the newest record, for `truncateTo`, or null when
 /// nothing is after it. It reads and changes nothing, so a cut that cannot be
@@ -3964,7 +3981,7 @@ pub fn cutAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!?Cut {
     for (log.segments.items) |segment| {
         if (segment.base_seq.compare(seq) != .gt and seq.compare(segment.last_seq) != .gt) holder = segment;
     }
-    return .{ .base_seq = holder.base_seq, .offset = try log.offsetAfter(io, holder, seq) };
+    return .{ .after = seq, .base_seq = holder.base_seq, .offset = try log.offsetAfter(io, holder, seq) };
 }
 
 /// The byte offset inside `segment` at which the record after `seq` begins,

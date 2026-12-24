@@ -1331,6 +1331,79 @@ test "a writer whose refresh fails is latched until it has read its files" {
     try expect.equal(Records.fromRaw(7), try journal.verify(io));
 }
 
+test "a refresh that fails part-way passes over no record: the next read finds every one the journal knew" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    const middle: []const u8 = &chronicle.segmentName(Seq.fromRaw(5));
+    for ([_]enum { reader, writer }{ .reader, .writer }) |who| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const writer = try Journal.open(testing.allocator, io, ws.path, small(4, 1));
+        defer writer.deinit(io);
+        for (1..7) |i| _ = try writer.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+        var reading = small(4, 1);
+        reading.access = .read;
+        const reader = try Journal.open(testing.allocator, io, ws.path, reading);
+        defer reader.deinit(io);
+        // Segment 5, the newest the reader knows, is sealed and two follow it.
+        for (7..14) |i| _ = try writer.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+
+        const journal = if (who == .reader) reader else writer;
+        try fio.setPlan(&.{refuses(.dirOpenFile, middle)});
+        try expect.failure(error.AccessDenied, journal.refresh(io));
+        try fio.setPlan(&.{});
+
+        // The reader knows no segment past the one it had, and reads that to its end.
+        const last: u64 = if (who == .reader) 8 else 13;
+        for (4..7) |cursor| {
+            const walk = try journal.replay(io, Seq.fromRaw(cursor));
+            defer walk.deinit(io);
+            for (cursor + 1..last + 1) |seq| {
+                const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
+                try expect.equal(Seq.fromRaw(seq), record.seq);
+            }
+            try testing.expect(try walk.next(io) == null);
+        }
+
+        if (who == .reader) try journal.refresh(io) else _ = try journal.reconcile(io);
+        try expectHolds(io, journal, 1, 13);
+    }
+}
+
+test "a truncation whose segments cannot be read back leaves the journal reading what is left" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, small(4, 1));
+    defer journal.deinit(io);
+    for (1..13) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+
+    // The cut is made, and the segment the cut fell inside is opened for it
+    // first, then to be appended to.
+    const cut: []const u8 = &chronicle.segmentName(Seq.fromRaw(5));
+    try fio.setPlan(&.{.{
+        .at = .{ .nth = .{ .call = .dirCreateFile, .n = 2, .path = .{ .suffix = cut } } },
+        .fault = .{ .fail = error.AccessDenied },
+    }});
+    try expect.failure(error.AccessDenied, journal.truncateAfter(io, Seq.fromRaw(6)));
+    try fio.setPlan(&.{});
+    try expectLatched(io, &ws, journal);
+
+    const walk = try journal.replay(io, Seq.fromRaw(3));
+    defer walk.deinit(io);
+    for (4..7) |seq| {
+        const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
+        try expect.equal(Seq.fromRaw(seq), record.seq);
+    }
+    try testing.expect(try walk.next(io) == null);
+
+    try expect.equal(Seq.fromRaw(6), try journal.reconcile(io));
+    try expectHolds(io, journal, 1, 6);
+}
+
 test "a segment dropped whose unlink was not synced is out of the log, and the next drop syncs it first" {
     const io = testing.io;
     var ws = try Workspace.init("log");

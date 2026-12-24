@@ -383,6 +383,9 @@ pub const Book = struct {
     /// The version below which each truncated stream's records are not
     /// read. Owns its keys.
     truncations: Truncations = .empty,
+    /// Whether the segments were read again and the points not yet: a reader
+    /// whose refresh ended between the two. The next lookup reads them first.
+    points_unread: bool = false,
     /// Each stream's truncation point when a compaction last made stubs of
     /// what was below it: none of its records below this one is left. No
     /// append makes one, since its version is never below the stream's point.

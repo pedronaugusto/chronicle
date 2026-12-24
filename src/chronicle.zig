@@ -1284,7 +1284,8 @@ pub fn Journal(comptime Event: type) type {
         /// handed to every subscribed sink, and a `waitPast` they move past
         /// returns: a `.read` journal's folds and waiters follow the writer
         /// through `refresh` the way a writer's follow its appends. After one
-        /// that failed, the next hands on whatever the sinks have not had. A
+        /// that failed, the next hands on whatever the sinks have not had, and
+        /// until then a read goes by the segments the journal knew before. A
         /// sink's own failure does not fail the call. A sink that is behind is
         /// brought on from the disk too; one whose next record is no longer in
         /// the log stays stale, for `recover` to answer.
