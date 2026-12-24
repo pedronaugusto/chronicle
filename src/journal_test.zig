@@ -4301,6 +4301,26 @@ test "a lookup by time halves the index when the timestamps rise" {
     try expect.equal(@as(u32, 1), std.mem.readInt(u32, bytes[52..56], .little));
 }
 
+test "a reader's lookup by time answers with a record the reader knows" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const writer = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer writer.deinit(io);
+    _ = try writer.append(io, .fromRaw(10), created(1, "n"), .{});
+    _ = try writer.append(io, .fromRaw(30), created(2, "n"), .{});
+    const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
+    defer reader.deinit(io);
+    // A third record, in the file the reader has open, whose time is between the two.
+    _ = try writer.append(io, .fromRaw(15), created(3, "n"), .{});
+
+    try expect.equal(@as(?Seq, Seq.fromRaw(1)), try reader.seqAtOrBefore(io, .fromRaw(20)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(2)), try reader.seqAtOrAfter(io, .fromRaw(15)));
+    try expect.equal(Seq.fromRaw(2), try reader.lastSeq(io));
+    try reader.refresh(io);
+    try expect.equal(@as(?Seq, Seq.fromRaw(3)), try reader.seqAtOrBefore(io, .fromRaw(20)));
+}
+
 test "seqAtOrBefore finds the last record at or before a moment" {
     const io = testing.io;
     var ws = try Workspace.init("log");

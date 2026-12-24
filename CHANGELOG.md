@@ -73,6 +73,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `truncateStreamBefore` with a version past the stream's newest record takes the records the stream holds and leaves its version. It moved the version up to the one given, and could leave none for the next append.
 - A `refresh` on a writer after a failed sync makes the records it finds durable before a sink or a waiter is told of them, as `reconcile` does.
 - A refused `appendAll` keeps the index entries of the records before it, so after a close the next open takes the newest segment's index and does not read the segment.
+- `seqAtOrBefore` and `seqAtOrAfter` on a reader answer with a record the reader knows, and not with one the writer has added since its last `refresh`.
 
 ## [0.12.0] - 2026-12-22
 

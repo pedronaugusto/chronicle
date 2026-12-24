@@ -2863,9 +2863,9 @@ fn indexedSeqAtOrAfter(log: *Self, io: Io, at: usize, want: Time) OpenError!?Seq
 }
 
 /// The same answer read out of the segment itself, for the active segment and
-/// for one no index describes. A record with no readable `at` is
-/// `error.CorruptRecord`: a lookup by time cannot step over a record that has
-/// none.
+/// for one no index describes: of the records the log knows, and none a writer
+/// has added since. A record with no readable `at` is `error.CorruptRecord`: a
+/// lookup by time cannot step over a record that has none.
 fn scannedSeqAtOrAfter(
     log: *Self,
     io: Io,
@@ -2874,7 +2874,7 @@ fn scannedSeqAtOrAfter(
     from_offset: Bytes,
     from_seq: Seq,
 ) OpenError!?Seq {
-    var scan = try log.scanOver(&.{segment}, from_offset, .live, null);
+    var scan = try log.scanOver(&.{segment}, from_offset, .known, null);
     defer scan.deinit(io);
     var index = values.no_records;
     while (try scan.next(io)) |line| : (index = values.plus(index, .fromRaw(1))) {
@@ -2968,8 +2968,8 @@ fn indexedSeqAtOrBefore(log: *Self, io: Io, at: usize, want: Time) OpenError!?Se
 
 /// The same answer read out of the segment itself, from `from_offset`: the
 /// last record at or before `want`. With `rising`, the first record past
-/// `want` ends the walk. A record with no readable `at` is
-/// `error.CorruptRecord`, as in `scannedSeqAtOrAfter`.
+/// `want` ends the walk. What is read, and a record with no readable `at`, are
+/// as in `scannedSeqAtOrAfter`.
 fn scannedSeqAtOrBefore(
     log: *Self,
     io: Io,
@@ -2979,7 +2979,7 @@ fn scannedSeqAtOrBefore(
     from_seq: Seq,
     rising: bool,
 ) OpenError!?Seq {
-    var scan = try log.scanOver(&.{segment}, from_offset, .live, null);
+    var scan = try log.scanOver(&.{segment}, from_offset, .known, null);
     defer scan.deinit(io);
     var index = values.no_records;
     var found: ?Seq = null;
