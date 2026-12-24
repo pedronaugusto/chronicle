@@ -56,8 +56,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     //=====================================================================
 
     // A second process is the only honest way to prove that a second writer
-    // is refused, so the suite spawns one. The helper is built here and its
-    // path compiled into the suite.
+    // is refused, so the suite spawns one. The helper is built here and named
+    // to the suite by its run.
     const lock_helper = b.addExecutable(.{
         .name = "chronicle-lock-helper",
         .root_module = b.createModule(.{
@@ -67,8 +67,6 @@ pub fn dev(b: *std.Build, tools: type) void {
             .imports = &.{.{ .name = "chronicle", .module = module }},
         }),
     });
-    const test_options = b.addOptions();
-    test_options.addOptionPath("lock_helper", lock_helper.getEmittedBin());
 
     const test_filter = b.option([]const u8, "test-filter", "Run tests whose names contain this text");
     const tests = b.addTest(.{
@@ -83,7 +81,6 @@ pub fn dev(b: *std.Build, tools: type) void {
                 .{ .name = "warp", .module = warp },
                 .{ .name = "strand", .module = strand },
                 .{ .name = "airlock", .module = airlock },
-                .{ .name = "chronicle_test_options", .module = test_options.createModule() },
             },
         }),
     });
@@ -94,6 +91,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     // The evented `Io` the runtime leg runs the journal on beside Threaded.
     tests.root_module.addImport("reactor", b.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor"));
     const run_tests = b.addRunArtifact(tests);
+    // The run's, not an option: an option would have the tests' compile wait for the helper's, and bake in a path that a run on another machine does not have.
+    run_tests.addPrefixedFileArg("--preflight-env=CHRONICLE_LOCK_HELPER=", lock_helper.getEmittedBin());
 
     const test_step = b.step("test", "Run chronicle tests");
     test_step.dependOn(&run_tests.step);

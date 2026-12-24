@@ -20,9 +20,14 @@ const aegis = @import("aegis");
 const Flag = enum(u8) { down, up };
 const seam = @import("airlock.testing");
 const Seam = seam.Seam;
-/// The lock helper's path, from the build: `zig build test` compiles it
-/// beside this suite.
-const test_options = @import("chronicle_test_options");
+/// The lock helper's path, which the run gives the tests: the build compiles
+/// it beside this suite.
+fn lockHelper() ![]const u8 {
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    return testing.allocator.dupe(u8, env.get("CHRONICLE_LOCK_HELPER") orelse return error.NoLockHelper);
+}
+
 /// The events of a tiny registry: enough shape to fold, and an `unknown` arm
 /// so a record from an older schema has somewhere to land.
 const Event = union(enum) {
@@ -5551,7 +5556,8 @@ test "a backup copies no part of a sealed segment that was replaced by a longer 
 
 test "a backup taken while another process appends opens as a journal" {
     const io = testing.io;
-    const helper = test_options.lock_helper;
+    const helper = try lockHelper();
+    defer testing.allocator.free(helper);
 
     var ws = try Workspace.init("log");
     defer ws.deinit();
@@ -5651,7 +5657,8 @@ test "a reader backup refreshes rotations and never copies an ahead snapshot" {
 
 test "a second writer is refused while the first holds the lock" {
     const io = testing.io;
-    const helper = test_options.lock_helper;
+    const helper = try lockHelper();
+    defer testing.allocator.free(helper);
 
     var ws = try Workspace.init("log");
     defer ws.deinit();
@@ -7305,7 +7312,8 @@ test "a sequence of calls, cut off part-way through" {
 
 fn fuzzCrash(_: void, c: *shakedown.Case) anyerror!void {
     const io = std.testing.io;
-    const helper = test_options.lock_helper;
+    const helper = try lockHelper();
+    defer testing.allocator.free(helper);
 
     var ws = try Workspace.init("log");
     defer ws.deinit();
@@ -8135,6 +8143,9 @@ test "a reader's refresh reads a sealed segment again when its file was changed 
     try ws.write(try ws.segment(1), bytes);
     // With its index gone, what is read of it is its last record.
     try ws.root.deleteFile(io, try ws.index(1));
+    // Past that tick too, so that the changed file is not the newest there is.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try fill(io, writer, 6, 6, "name");
     try expect.failure(error.ChecksumMismatch, reader.refresh(io));
 }
 
