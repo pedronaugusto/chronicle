@@ -169,6 +169,10 @@ comptime {
     if (@sizeOf(ExactPosted) != 20 or @sizeOf(OrderedPosted) != 24 or @sizeOf(KeySpan) != 12) @compileError("chronicle: a pending record's sizes are what `fullSegment` counts");
 }
 
+/// Keys not yet interned in an exact index: how many, and their bytes, which
+/// are none for the empty key.
+pub const NewKeys = struct { count: usize = 0, bytes: usize = 0 };
+
 /// One index's entries for one segment, keys interned by `keyHash`, which is the
 /// filter's but for the tests that make keys share one.
 pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
@@ -217,18 +221,18 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
             return if (budget.refused) error.IndexMemory else error.OutOfMemory;
         }
 
-        /// Room for `records` more records of an exact index, whose keys not
-        /// yet interned take `new_key_bytes`, grown through `budget`:
-        /// `error.IndexMemory` when it would pass its limit. What is grown
-        /// stays, charged, until `deinit`.
-        pub fn reserveExact(p: *Self, budget: *Budget, records: usize, new_key_bytes: usize) (Allocator.Error || BudgetError)!void {
+        /// Room for `records` more records of an exact index and for the keys
+        /// `new` among theirs, grown through `budget`: `error.IndexMemory`
+        /// when it would pass its limit. What is grown stays, charged, until
+        /// `deinit`.
+        pub fn reserveExact(p: *Self, budget: *Budget, records: usize, new: NewKeys) (Allocator.Error || BudgetError)!void {
             budget.refused = false;
             const gpa = budget.allocator();
             p.exact.ensureUnusedCapacity(gpa, records) catch return refusal(budget);
-            if (new_key_bytes == 0) return;
-            p.heap.ensureUnusedCapacity(gpa, new_key_bytes) catch return refusal(budget);
-            p.spans.ensureUnusedCapacity(gpa, records) catch return refusal(budget);
-            p.table.ensureUnusedCapacityContext(gpa, @intCast(records), .{ .pending = p }) catch return refusal(budget);
+            if (new.count == 0) return;
+            p.heap.ensureUnusedCapacity(gpa, new.bytes) catch return refusal(budget);
+            p.spans.ensureUnusedCapacity(gpa, new.count) catch return refusal(budget);
+            p.table.ensureUnusedCapacityContext(gpa, @intCast(new.count), .{ .pending = p }) catch return refusal(budget);
         }
 
         /// Room for `records` more records of an ordered index.
@@ -237,9 +241,10 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
             p.ordered.ensureUnusedCapacity(budget.allocator(), records) catch return refusal(budget);
         }
 
-        /// The bytes `key` adds to the keys' heap: none when it is interned.
-        pub fn newKeyBytes(p: *const Self, key: []const u8) usize {
-            return if (p.table.containsAdapted(key, ByBytes{ .pending = p })) 0 else key.len;
+        /// Whether a record with `key` would intern it: none of the segment
+        /// has it yet.
+        pub fn isNew(p: *const Self, key: []const u8) bool {
+            return !p.table.containsAdapted(key, ByBytes{ .pending = p });
         }
 
         /// A record whose exact key is `key` added, its key interned, what
@@ -252,7 +257,7 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
             const counted = try p.past(seq);
             if (p.exact.items.len >= none) return error.IndexMemory;
             const found = p.table.getKeyAdapted(key, ByBytes{ .pending = p });
-            try p.reserveExact(budget, 1, if (found == null) key.len else 0);
+            try p.reserveExact(budget, 1, if (found == null) .{ .count = 1, .bytes = key.len } else .{});
             const number: u32 = found orelse number: {
                 const n: u32 = @intCast(p.spans.items.len);
                 p.spans.appendAssumeCapacity(.{ .at = @intCast(p.heap.items.len), .len = @intCast(key.len) });
@@ -429,12 +434,44 @@ test "room made before a record is noted leaves the noting nothing to allocate" 
     var p: Pending = .{};
     defer p.deinit(&budget);
     p.clear(.fromRaw(1));
-    try p.reserveExact(&budget, 3, p.newKeyBytes("abc") + p.newKeyBytes("de"));
+    try testing.expect(p.isNew("abc") and p.isNew("de"));
+    try p.reserveExact(&budget, 3, .{ .count = 2, .bytes = "abc".len + "de".len });
     budget.limit = budget.used;
     try p.addExact(&budget, "abc", .fromRaw(1), .fromRaw(0));
     try p.addExact(&budget, "de", .fromRaw(2), .fromRaw(10));
     try p.addExact(&budget, "abc", .fromRaw(3), .fromRaw(20));
-    try expect.equal(0, p.newKeyBytes("abc"));
+    try testing.expect(!p.isNew("abc"));
+}
+
+test "the empty key is a key: room is made for it, and its records are found and filed under it" {
+    const gpa = testing.allocator;
+    var budget: Budget = .init(gpa, values.furthest);
+    var p: Pending = .{};
+    defer p.deinit(&budget);
+    p.clear(.fromRaw(1));
+    // The segment's first key, where the spans and the table hold no storage.
+    try testing.expect(p.isNew(""));
+    try p.addExact(&budget, "", .fromRaw(1), .fromRaw(0));
+    try testing.expect(!p.isNew(""));
+    try p.addExact(&budget, "a", .fromRaw(2), .fromRaw(10));
+    try p.addExact(&budget, "", .fromRaw(3), .fromRaw(20));
+    try expect.equal(2, p.spans.items.len);
+
+    var found: std.ArrayList(format.Posting) = .empty;
+    defer found.deinit(gpa);
+    const asked: read.Asked = .exactKey("");
+    try p.postings(gpa, &asked, .fromRaw(0), .fromRaw(3), &found);
+    try expect.equal(2, found.items.len);
+    try expect.equal(Seq.fromRaw(1), found.items[0].seq);
+    try expect.equal(Seq.fromRaw(3), found.items[1].seq);
+
+    const of: format.Of = .{ .base_seq = .fromRaw(1), .segment_bytes = .fromRaw(100), .name = "note", .version = 1, .kind = .exact };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try p.encode(gpa, of, &out);
+    const index = try format.Index.parse(.init(out.items), of);
+    const run = index.find("");
+    try expect.equal(2, run.end - run.first);
 }
 
 test "a lookup by an exact key looks at that key's records alone, oldest first, however many the segment holds" {

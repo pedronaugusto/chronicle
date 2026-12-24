@@ -477,6 +477,46 @@ test "indexes declared on a journal that holds records: reads are right before t
     try expect.equal(4, status.indexes[0].scanned);
 }
 
+/// An event whose key may be the empty one.
+const Tagged = struct {
+    tag: []const u8,
+
+    pub const chronicle = .{ .indexes = &.{index("tag", 1, .exact, tagOf)} };
+
+    fn tagOf(e: Tagged) ?[]const u8 {
+        return e.tag;
+    }
+};
+
+test "records whose key is empty are appended, indexed at the seal, and read back by it" {
+    const io = testing.io;
+    const J = chronicle.Journal(Tagged);
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try J.open(testing.allocator, io, place.path, options);
+    defer journal.deinit(io);
+    // The first key of a segment, one record at a time and in a batch: segment 1 is sealed, segment 4 active.
+    _ = try journal.append(io, .fromRaw(0), .{ .tag = "" }, .{});
+    _ = try journal.append(io, .fromRaw(0), .{ .tag = "a" }, .{});
+    _ = try journal.append(io, .fromRaw(0), .{ .tag = "" }, .{});
+    _ = try journal.appendAll(io, &.{
+        .{ .at = .fromRaw(0), .event = .{ .tag = "" } },
+        .{ .at = .fromRaw(0), .event = .{ .tag = "b" } },
+    }, .{});
+    const status = try journal.indexStatus(io);
+    try expect.equal(1, status.indexes[0].indexed);
+    try expect.equal(0, status.indexes[0].missing);
+
+    const walk = try journal.readIndexed(io, "tag", "", .after(.fromRaw(0)));
+    defer walk.deinit(io);
+    for ([_]u64{ 1, 3, 4 }) |seq| {
+        const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
+        try expect.equal(chronicle.Seq.fromRaw(seq), record.seq);
+        try testing.expectEqualStrings("", record.event.tag);
+    }
+    try testing.expect(try walk.next(io) == null);
+}
+
 test "a version raised makes every file of the index stale, and buildIndexes writes them again" {
     const io = testing.io;
     const gpa = testing.allocator;

@@ -3355,16 +3355,19 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// What records about to be staged need of the field indexes: per
-        /// index, how many have a key, and the bytes of their keys not yet
-        /// interned (a key twice in a batch counted twice).
+        /// index, how many have a key, and their keys not yet interned (a key
+        /// twice in a batch counted twice).
         const Room = struct {
             records: [declared.count]usize = @splat(0),
-            new_key_bytes: [declared.count]usize = @splat(0),
+            new_keys: [declared.count]field_index.build.NewKeys = @splat(.{}),
 
             fn add(room: *Room, s: *const State, keys: *const declared.Keys) void {
                 inline for (0..declared.count) |i| if (keys.has[i]) {
                     room.records[i] += 1;
-                    if (declared.kind(i) == .exact) room.new_key_bytes[i] += s.indexes.pendings[i].newKeyBytes(keys.bytes[i]);
+                    if (declared.kind(i) == .exact and s.indexes.pendings[i].isNew(keys.bytes[i])) {
+                        room.new_keys[i].count += 1;
+                        room.new_keys[i].bytes += keys.bytes[i].len;
+                    }
                 };
             }
         };
@@ -3379,7 +3382,7 @@ pub fn Journal(comptime Event: type) type {
             if (declared.count == 0 or ix.stale) return;
             const fits = fits: inline for (&ix.pendings, 0..) |*p, i| {
                 const grown = switch (declared.kind(i)) {
-                    .exact => p.reserveExact(&ix.budget, room.records[i], room.new_key_bytes[i]),
+                    .exact => p.reserveExact(&ix.budget, room.records[i], room.new_keys[i]),
                     .ordered => p.reserveOrdered(&ix.budget, room.records[i]),
                 };
                 grown catch |err| switch (err) {
