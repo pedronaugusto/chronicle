@@ -2154,26 +2154,41 @@ test "a writer's open removes the temporaries a crash left, and none still being
         defer journal.deinit(io);
         _ = try journal.append(io, .fromRaw(1), created(1, "n"), .{});
     }
+    // Left by a writer that crashed before its rename, two hours before the
+    // opens below: the clock they read is that far on, since no test can set
+    // the time a file last changed.
+    const Later = struct {
+        by: i96,
+
+        const Layer = shakedown.Layer(@This(), .{ .now = now });
+
+        fn now(u: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const layer = Layer.of(u);
+            const at = layer.base.vtable.now(layer.base.userdata, clock);
+            return if (clock == .real) .{ .nanoseconds = at.nanoseconds + layer.state.by } else at;
+        }
+    };
+    var layer: Later.Layer = .init(io, .{ .by = 2 * std.time.ns_per_hour });
+    const later = layer.io();
     const stale = temporary_prefix ++ shakedown.corpus.repeat("b", 26);
     try ws.write(try ws.sub(stale), "half a snapshot");
     try ws.write(try ws.sub(temporary_name), "a cursor a reader is writing now");
     {
-        // Left two hours ago, by a writer that crashed before its rename.
-        const file = try ws.root.openFile(io, try ws.sub(stale), .{ .mode = .write_only });
+        // Written now, by that clock.
+        const file = try ws.root.openFile(io, try ws.sub(temporary_name), .{ .mode = .write_only });
         defer file.close(io);
-        const now = Io.Timestamp.now(io, .real);
-        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now.nanoseconds - 2 * std.time.ns_per_hour } } });
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = Io.Timestamp.now(later, .real) } });
     }
 
     // A reader removes nothing: it writes nothing at all to the log.
     {
-        const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read });
-        defer reader.deinit(io);
+        const reader = try Journal.open(testing.allocator, later, ws.path, .{ .access = .read });
+        defer reader.deinit(later);
     }
     try expect.equal(@as(usize, 2), try ws.temporaries());
 
-    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
-    defer journal.deinit(io);
+    const journal = try Journal.open(testing.allocator, later, ws.path, .{});
+    defer journal.deinit(later);
     try testing.expect(!ws.exists(try ws.sub(stale)));
     try testing.expect(ws.exists(try ws.sub(temporary_name)));
 }
