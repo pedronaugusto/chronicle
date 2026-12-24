@@ -1139,15 +1139,13 @@ const Reopened = struct {
         while (try stepped.next()) |point| {
             const cut = try stepped.stopped();
             defer cut.deinit();
-            var images: shakedown.Sim.Fs.ImageDigests = .init(testing.allocator);
-            defer images.deinit();
             var states = try cut.fs().crashStates(512);
             defer states.deinit();
             var count: usize = 0;
             while (try states.next()) |state| : (count += 1) {
                 defer state.deinit();
                 var key: [24]u8 = undefined;
-                std.mem.writeInt(u128, key[0..16], try state.digest(&images), .little);
+                std.mem.writeInt(u128, key[0..16], try state.digest(), .little);
                 std.mem.writeInt(u64, key[16..24], point.acknowledged + @intFromBool(point.appended), .little);
                 const digest = std.hash.XxHash3.hash(0, &key);
                 if ((try seen.getOrPut(testing.allocator, digest)).found_existing) continue;
@@ -1187,7 +1185,6 @@ var read_clock: shakedown.Hook = .{ .run = struct {
 const Stepped = struct {
     run: Reopened,
     sim: *shakedown.Sim,
-    images: shakedown.Sim.Fs.ImageDigests,
     last: ?Point,
     ended: bool,
 
@@ -1198,15 +1195,13 @@ const Stepped = struct {
         const sim = try Reopened.simulation(1_000_000);
         errdefer sim.deinit();
         if (disk) |d| sim.fs().restore(d);
-        p.* = .{ .run = from, .sim = sim, .images = .init(testing.allocator), .last = null, .ended = false };
-        errdefer p.images.deinit();
+        p.* = .{ .run = from, .sim = sim, .last = null, .ended = false };
         p.run.sim = sim;
         p.run.appended = false;
         try sim.start(f, .{ sim.io(), &p.run });
     }
 
     fn deinit(p: *Stepped) void {
-        p.images.deinit();
         p.sim.deinit();
     }
 
@@ -1234,7 +1229,7 @@ const Stepped = struct {
                 }
             }
             const point: Point = .{
-                .storage = try p.sim.fs().model.stateDigest(&p.images),
+                .storage = p.sim.fs().model.stateDigest(),
                 .acknowledged = p.run.acknowledged,
                 .appended = p.run.appended,
             };
@@ -1276,14 +1271,12 @@ fn everyCrashOfTheNextOpen(start: Reopened, before: ?shakedown.Sim.Fs.Snapshot, 
         defer memory.deinit();
         try from.everyPowerCut(memory, &seen);
 
-        var images: shakedown.Sim.Fs.ImageDigests = .init(testing.allocator);
-        defer images.deinit();
         var states = try killed.fs().crashStates(512);
         defer states.deinit();
         var count: usize = 0;
         while (try states.next()) |disk| : (count += 1) {
             defer disk.deinit();
-            const digest = (try disk.digest(&images)) +% point.acknowledged;
+            const digest = (try disk.digest()) +% point.acknowledged;
             if ((try disks.getOrPut(testing.allocator, digest)).found_existing) continue;
             try from.everyPowerCut(disk, &seen);
         }
