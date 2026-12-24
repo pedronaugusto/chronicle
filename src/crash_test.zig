@@ -752,9 +752,10 @@ test "a journal with no streams reads no stream index" {
                 else => {},
             }
         }
-        // A segment's stream index is written when it fills; two runs fill none.
-        expect.equal(kind != .cursor and kind != .same_length, made > 0) catch |err| {
-            std.debug.print("{t}: {d} stream indexes written\n", .{ kind, made });
+        // A segment's stream index is written when it fills, and the newest
+        // one's at a close, so there is one in every run that could be read.
+        testing.expect(made > 0) catch |err| {
+            std.debug.print("{t}: no stream index written\n", .{kind});
             return err;
         };
     }
@@ -976,6 +977,9 @@ test "records whose pages a failed sync lost are on the disk once reconcile has 
     }
 }
 
+/// More states than a power cut leaves at any point of a `Reopened`.
+const most_states = 2048;
+
 /// A compaction of one segment, stopped at some point, and the next open:
 /// stopped at some point too, this time by a power cut.
 const Reopened = struct {
@@ -1139,7 +1143,7 @@ const Reopened = struct {
         while (try stepped.next()) |point| {
             const cut = try stepped.stopped();
             defer cut.deinit();
-            var states = try cut.fs().crashStates(512);
+            var states = try cut.fs().crashStates(most_states);
             defer states.deinit();
             var count: usize = 0;
             while (try states.next()) |state| : (count += 1) {
@@ -1159,7 +1163,7 @@ const Reopened = struct {
                 };
             }
             // Every state was tried.
-            try testing.expect(count < 512);
+            try testing.expect(count < most_states);
             try testing.expect(!states.bounded);
         }
     }
@@ -1271,7 +1275,7 @@ fn everyCrashOfTheNextOpen(start: Reopened, before: ?shakedown.Sim.Fs.Snapshot, 
         defer memory.deinit();
         try from.everyPowerCut(memory, &seen);
 
-        var states = try killed.fs().crashStates(512);
+        var states = try killed.fs().crashStates(most_states);
         defer states.deinit();
         var count: usize = 0;
         while (try states.next()) |disk| : (count += 1) {
@@ -1280,7 +1284,7 @@ fn everyCrashOfTheNextOpen(start: Reopened, before: ?shakedown.Sim.Fs.Snapshot, 
             if ((try disks.getOrPut(testing.allocator, digest)).found_existing) continue;
             try from.everyPowerCut(disk, &seen);
         }
-        try testing.expect(count < 512);
+        try testing.expect(count < most_states);
         try testing.expect(!states.bounded);
     }
     // The shards are of points there are.

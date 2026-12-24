@@ -1395,10 +1395,12 @@ test "a truncation whose unlink was not synced is synced before the journal goes
         const last: u32 = if (when == .before_the_unlink) 12 else 8;
 
         // A file gone whose going is not durable, brought back by a power
-        // cut, would stand beside the records appended after it.
+        // cut, would stand beside the records appended after it. The second
+        // sync is of the stream index gone that the rotation left beside the
+        // segment now the newest, which no index says was closed.
         const before = hooked.count(.sync_dir);
         try expect.equal(Seq.fromRaw(last), try journal.reconcile(hooked.io()));
-        if (when == .after_it) try expect.equal(before + 1, hooked.count(.sync_dir));
+        if (when == .after_it) try expect.equal(before + 2, hooked.count(.sync_dir));
         try expect.equal(Seq.fromRaw(last + 1), (try journal.append(hooked.io(), .fromRaw(last + 1), created(last + 1, "after"), .{})).seq);
         try expect.equal(Records.fromRaw(last + 1), try journal.verify(hooked.io()));
     }
@@ -10369,12 +10371,16 @@ test "an index that says more than its segment holds is gone from the disk befor
         defer journal.deinit(hooked.io());
         try expect.equal(Seq.fromRaw(1), (try journal.append(hooked.io(), .fromRaw(1), created(1, "n"), .{})).seq);
     }
-    // One that a process killed as it appended leaves costs no sync.
-    try ws.write(try ws.index(1), "");
-    const before = hooked.count(.sync_dir);
-    const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
-    defer journal.deinit(hooked.io());
-    try expect.equal(before, hooked.count(.sync_dir));
+    // One that a process killed as it appended leaves costs no sync of its
+    // own: only the stream index does that the close before that process left,
+    // which goes durably, and the open after finds none.
+    for ([_]u64{ 1, 0 }) |syncs| {
+        try ws.write(try ws.index(1), "");
+        const before = hooked.count(.sync_dir);
+        const journal = try Journal.open(testing.allocator, hooked.io(), ws.path, .{});
+        defer journal.deinit(hooked.io());
+        try expect.equal(before + syncs, hooked.count(.sync_dir));
+    }
 }
 
 /// Whether the index of the segment `base` says the segment was synced.

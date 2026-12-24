@@ -57,8 +57,10 @@ const Place = struct {
 
     const File = struct { name: []const u8, bytes: []const u8 };
 
-    /// Every file of the journal but the segments' indexes, which are caches
-    /// that any open may build again.
+    /// Every file of the journal but the segments' indexes and their stream
+    /// indexes, which are caches: any open may build the first again, and
+    /// removes a stream index beside a segment whose index does not say that
+    /// it was closed.
     fn files(p: *Place) ![]const File {
         const a = p.arena.allocator();
         var found: std.ArrayList(File) = .empty;
@@ -66,7 +68,7 @@ const Place = struct {
         defer dir.close(testing.io);
         var it = dir.iterate();
         while (try it.next(testing.io)) |entry| {
-            if (std.mem.endsWith(u8, entry.name, chronicle.index_extension)) continue;
+            if (std.mem.endsWith(u8, entry.name, chronicle.index_extension) or std.mem.endsWith(u8, entry.name, ".sdx")) continue;
             const name = try a.dupe(u8, entry.name);
             try found.append(a, .{ .name = name, .bytes = try p.read(name) });
         }

@@ -3516,8 +3516,9 @@ pub fn Journal(comptime Event: type) type {
         /// open to take (`takeStreams`): once the segment is closed, and only
         /// when every byte of it is durable, or what a power cut leaves of it
         /// could grow to the same length with other records. Nothing is
-        /// written where no lookup asked for a stream, nor over one that says
-        /// the same.
+        /// written where the book does not describe the segment, as of one
+        /// found with records in it that no lookup has asked about, nor over
+        /// one that says the same.
         fn fileStreams(self: *Self, s: *State, io: Io) void {
             const book = &s.streams;
             if (self.config.access == .read or book.stale or s.log.write_failed or s.log.active == null) return;
