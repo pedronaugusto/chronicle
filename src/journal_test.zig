@@ -5519,6 +5519,36 @@ test "a second backup removes segments no longer in the source" {
     try expect.equal(Seq.fromRaw(5), try copied.lastSeq(io));
 }
 
+test "a backup copies no part of a sealed segment that was replaced by a longer one" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const dest = try ws.beside("copy");
+    {
+        const writer = try Journal.open(testing.allocator, io, ws.path, small(4, 1));
+        defer writer.deinit(io);
+        for (1..7) |seq| _ = try writer.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"), .{});
+    }
+    var reading = small(4, 1);
+    reading.access = .read;
+    const reader = try Journal.open(testing.allocator, io, ws.path, reading);
+    defer reader.deinit(io);
+    const sealed = try ws.read(try ws.segment(1));
+
+    // Under the reader's view of the segment, once it was taken: zeros after
+    // the records, which are not copied, and then a file whose lines go on.
+    const zeros: [512]u8 = @splat(0);
+    try ws.write(try ws.segment(1), try std.mem.concat(ws.arena.allocator(), u8, &.{ sealed, &zeros }));
+    try expect.equal(Seq.fromRaw(6), try quiescent(reader).log.backup(io, dest));
+    try testing.expectEqualStrings(sealed, try ws.read(try ws.sub("../copy/00000000000000000001.log")));
+
+    try ws.write(try ws.segment(1), try std.mem.concat(ws.arena.allocator(), u8, &.{ sealed, "{\"seq\":4}\n" }));
+    try expect.failure(error.TruncatedRecord, quiescent(reader).log.backup(io, dest));
+    // And one shorter than the view.
+    try ws.write(try ws.segment(1), sealed[0 .. sealed.len - 1]);
+    try expect.failure(error.TruncatedRecord, quiescent(reader).log.backup(io, dest));
+}
+
 test "a backup taken while another process appends opens as a journal" {
     const io = testing.io;
     const helper = test_options.lock_helper;

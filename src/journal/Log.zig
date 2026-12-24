@@ -4346,9 +4346,9 @@ pub const BackupError = OpenError || airlock.FileId.Error || airlock.Batch.Error
 ///
 /// Taken by the writer, under the journal's lock, nothing can move underneath
 /// it. Taken by a reader beside a live writer, the only thing that can is a
-/// `compact` or a `dropSegmentsBefore` unlinking a segment while it is being
-/// read, which comes back as an error rather than as a copy with a hole in it:
-/// take it again.
+/// `compact` or a `dropSegmentsBefore` unlinking or replacing a segment while
+/// it is being read, which comes back as an error rather than as a copy with a
+/// hole in it, or with a record cut short: take it again.
 pub fn backup(log: *Self, io: Io, dest_path: []const u8) Self.BackupError!Seq {
     if (log.rearranging) return error.WriteFailed;
     const cwd: Io.Dir = .cwd();
@@ -4399,12 +4399,7 @@ pub fn backup(log: *Self, io: Io, dest_path: []const u8) Self.BackupError!Seq {
 
     const newest = log.segments.items.len - 1;
     for (log.segments.items[0..newest]) |segment| {
-        const name = segmentName(segment_extension, segment.base_seq);
-        // A rotation trims a segment to its records before sealing it, so
-        // the file is exactly them and goes whole, which is what lets the
-        // filesystem clone it. One that is longer is copied as far as they go.
-        const whole_file = try log.fileLength(io, &name) == segment.bytes;
-        if (!try log.copyFile(io, &copies, &name, if (whole_file) null else segment.bytes)) return error.FileNotFound;
+        try log.copySealed(io, &copies, segment);
         _ = try log.copyFile(io, &copies, &segmentName(index_extension, segment.base_seq), null);
     }
 
@@ -4510,6 +4505,26 @@ const Copies = struct {
         c.len = 0;
     }
 };
+
+/// Copy a sealed segment into the backup, measured through the handle it is
+/// copied from: a writer beside a reader's backup may put another file under
+/// its name at any time.
+///
+/// A rotation trims a segment to its records before sealing it, so the file is
+/// exactly them and goes whole, which is what lets the filesystem clone it.
+/// One with zeros after them is copied as far as they go. One with anything
+/// else there is not the segment this log read, but one a compaction wrote in
+/// its place, and where that one's records end is not known here.
+fn copySealed(log: *Self, io: Io, copies: *Copies, segment: Segment) BackupError!void {
+    const name = segmentName(segment_extension, segment.base_seq);
+    const from = try log.dir.borrow().openFile(io, &name, .{});
+    defer from.close(io);
+    const length: Bytes = .fromRaw(try from.length(io));
+    const longer = values.below(segment.bytes, length);
+    if (longer and try writtenBetween(io, from, segment.bytes, length) != values.no_bytes) return error.TruncatedRecord;
+    const by = try copies.add(io, from, &name, if (length == segment.bytes) null else segment.bytes);
+    if (by == .clone) log.clones += 1;
+}
 
 /// Copy `name` into the backup, either the first `bytes` of it or all of it.
 /// False when there is no such file, which is not an error for a snapshot or

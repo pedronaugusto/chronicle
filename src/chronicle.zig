@@ -1623,8 +1623,9 @@ pub fn Journal(comptime Event: type) type {
         /// measured and its newlines walked here, so the copy still ends at a
         /// record boundary however far the writer had got; records appended
         /// while it runs may or may not be in it. What a reader cannot survive
-        /// is the writer unlinking a segment mid-copy, which comes back as an
-        /// error rather than as a copy with a hole in it: take it again. A
+        /// is the writer unlinking or replacing a segment mid-copy, which comes
+        /// back as an error rather than as a copy with a hole in it: take it
+        /// again. A
         /// reader's backup reads the directory again first, as `refresh`
         /// does, sinks and waiters with it.
         ///
