@@ -525,7 +525,7 @@ test "records whose key is empty are appended, indexed at the seal, and read bac
     const J = chronicle.Journal(Tagged);
     var place = try Place.init();
     defer place.deinit();
-    const journal = try J.open(testing.allocator, io, place.path, options);
+    const journal = try J.open(testing.allocator, io, place.path, .{ .max_segment_records = .fromRaw(3), .sync = .never });
     defer journal.deinit(io);
     // The first key of a segment, one record at a time and in a batch: segment 1 is sealed, segment 4 active.
     _ = try journal.append(io, .fromRaw(0), .{ .tag = "" }, .{});
