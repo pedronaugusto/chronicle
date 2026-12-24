@@ -61,6 +61,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An event whose maps hold more than 128 keys and a `Raw` whose objects hold more than 128 names are appended, where each was `OutOfMemory`.
 - The empty string is a key of an exact index like any other: room is made for it before its record is written, where a segment's first record has it too.
 - A segment whose distinct keys come to 4 GiB in an exact index is sealed early, as one past `Options.index_memory` is. An index no file can hold is passed over by `buildIndexes`, and its segment read whole.
+- A lookup of a stream not in memory costs the same however many streams have come and gone from the `Options.stream_heads` kept.
 
 ## [0.12.0] - 2026-12-22
 

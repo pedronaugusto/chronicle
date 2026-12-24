@@ -220,8 +220,11 @@ pub const Heads = struct {
     gpa: Allocator,
     capacity: u32,
     /// Node indexes, hashed and compared by the ids their nodes hold:
-    /// `nodes` moves when it grows, so the map keeps no pointer into it.
-    map: std.HashMapUnmanaged(u32, void, Keys, std.hash_map.default_max_load_percentage) = .empty,
+    /// `nodes` moves when it grows, so the map keeps no pointer into it. An
+    /// array map, which leaves nothing where a key was: at capacity each new
+    /// stream takes another's place, and a miss costs the same however many
+    /// have.
+    map: std.array_hash_map.Custom(u32, void, Keys, true) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     /// Most recent first; `none` ends a list.
     first: u32 = none,
@@ -247,11 +250,11 @@ pub const Heads = struct {
     pub const Keys = struct {
         nodes: []const Node,
 
-        pub fn hash(k: Keys, i: u32) u64 {
-            return std.hash_map.hashString(k.nodes[i].key());
+        pub fn hash(k: Keys, i: u32) u32 {
+            return std.array_hash_map.hashString(k.nodes[i].key());
         }
 
-        pub fn eql(k: Keys, a: u32, b: u32) bool {
+        pub fn eql(k: Keys, a: u32, b: u32, _: usize) bool {
             return std.mem.eql(u8, k.nodes[a].key(), k.nodes[b].key());
         }
     };
@@ -260,11 +263,11 @@ pub const Heads = struct {
     pub const ById = struct {
         nodes: []const Node,
 
-        pub fn hash(_: ById, id: []const u8) u64 {
-            return std.hash_map.hashString(id);
+        pub fn hash(_: ById, id: []const u8) u32 {
+            return std.array_hash_map.hashString(id);
         }
 
-        pub fn eql(k: ById, id: []const u8, i: u32) bool {
+        pub fn eql(k: ById, id: []const u8, i: u32, _: usize) bool {
             return std.mem.eql(u8, id, k.nodes[i].key());
         }
     };
@@ -322,7 +325,7 @@ pub const Heads = struct {
             // The stream touched longest ago gives up its place.
             const oldest = heads.last;
             heads.unlink(oldest);
-            _ = heads.map.removeAdapted(heads.nodes.items[oldest].key(), ById{ .nodes = heads.nodes.items });
+            _ = heads.map.swapRemoveAdapted(heads.nodes.items[oldest].key(), ById{ .nodes = heads.nodes.items });
             break :blk oldest;
         };
         const node = &heads.nodes.items[i];
@@ -647,6 +650,38 @@ test "the heads find every stream they keep after their memory grew and moved" {
     var buf: [16]u8 = undefined;
     for (0..1000) |i| heads.put(try std.mem.print(&buf, "s-{d}", .{i}), .{ .version = .fromRaw(i + 1) });
     for (0..1000) |i| {
+        const head = heads.get(try std.mem.print(&buf, "s-{d}", .{i})) orelse return error.TestUnexpectedResult;
+        try expect.equal(StreamVersion.fromRaw(i + 1), head.version);
+    }
+}
+
+test "a lookup of a stream the heads do not keep looks at few of them, however many have given up their place" {
+    const Counted = struct {
+        ids: Heads.ById,
+        compared: *usize,
+
+        pub fn hash(c: @This(), id: []const u8) u32 {
+            return c.ids.hash(id);
+        }
+
+        pub fn eql(c: @This(), id: []const u8, i: u32, at: usize) bool {
+            c.compared.* += 1;
+            return c.ids.eql(id, i, at);
+        }
+    };
+    var heads = Heads.init(testing.allocator, 1024);
+    defer heads.deinit();
+    var buf: [16]u8 = undefined;
+    for (0..100_000) |i| heads.put(try std.mem.print(&buf, "s-{d}", .{i}), .{ .version = .fromRaw(i + 1) });
+    try expect.equal(1024, heads.map.count());
+    var compared: usize = 0;
+    for (0..1000) |i| {
+        const id = try std.mem.print(&buf, "absent-{d}", .{i});
+        try testing.expect(!heads.map.containsAdapted(id, Counted{ .ids = .{ .nodes = heads.nodes.items }, .compared = &compared }));
+    }
+    try testing.expect(compared < 1000);
+    // The newest are kept, each with its own version.
+    for (100_000 - 1024..100_000) |i| {
         const head = heads.get(try std.mem.print(&buf, "s-{d}", .{i})) orelse return error.TestUnexpectedResult;
         try expect.equal(StreamVersion.fromRaw(i + 1), head.version);
     }
