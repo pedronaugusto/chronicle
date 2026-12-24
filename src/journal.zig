@@ -2454,12 +2454,15 @@ pub fn Journal(comptime Event: type) type {
             defer _ = io.swapCancelProtection(protection);
             if (self.config.access == .read) return error.ReadOnly;
             if (s.log.write_failed) return error.PersistenceFailed;
-            if (values.below(seq, s.seq)) try self.retireSnapshotAfter(s, io, seq);
+            // A cut that cannot be made is refused here, with the snapshot
+            // and every record where it was.
+            const cut = try s.log.cutAfter(io, seq) orelse return;
+            try self.retireSnapshotAfter(s, io, seq);
             errdefer s.log.write_failed = s.log.rearranging;
             // Before anything can fail: the book describes segments about to
             // change, and `fillTail` may not be reached or not finish.
             s.streams.stale = true;
-            try s.log.truncateAfter(io, seq);
+            try s.log.truncateTo(io, cut);
             s.indexes.reread(self.gpa);
             s.clearTail();
             try self.fillTail(s, io);

@@ -194,10 +194,12 @@ fn modelOne(_: void, case: *shakedown.Case) anyerror!void {
                 const last = try journal.lastSeq(io);
                 // Up to three records back, and no further than the first.
                 const cut = last.retreat(.fromRaw(gen.intRange(s, u64, 0, 3))) catch chronicle.Seq.fromRaw(0);
-                journal.truncateAfter(io, cut) catch |err| switch (err) {
-                    error.SeqTooOld => {},
+                if (journal.truncateAfter(io, cut)) |_| {
+                    try expect.equal(cut, try journal.lastSeq(io));
+                } else |err| switch (err) {
+                    error.SeqTooOld, error.BrokenBatch => try expect.equal(last, try journal.lastSeq(io)),
                     else => |e| return e,
-                };
+                }
             },
             7 => {
                 const last = (try journal.lastSeq(io)).raw();

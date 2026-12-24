@@ -524,6 +524,11 @@ pub fn Journal(comptime Event: type) type {
         /// * `SeqTooOld` — the log no longer holds a record at or before the
         ///   cut, so truncating to it would claim a history that has already
         ///   been dropped.
+        /// * `BrokenBatch` — also where the cut falls inside an atomic batch,
+        ///   which it would leave in part: a batch is in the log whole or not
+        ///   at all. Cut before its first record or after its last.
+        ///
+        /// Neither refusal changes anything.
         pub const TruncateError = State.TruncateError;
 
         /// The journal's recovery and persistence state at one instant.
@@ -1396,6 +1401,9 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// `seq` may be one below the oldest record, which empties the log and
         /// leaves the sequence at `seq`. Below that it is `error.SeqTooOld`.
+        /// A `seq` inside an atomic batch, with records of it on both sides, is
+        /// `error.BrokenBatch`: a batch is there whole or not at all. Both are
+        /// refused before anything is changed.
         ///
         /// A snapshot taken after `seq` describes records this cuts, so it is
         /// removed first; `openWithSnapshot` then finds none, and the fold

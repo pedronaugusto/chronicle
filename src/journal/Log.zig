@@ -444,7 +444,7 @@ pub const ScanError = ReadError;
 
 pub const CompactError = OpenError || StageError || airlock.CreateError || airlock.Pending.CommitError;
 
-pub const TruncateError = CompactError || error{SeqTooOld};
+pub const TruncateError = CompactError || error{ SeqTooOld, BrokenBatch };
 
 /// A directory sync's failures: a sync's, and reopening the directory for it
 /// where its handle cannot be synced as it is.
@@ -3100,7 +3100,8 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
     active.writer.interface.end = 0;
     active.index_writer.interface.end = 0;
     if (log.segments.items.len != at.segments) {
-        return log.truncateAfter(io, at.segment.last_seq);
+        const cut = try log.cutAfter(io, at.segment.last_seq) orelse return;
+        return log.truncateTo(io, cut);
     }
     const written: Bytes = .fromRaw(active.writer.pos);
     if (values.below(at.segment.bytes, written)) {
@@ -3779,34 +3780,21 @@ pub fn dropSegmentsBefore(log: *Self, io: Io, seq: Seq) Self.CompactError!u64 {
     return dropped;
 }
 
-/// Drop every record after `seq`.
+/// Drop every record past `cut`, which `cutAfter` found.
 ///
 /// Segments entirely past the cut are unlinked newest first, each made
 /// durable before the next, so what is left on the disk is always a
-/// continuous prefix; the segment holding `seq` is
+/// continuous prefix; the segment the cut falls inside is
 /// then shortened to the byte at which the next record began, which is the
 /// same in-place shortening `open` uses to repair a torn tail. A crash between
 /// the two leaves a log that opens and still holds records this was asked to
 /// drop, which is why calling it again is the answer.
 ///
-/// `seq` may be one below the oldest record the log holds, which empties it
-/// and leaves the segment named for the record that comes next -- the shape a
-/// `compact` that keeps nothing leaves. Below that there is no record to
-/// truncate to and the answer is `error.SeqTooOld`.
-pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
-    if (log.options.access == .read) return error.ReadOnly;
-    if (log.segments.items.len == 0) return;
-    if (seq.compare(log.lastSeq()) != .lt) return;
-    if (seq.compare(log.baseSeq()) == .lt) return error.SeqTooOld;
-
-    // The segment the cut falls inside: the one holding `seq`, or the oldest
-    // one when the cut is before every record it holds.
-    var holder = log.segments.items[0];
-    for (log.segments.items) |segment| {
-        if (segment.base_seq.compare(seq) != .gt and seq.compare(segment.last_seq) != .gt) holder = segment;
-    }
-    const offset = try log.offsetAfter(io, holder, seq);
-
+/// A cut before the oldest record empties the log and leaves the segment named
+/// for the record that comes next -- the shape a `compact` that keeps nothing
+/// leaves.
+pub fn truncateTo(log: *Self, io: Io, cut: Cut) Self.TruncateError!void {
+    const holder = log.segments.items[log.segmentIndex(cut.base_seq) orelse aegis.assert.never("a cut names a segment the log holds")];
     log.closeActive(io);
     var i = log.segments.items.len;
     while (i > 0) {
@@ -3816,7 +3804,7 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         try log.dropSegment(io, segment.base_seq);
     }
 
-    const cuts = offset != holder.bytes;
+    const cuts = cut.offset != holder.bytes;
     if (cuts) {
         // The indexes describe the segment by its first record and its length,
         // and appends after the cut can bring it back to that length with
@@ -3827,7 +3815,7 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
         try log.syncDir(io);
         const file = try log.dir.borrow().createFile(io, &segmentName(segment_extension, holder.base_seq), .{ .truncate = false });
         defer file.close(io);
-        try file.setLength(io, offset.raw());
+        try file.setLength(io, cut.offset.raw());
     }
     try log.load(io);
     // What is left is durable before the cut returns. The sync is one of the
@@ -3836,19 +3824,59 @@ pub fn truncateAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!void {
     try log.settle(io);
 }
 
+/// Where the log is cut to end in a record: the segment the cut falls inside,
+/// by its first record, and the bytes of it that stay.
+pub const Cut = struct { base_seq: Seq, offset: Bytes };
+
+/// The cut that leaves `seq` the newest record, for `truncateTo`, or null when
+/// nothing is after it. It reads and changes nothing, so a cut that cannot be
+/// made is refused with every file as it was: `error.SeqTooOld` where `seq` is
+/// further below the oldest record than the one before it, since there is no
+/// record to truncate to, and `error.BrokenBatch` where an atomic batch has
+/// records on both sides, since a batch is there whole or not at all. `seq` may
+/// be one below the oldest record.
+pub fn cutAfter(log: *Self, io: Io, seq: Seq) Self.TruncateError!?Cut {
+    if (log.options.access == .read) return error.ReadOnly;
+    if (log.segments.items.len == 0) return null;
+    if (seq.compare(log.lastSeq()) != .lt) return null;
+    if (seq.compare(log.baseSeq()) == .lt) return error.SeqTooOld;
+
+    // The segment the cut falls inside: the one holding `seq`, or the oldest
+    // one when the cut is before every record it holds.
+    var holder = log.segments.items[0];
+    for (log.segments.items) |segment| {
+        if (segment.base_seq.compare(seq) != .gt and seq.compare(segment.last_seq) != .gt) holder = segment;
+    }
+    return .{ .base_seq = holder.base_seq, .offset = try log.offsetAfter(io, holder, seq) };
+}
+
 /// The byte offset inside `segment` at which the record after `seq` begins,
-/// and `segment.bytes` when `seq` is the last record it holds.
-fn offsetAfter(log: *Self, io: Io, segment: Segment, seq: Seq) OpenError!Bytes {
+/// and `segment.bytes` when `seq` is the last record it holds. The records on
+/// both sides of it are asked for the batch they were written in.
+fn offsetAfter(log: *Self, io: Io, segment: Segment, seq: Seq) (OpenError || error{BrokenBatch})!Bytes {
     var scan = try log.scanOver(&.{segment}, values.no_bytes, .live, null);
     defer scan.deinit(io);
     var offset = segment.header_bytes;
     var index = values.no_records;
-    while (try scan.next(io)) |_| : (index = values.plus(index, .fromRaw(1))) {
+    while (try scan.next(io)) |line| : (index = values.plus(index, .fromRaw(1))) {
         const at = values.advance(segment.base_seq, index) catch return error.CorruptRecord;
-        if (at.compare(seq) == .gt) break;
+        const past = at.compare(seq) == .gt;
+        // A segment cut before its first record keeps no part of a batch.
+        if (at.eql(seq) or (past and offset != segment.header_bytes)) {
+            if (batchIn(line)) |batch| {
+                if (batch.first.compare(seq) != .gt and seq.compare(batch.last) == .lt) return error.BrokenBatch;
+            }
+        }
+        if (past) break;
         offset = scan.position;
     }
     return offset;
+}
+
+/// The atomic batch the record of `text` was written in, or null for one in
+/// none and for a line that is no record.
+fn batchIn(text: Unparsed) ?envelopes.Batch {
+    return (fieldsOf(text) orelse return null).batchOf();
 }
 
 /// Rewrite the log keeping only the records after `keep_after_seq`.
