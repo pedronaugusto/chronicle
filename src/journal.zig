@@ -1157,7 +1157,7 @@ pub fn Journal(comptime Event: type) type {
             if (self.config.access == .read) return error.ReadOnly;
             if (!s.log.write_failed) return s.seq;
 
-            try self.readAgain(s, io, .after_failure);
+            try self.readAgain(s, io);
             // Last: appends go on only once the records before them have been
             // read and handed on.
             s.log.write_failed = false;
@@ -2118,19 +2118,19 @@ pub fn Journal(comptime Event: type) type {
             defer _ = io.swapCancelProtection(protection);
             // A reader has nothing to append by a view that did not get read.
             errdefer s.log.write_failed = s.log.write_failed or (self.config.access == .write and s.log.rearranging);
-            try self.readAgain(s, io, .as_it_is);
+            try self.readAgain(s, io);
         }
 
         /// The journal's view of its files taken again from the disk:
         /// `refresh`, `reconcile` and a reader's `backup`. Whatever part of
         /// it fails, one made again does the rest: a sink takes each record
         /// once, and a waiter is woken as soon as the newest record moves.
-        /// `.after_failure`, the records a sync may have lost are
+        /// Where a write has failed, the records a sync may have lost are
         /// made durable before anybody is told of them.
-        fn readAgain(self: *Self, s: *State, io: Io, how: enum { as_it_is, after_failure }) RefreshError!void {
+        fn readAgain(self: *Self, s: *State, io: Io) RefreshError!void {
             s.filesMove(self.gpa);
             try s.log.reload(io);
-            if (how == .after_failure) try s.log.writeAgain(io);
+            if (s.log.write_failed) try s.log.writeAgain(io);
             s.clearTail();
             // A writer's points are the file's already. A reader's are read
             // after the segments: a writer moves a point before it cuts what
@@ -2829,7 +2829,7 @@ pub fn Journal(comptime Event: type) type {
                 // A reader's segment inventory is a snapshot from its last
                 // open or refresh. Backup begins with a current directory
                 // view so rotations completed before this call are included.
-                try self.readAgain(s, io, .as_it_is);
+                try self.readAgain(s, io);
             }
             return s.log.backup(io, dest);
         }

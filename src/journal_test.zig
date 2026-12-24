@@ -2020,6 +2020,37 @@ test "reconcile writes the records a failed sync may have lost again before it a
     try testing.expectEqualStrings("...", try unsyncedMarks(try ws.read(try ws.segment(1)), &marks));
 }
 
+test "a refresh after a failed sync tells a sink of no record before it is durable" {
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const hooked = try Seam.create(testing.allocator, testing.io, .{});
+    defer hooked.destroy();
+    const io = hooked.io();
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    var fold: Sequenced = .{};
+    try journal.subscribe(io, &.{&fold.sink}, chronicle.beginning);
+    _ = try journal.append(io, .fromRaw(1), created(1, "one"), .{});
+
+    const no_sync = [_]seam.Plan.Entry{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error), seam.fail(.sync_plain, 1, seam.io_error) };
+    hooked.setPlan(&no_sync);
+    try expect.failure(error.InputOutput, journal.append(io, .fromRaw(2), created(2, "two"), .{}));
+    // The refresh syncs the record it found, and is refused that too.
+    hooked.setPlan(&no_sync);
+    try expect.failure(error.InputOutput, journal.refresh(io));
+    hooked.setPlan(&.{});
+    try expect.equal(@as(u64, 1), fold.last);
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+
+    try journal.refresh(io);
+    try expect.equal(@as(u64, 2), fold.last);
+    // Appends go on once `reconcile` has said so, as after any failed write.
+    try expect.failure(error.PersistenceFailed, journal.append(io, .fromRaw(3), created(3, "three"), .{}));
+    try expect.equal(Seq.fromRaw(2), try journal.reconcile(io));
+    _ = try journal.append(io, .fromRaw(3), created(3, "three"), .{});
+    try expect.equal(@as(u64, 3), fold.last);
+}
+
 /// A `.never` journal of five records in segments of two, whose cursor asked
 /// for their sync and was refused it.
 fn failedCursor(hooked: *Seam, ws: *Workspace) !*Journal {

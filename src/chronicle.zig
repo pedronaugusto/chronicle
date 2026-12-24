@@ -1286,6 +1286,10 @@ pub fn Journal(comptime Event: type) type {
         /// older segment is read again only when its file is not the one read
         /// before: one question of the filesystem each.
         ///
+        /// On a writer whose last write failed, the records found are made
+        /// durable before anyone is told of them, as `reconcile` does; it is
+        /// `reconcile` that lets appends go on.
+        ///
         /// Records it finds after the newest one this journal knew are
         /// handed to every subscribed sink, and a `waitPast` they move past
         /// returns: a `.read` journal's folds and waiters follow the writer
