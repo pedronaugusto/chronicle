@@ -467,7 +467,12 @@ test "a truncation point is added to its file, which stays in proportion to the 
     for (3..1003) |version| try journal.truncateStreamBefore(io, stream("s0"), .fromRaw(version));
     const file = try dir.readFileAlloc(io, "truncations", testing.allocator, .unlimited);
     defer testing.allocator.free(file);
-    try testing.expect(std.mem.countScalar(u8, file, '\n') <= 2 * 200 + 64);
+    // The empty lines that keep one within its 512 bytes are counted apart.
+    var points: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, file, '\n');
+    while (lines.next()) |_| points += 1;
+    try testing.expect(points <= 2 * 200 + 64);
+    try testing.expect(std.mem.countScalar(u8, file, '\n') - points < (file.len / 512 + 1) * "{\"s\":\"s199\",\"tb\":1002}\n".len);
 
     const reader = try Journal.open(testing.allocator, io, place.path, .{ .access = .read });
     defer reader.deinit(io);
