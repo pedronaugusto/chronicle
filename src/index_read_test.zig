@@ -358,6 +358,36 @@ test "an index whose checksum holds but whose postings name records without the 
     }
 }
 
+test "a read by key that meets a damaged record in a segment since compacted reads what the compaction kept" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try Journal.open(gpa, io, place.path, .{ .max_segment_records = .fromRaw(10), .sync = .never });
+    defer journal.deinit(io);
+    // Account 1 is on records 2, 4, 6 and 8 of segment 1; segment 11 is the active one.
+    for (1..12) |i| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = if (i <= 8 and i % 2 == 0) 1 else 0 } }, .{});
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    // Segment 1 has its stream index, which the compaction reads and not the segment.
+    try expect.equal(chronicle.no_version, try journal.streamVersion(io, try .of("none")));
+    const name: []const u8 = &chronicle.segmentName(.fromRaw(1));
+    const bytes = try dir.readFileAlloc(io, name, gpa, .unlimited);
+    defer gpa.free(bytes);
+    const fourth = std.mem.find(u8, bytes, "{\"seq\":4,").?;
+    bytes[std.mem.findPos(u8, bytes, fourth, "closed").?] = 'C';
+    try dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+
+    const walk = try journal.readIndexed(io, "account", 1, .after(.fromRaw(0)));
+    defer walk.deinit(io);
+    try expect.equal(chronicle.Seq.fromRaw(2), (try walk.next(io)).?.seq);
+    // Segment 1 gives way to one of the records after 5, its file still open here.
+    try journal.compact(io, .fromRaw(5));
+    try expect.equal(chronicle.Seq.fromRaw(6), (try walk.next(io)).?.seq);
+    try expect.equal(chronicle.Seq.fromRaw(8), (try walk.next(io)).?.seq);
+    try testing.expect(try walk.next(io) == null);
+}
+
 test "a read stopped at a position whose record has changed is StalePosition" {
     const io = testing.io;
     const gpa = testing.allocator;

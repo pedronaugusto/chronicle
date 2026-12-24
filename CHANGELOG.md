@@ -68,6 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `truncateAfter` that is refused keeps the snapshot.
 - After a `truncateAfter` or a `compact` whose records could not be read back, a stream stands at the version of its newest record left, and an append into it takes the next.
 - After a `refresh` that failed, a replay hands on every record after its cursor that the journal knew, or says that a segment is gone. It could pass over a whole segment and give no error. A stream is answered for by the truncation points that go with the segments read.
+- A read by key that meets a damaged record in a segment a compaction has replaced goes on with the records the compaction kept.
 
 ## [0.12.0] - 2026-12-22
 

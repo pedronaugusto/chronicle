@@ -1585,7 +1585,8 @@ pub fn Journal(comptime Event: type) type {
             /// A posting did not name what its index says: the segment's
             /// summary is marked stale, so reads pass it to a read of the
             /// segment whole until its index is built again, and the rest of
-            /// this one is read whole.
+            /// this one is read whole, or, where it has gone since it was
+            /// chosen, what is kept of it.
             fn distrust(walk: *Replay, io: Io) ReplayError!?Record {
                 const self = walk.journal;
                 const by = &walk.by.?;
@@ -1593,7 +1594,7 @@ pub fn Journal(comptime Event: type) type {
                 defer guard.deinit(io);
                 const s = guard.value();
                 if (by.sealed) try s.indexes.summaries.markStale(self.gpa, by.summaryOf());
-                _ = try walk.readingWhole(s, io);
+                if (!try walk.readingWhole(s, io)) return walk.gone();
                 return null;
             }
 
