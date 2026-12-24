@@ -3207,17 +3207,17 @@ pub fn mark(log: *const Self) Mark {
 /// Take back every record staged since `at` was marked, none of them
 /// committed, so the log is exactly as it was.
 ///
-/// What is still buffered is dropped unwritten. A record longer than the free
-/// buffer has already gone to the file, without the newline that ends it, so
-/// the file is cut back to the mark, or zeroed back to it where the space was
-/// reserved ahead. Nothing is scanned: the mark says where the records ended.
+/// What the batch left in a buffer is dropped unwritten; the index's may hold
+/// entries of records before the batch, which stay. A record longer than the
+/// free buffer has already gone to the file, without the newline that ends it,
+/// so the file is cut back to the mark, or zeroed back to it where the space
+/// was reserved ahead. Nothing is scanned: the mark says where the records ended.
 /// A batch that crossed a rotation has sealed whole records into the segment
 /// it left, and those go the way `truncateAfter` takes records back.
 pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
     log.assertValid();
     const active = &log.active.?;
     active.writer.interface.end = 0;
-    active.index_writer.interface.end = 0;
     if (log.segments.items.len != at.segments) {
         const cut = try log.cutAfter(io, at.segment.last_seq) orelse return;
         return log.truncateTo(io, cut);
@@ -3245,9 +3245,12 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
     }
     active.writer.pos = at.segment.bytes.raw();
     if (values.below(at.index_length, .fromRaw(active.index_writer.pos))) {
+        active.index_writer.interface.end = 0;
         try active.index_file.borrow().setLength(io, at.index_length.raw());
+        active.index_writer.pos = at.index_length.raw();
+    } else {
+        active.index_writer.interface.end = @intCast(at.index_length.raw() - active.index_writer.pos);
     }
-    active.index_writer.pos = at.index_length.raw();
     active.builder = at.builder;
     log.segments.items[log.segments.items.len - 1] = at.segment;
     log.chain = at.chain;

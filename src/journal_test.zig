@@ -8201,6 +8201,35 @@ test "opening a log that was synced and closed costs no scan of it, and one clos
     try expect.equal(@as(u64, 0), try openScans(&ws, options));
 }
 
+test "a refused batch leaves the newest segment's index as it was, for the next open to take" {
+    const io = testing.io;
+    const long: [4096]u8 = @splat('n');
+    // The batch is refused at its first record, and with two of them staged;
+    // the index holds an entry for each record, or for the first alone.
+    for ([_]u64{ 1, 3 }) |refused_at| for ([_]u64{ 0, 4096 }) |interval| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const options: Journal.Options = .{ .max_record_bytes = .fromRaw(1024), .index_interval_bytes = .fromRaw(interval) };
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..4) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+            var entries: [3]Journal.Entry = undefined;
+            for (&entries, 1..) |*entry, n| entry.* = .{ .at = .fromRaw(9), .event = created(9, if (n == refused_at) &long else "n") };
+            try expect.failure(error.RecordTooLarge, journal.appendAll(io, &entries, .{}));
+            _ = try journal.append(io, .fromRaw(4), created(4, "n"), .{});
+            // Looked up through the index while it is written, too.
+            const walk = try journal.replay(io, Seq.fromRaw(3));
+            defer walk.deinit(io);
+            try expect.equal(Seq.fromRaw(4), (try walk.next(io)).?.seq);
+        }
+        try expect.equal(@as(u64, 0), try openScans(&ws, options));
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        try expectHolds(io, journal, 1, 4);
+    };
+}
+
 /// How many segments one open of the log scanned.
 fn openScans(ws: *Workspace, options: Journal.Options) !u64 {
     const io = testing.io;
