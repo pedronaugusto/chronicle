@@ -30,6 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After `truncateAfter`, a sink that had a cut record is stale until `recover`.
 - `waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
 - The `truncations` file may hold more than one line for a stream, the last being its point. 0.12 reads such a file, but refuses the journal where a crash left the file a torn end: a journal that was once truncated by this version is not promised to open with 0.12.
+- `TruncateError` holds `SeqInsideBatch`: a `truncateAfter` whose `seq` has records of one atomic batch on both sides is refused.
 
 ### Added
 
@@ -63,6 +64,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A segment whose distinct keys come to 4 GiB in an exact index is sealed early, as one past `Options.index_memory` is. An index no file can hold is passed over by `buildIndexes`, and its segment read whole.
 - A lookup of a stream not in memory costs the same however many streams have come and gone from the `Options.stream_heads` kept.
 - A replay from a cursor in the newest segment reads every record after it once a lookup by time, a `subscribe` or a `recover` has built an older segment's missing index: the two indexes no longer share a buffer.
+- A `truncateAfter` inside an atomic batch changes nothing. It took the batch's records before the cut too, and under `.on_truncated = .fail` left a journal that did not open.
+- A `truncateAfter` that is refused keeps the snapshot.
 
 ## [0.12.0] - 2026-12-22
 

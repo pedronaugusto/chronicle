@@ -9942,6 +9942,79 @@ test "a reader beside the writer reads a batch once its last record is there" {
     try expect.equal(@as(?Journal.Record, null), try walk.next(io));
 }
 
+test "a truncation inside an atomic batch is refused with every record and the snapshot kept, and one at either end of it is made" {
+    const io = testing.io;
+    for ([_]chronicle.OnTruncated{ .drop, .fail }) |on_truncated| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const options: Journal.Options = .{ .on_truncated = on_truncated };
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..3) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+            const batch = atomicEntries();
+            _ = try journal.appendAll(io, &batch, .{ .commit = .atomic });
+            try journal.snapshot(io, "state through five");
+            _ = try journal.append(io, .fromRaw(6), created(6, "after"), .{});
+
+            const was = try ws.read(try ws.segment(1));
+            for ([_]u64{ 3, 4 }) |inside| {
+                try expect.failure(error.SeqInsideBatch, journal.truncateAfter(io, Seq.fromRaw(inside)));
+                try testing.expectEqualStrings(was, try ws.read(try ws.segment(1)));
+                try testing.expect(ws.exists(try ws.sub(chronicle.snapshot_name)));
+                try testing.expect(!(try journal.status(io)).persistence_failed);
+                try expect.equal(Seq.fromRaw(6), try journal.lastSeq(io));
+            }
+            // After the batch's last record, and the journal goes on.
+            try journal.truncateAfter(io, Seq.fromRaw(5));
+            try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+            try testing.expect(ws.exists(try ws.sub(chronicle.snapshot_name)));
+            try expect.equal(Seq.fromRaw(6), (try journal.append(io, .fromRaw(6), created(6, "again"), .{})).seq);
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        try expect.equal(Records.fromRaw(6), try journal.verify(io));
+        // Before its first.
+        try journal.truncateAfter(io, Seq.fromRaw(2));
+        try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+        try expect.equal(Records.fromRaw(2), try journal.verify(io));
+        try testing.expect(!ws.exists(try ws.sub(chronicle.snapshot_name)));
+    }
+}
+
+test "a truncation inside what a compaction kept of an atomic batch is refused, and one before all of it is made" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    for (1..3) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+    const batch = atomicEntries();
+    _ = try journal.appendAll(io, &batch, .{ .commit = .atomic });
+    try journal.compact(io, Seq.fromRaw(3));
+    try expect.failure(error.SeqInsideBatch, journal.truncateAfter(io, Seq.fromRaw(4)));
+    try expect.equal(Seq.fromRaw(5), try journal.lastSeq(io));
+    try journal.truncateAfter(io, Seq.fromRaw(3));
+    try expect.equal(Seq.fromRaw(3), try journal.lastSeq(io));
+    try expect.equal(Records.fromRaw(0), try journal.verify(io));
+    try expect.equal(Seq.fromRaw(4), (try journal.append(io, .fromRaw(4), created(4, "after"), .{})).seq);
+}
+
+test "a truncation refused as below the oldest record keeps the snapshot" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const journal = try Journal.open(testing.allocator, io, ws.path, small(3, 1024));
+    defer journal.deinit(io);
+    for (1..10) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+    try journal.snapshot(io, "state through nine");
+    _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(6));
+    try expect.failure(error.SeqTooOld, journal.truncateAfter(io, Seq.fromRaw(1)));
+    const snapshot = (try journal.loadSnapshot(testing.allocator, io)) orelse return error.TestExpectedSnapshot;
+    defer snapshot.deinit();
+    try expect.equal(Seq.fromRaw(9), snapshot.seq);
+}
+
 test "an atomic batch stays in one segment past the segment's limits" {
     const io = testing.io;
     var ws = try Workspace.init("log");

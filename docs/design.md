@@ -188,6 +188,8 @@ newest segment, and only once:
   hole is damage and the open is refused.
 - A cut inside an atomic batch goes back to the batch's first record, so a batch is
   there whole or not at all. A `.group` batch keeps the prefix before the cut.
+  This is a crash's cut: `truncateAfter` inside a batch is `error.SeqInsideBatch`,
+  asked of the records on both sides of the cut before any file is changed.
 - The final line may also be cut short, or not match its checksum with no zero byte in
   it: it is dropped. Anywhere else a mismatch is no power cut, and is refused: by the read
   that meets it, or by the open when there is something to cut as well, whichever record
