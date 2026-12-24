@@ -497,6 +497,44 @@ test "a stream read whose next failed reads the same record when asked again" {
     try expect.equalSlices(u32, &.{ 2, 3 }, try rest(walk, &buf));
 }
 
+test "a cut whose records could not be read back leaves each stream at the version its records left say" {
+    const io = testing.io;
+    for ([_]enum { truncate, compact }{ .truncate, .compact }) |cut| {
+        var place = try Place.init();
+        defer place.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, place.path, .{});
+            defer journal.deinit(io);
+            // The compaction takes two records of no stream, so it raises no stream's truncation point.
+            for (1..7) |i| {
+                if (cut == .compact and i <= 2) {
+                    _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+                } else {
+                    _ = try journal.appendTo(io, stream("a"), .any, .fromRaw(@intCast(i)), deposit(@intCast(i)));
+                }
+            }
+        }
+        const journal = try Journal.open(testing.allocator, io, place.path, .{ .schema_version = 2, .migrate = Refusing.migrate, .tail_records = .fromRaw(2) });
+        defer journal.deinit(io);
+        const whole: u64 = if (cut == .compact) 4 else 6;
+        try expect.equal(StreamVersion.fromRaw(whole), try journal.streamVersion(io, stream("a")));
+
+        Refusing.next = true;
+        switch (cut) {
+            .truncate => try expect.failure(error.Unmigratable, journal.truncateAfter(io, .fromRaw(3))),
+            .compact => try expect.failure(error.Unmigratable, journal.compact(io, .fromRaw(2))),
+        }
+        // The files are cut, and the journal goes on.
+        try testing.expect(!(try journal.status(io)).persistence_failed);
+        const left: u64 = if (cut == .compact) 4 else 3;
+        const next = try journal.appendTo(io, stream("a"), .{ .exact = .fromRaw(left) }, .fromRaw(7), deposit(7));
+        try expect.equal(StreamVersion.fromRaw(left + 1), next.version);
+        var buf: [8]u32 = undefined;
+        const held: []const u32 = if (cut == .compact) &.{ 3, 4, 5, 6, 7 } else &.{ 1, 2, 3, 7 };
+        try expect.equalSlices(u32, held, try amounts(journal, "a", chronicle.no_version, &buf));
+    }
+}
+
 test "a stream read says when one of its records is damaged" {
     const io = testing.io;
     const gpa = testing.allocator;

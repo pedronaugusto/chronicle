@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The empty string is a key of an exact index like any other: room is made for it before its record is written, where a segment's first record has it too.
 - A replay from a cursor in the newest segment reads every record after it once a lookup by time or a `subscribe` has built an older segment's missing index: the two indexes no longer share a buffer.
 - After a `refresh` that failed, a replay hands on every record after its cursor that the journal knew, or says that a segment is gone. It could pass over a whole segment and give no error.
+- After a `truncateAfter` or a `compact` whose records could not be read back, a stream stands at the version of its newest record left, and an append into it takes the next.
 
 ## [0.12.0] - 2026-12-22
 

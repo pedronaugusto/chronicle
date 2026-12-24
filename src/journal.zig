@@ -2456,6 +2456,9 @@ pub fn Journal(comptime Event: type) type {
             if (s.log.write_failed) return error.PersistenceFailed;
             if (values.below(seq, s.seq)) try self.retireSnapshotAfter(s, io, seq);
             errdefer s.log.write_failed = s.log.rearranging;
+            // Before anything can fail: the book describes segments about to
+            // change, and `fillTail` may not be reached or not finish.
+            s.streams.stale = true;
             try s.log.truncateAfter(io, seq);
             s.indexes.reread(self.gpa);
             s.clearTail();
@@ -2505,6 +2508,9 @@ pub fn Journal(comptime Event: type) type {
                 s.log.write_failed = s.log.rearranging;
                 s.dropTailBefore(values.following(s.log.baseSeq()));
             }
+            // Before anything can fail: the book describes segments about to
+            // change, and `fillTail` may not be reached or not finish.
+            s.streams.stale = true;
             try s.log.compact(io, keep_after_seq);
             s.indexes.reread(self.gpa);
             // The streams' records below their truncation points become
