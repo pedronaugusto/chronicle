@@ -1353,3 +1353,61 @@ test "every crash of the open after a crash, the older of two segments compacted
     defer disk.deinit();
     try everyCrashOfTheNextOpen(s, disk, Reopened.compacts, .{});
 }
+
+/// A truncation point that is in its file and no sync has covered, as a
+/// process killed before its sync leaves it: read by the next open as any
+/// other, and lost by a power cut.
+const Unsynced = struct {
+    const id = Points.ids[1];
+
+    fn run(base: Io, sim: *shakedown.Sim) !void {
+        const gpa = sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        {
+            const journal = try Journal.open(gpa, io, "log", options());
+            defer journal.deinit(io);
+            for (1..5) |n| _ = try journal.append(io, .fromRaw(@intCast(n)), event(n), .{ .stream = .{ .id = Points.stream(1) } });
+            try journal.truncateStreamBefore(io, Points.stream(1), .fromRaw(2));
+        }
+        {
+            const file = try Io.Dir.cwd().openFile(io, "log/truncations", .{ .mode = .write_only });
+            defer file.close(io);
+            try file.writePositionalAll(io, "{\"s\":\"" ++ id ++ "\",\"tb\":3}\n", (try file.stat(io)).size);
+        }
+        const journal = try Journal.open(gpa, io, "log", options());
+        defer journal.deinit(io);
+        try expect.failure(error.StreamCompacted, journal.readStream(io, Points.stream(1), .fromRaw(2)));
+        // The event of version 2 leaves the files here.
+        try journal.compact(io, chronicle.beginning);
+    }
+
+    fn check(base: Io, sim: *shakedown.Sim) !void {
+        const gpa = sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", .{ .access = .read, .verify = .full });
+        defer journal.deinit(io);
+        try expect.failure(error.StreamCompacted, journal.readStream(io, Points.stream(1), .fromRaw(2)));
+        const kept = try journal.readStream(io, Points.stream(1), .fromRaw(3));
+        defer kept.deinit();
+        for (3..5) |version| try expect.equal(version, (try kept.next(io)).?.stream.?.version.raw());
+        try testing.expect(try kept.next(io) == null);
+    }
+};
+
+test "a truncation point is durable before a compaction takes the events below it out of the files" {
+    const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+    defer sim.deinit();
+    try finished(sim, Unsynced.run, .{ sim.io(), sim });
+    try sim.fs().crash(.lose_all);
+    const disk = try sim.fs().snapshot();
+    defer disk.deinit();
+
+    const after = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+    defer after.deinit();
+    after.fs().restore(disk);
+    try finished(after, Unsynced.check, .{ after.io(), after });
+}
