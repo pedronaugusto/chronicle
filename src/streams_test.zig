@@ -623,6 +623,30 @@ test "compaction takes a truncated stream's events out of the files and leaves e
     try expect.equal(StreamVersion.fromRaw(5), try journal.streamVersion(io, stream("person-7")));
 }
 
+test "a segment cut by a compaction says in its header that it holds stubs" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var place = try Place.init();
+    defer place.deinit();
+    const options: Journal.Options = .{ .max_segment_records = .fromRaw(4) };
+    const journal = try Journal.open(gpa, io, place.path, options);
+    defer journal.deinit(io);
+    for ([_][]const u8{ "p", "keep", "p", "keep", "keep" }, 1..) |id, i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream(id) } });
+    try journal.truncateStreamBefore(io, stream("p"), .fromRaw(3));
+    try journal.compact(io, chronicle.beginning);
+    // Record 1 goes with its segment's name, and record 3 stays, a stub.
+    try journal.compact(io, .fromRaw(1));
+
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    const bytes = try dir.readFileAlloc(io, &chronicle.segmentName(.fromRaw(2)), gpa, .unlimited);
+    defer gpa.free(bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "{\"chronicle\":2,\"base\":2,"));
+    try testing.expect(std.mem.find(u8, bytes, "\"sc\":") != null);
+    // The stub is stepped over.
+    try expect.equal(chronicle.Records.fromRaw(3), try journal.verify(io));
+}
+
 test "a compaction that finds only stubs below the truncation points writes no segment, and opens none for them" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();

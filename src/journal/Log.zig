@@ -124,7 +124,7 @@ pub const SegmentHeader = struct {
     }
 };
 
-const SegmentHead = struct { root: u32, header_bytes: Bytes };
+const SegmentHead = struct { version: u32, root: u32, header_bytes: Bytes };
 
 /// The header a segment's first line carries, read through its members as a
 /// record is. Nothing here guesses: a line that does not read as this object
@@ -3680,7 +3680,7 @@ fn segmentHeaderFromLine(segment: Segment, line: Line) OpenError!SegmentHead {
     if (!line.terminated) return error.UnsupportedFormat;
     const header = try line.unparsed().parse({}, parseSegmentHeader);
     if (!readable(header.version) or header.base_seq != segment.base_seq) return error.UnsupportedFormat;
-    return .{ .root = header.root, .header_bytes = .fromRaw(line.bytes.len + 1) };
+    return .{ .version = header.version, .root = header.root, .header_bytes = .fromRaw(line.bytes.len + 1) };
 }
 
 /// The checksum of a segment's last record, which the next one links back to,
@@ -4148,8 +4148,10 @@ pub fn redactSegment(
 }
 
 /// Copy the records of `segment` from `keep_from` onward into a new segment
-/// named for `keep_from`, durably, without holding the whole segment.
+/// named for `keep_from`, durably, without holding the whole segment. The new
+/// one says the format the old one did, since the records may hold a stub.
 fn rewriteSegment(log: *Self, io: Io, segment: Segment, keep_from: Seq) CompactError!void {
+    const head = try log.readSegmentHeader(io, segment);
     const name = segmentName(segment_extension, keep_from);
     var pending = try airlock.create(io, log.dir.borrow().*, &name, .{ .temp = .{ .random = temp_prefix } });
     // Before the publish this removes the temporary; after it, nothing.
@@ -4172,7 +4174,7 @@ fn rewriteSegment(log: *Self, io: Io, segment: Segment, keep_from: Seq) CompactE
             const root = (fieldsOf(line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
             var buffer: [96]u8 = undefined;
             const header: SegmentHeader = .{
-                .version = log_format,
+                .version = head.version,
                 .base_seq = keep_from,
                 .root = root,
             };
