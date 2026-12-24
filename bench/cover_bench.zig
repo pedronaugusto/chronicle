@@ -42,7 +42,7 @@ fn now(io: Io) Io.Timestamp {
 }
 /// The smoke run's clock: one tick a reading, so a smoke run times nothing.
 var smoke_ticks: aegis.Atomic(Ticks) = .init(.fromRaw(0));
-const Ticks = aegis.units.Count(enum { tick }, i64);
+const Ticks = aegis.units.Count(enum { tick }, u32);
 fn since(io: Io, started: Io.Timestamp) u64 {
     if (smoke) return 1;
     return @intCast(@max(started.untilNow(io, .awake).toNanoseconds(), 1));
@@ -331,12 +331,14 @@ fn refresh(io: Io, gpa: std.mem.Allocator, scratch: []const u8) !void {
 }
 
 const Stamp = aegis.units.Instant(.awake, .nanosecond, i64);
-const Records = aegis.units.Count(enum { record }, u64);
+const Records = aegis.units.Count(enum { record }, u32);
 const Ended = enum(u8) { no, yes };
 const Latency = aegis.units.Duration(.nanosecond, i64);
 
 const Waiter = struct {
-    sent_at: aegis.Atomic(Stamp) = .init(.fromRaw(0)),
+    /// Written before the append the waiter waits for, and read once its record
+    /// is in hand: the journal orders the two.
+    sent_at: Stamp = .fromRaw(0),
     done: aegis.Atomic(Records) = .init(.fromRaw(0)),
     /// Set by the waiter however it ends, so that the appender stops
     /// waiting for a record it will never take and awaits the error.
@@ -350,7 +352,7 @@ fn stamp(io: Io) i64 {
 
 /// Wait past each new record and take it in hand: `waitPast`, then
 /// `copySince`.
-fn wait(io: Io, gpa: std.mem.Allocator, journal: *J, rounds: u64, waiter: *Waiter) !void {
+fn wait(io: Io, gpa: std.mem.Allocator, journal: *J, rounds: usize, waiter: *Waiter) !void {
     defer waiter.ended.store(.yes, .release);
     var cursor: chronicle.Seq = .fromRaw(1000);
     for (0..rounds) |i| {
@@ -364,9 +366,9 @@ fn wait(io: Io, gpa: std.mem.Allocator, journal: *J, rounds: u64, waiter: *Waite
                 break;
             }
         }
-        const took = waiter.sent_at.load(.acquire).saturatingDurationTo(.fromRaw(stamp(io)));
+        const took = waiter.sent_at.saturatingDurationTo(.fromRaw(stamp(io)));
         if (took.compare(.fromRaw(0)) == .gt) waiter.latency = waiter.latency.saturatingAdd(took);
-        waiter.done.store(.fromRaw(i + 1), .release);
+        waiter.done.store(.fromRaw(@intCast(i + 1)), .release);
     }
 }
 
@@ -374,17 +376,17 @@ fn waitPast(io: Io, gpa: std.mem.Allocator, scratch: []const u8) !void {
     const journal = try J.open(gpa, io, scratch, .{ .sync = .never });
     defer journal.deinit(io);
     try fill(journal, io, 1000);
-    const rounds: u64 = if (smoke) 2 else 1000;
+    const rounds: usize = if (smoke) 2 else 1000;
     var waiter: Waiter = .{};
     var task = try io.concurrent(wait, .{ io, gpa, journal, rounds, &waiter });
     for (0..rounds) |i| {
-        waiter.sent_at.store(.fromRaw(stamp(io)), .release);
+        waiter.sent_at = .fromRaw(stamp(io));
         _ = try journal.append(io, .fromRaw(@intCast(1001 + i)), .{ .value = 1, .padding = padding }, .{});
-        while (waiter.done.load(.acquire).compare(.fromRaw(i + 1)) == .lt) {
+        while (waiter.done.load(.acquire).compare(.fromRaw(@intCast(i + 1))) == .lt) {
             if (waiter.ended.load(.acquire) == .yes) break;
             std.atomic.spinLoopHint();
         }
-        if (waiter.done.load(.acquire).compare(.fromRaw(i + 1)) == .lt) break;
+        if (waiter.done.load(.acquire).compare(.fromRaw(@intCast(i + 1))) == .lt) break;
     }
     try task.await(io);
     try row("wait-past", "latency", waiter.latency.toSeconds(f64) * 1e6 / @as(f64, @floatFromInt(rounds)), "us");

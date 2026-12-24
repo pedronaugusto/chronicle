@@ -364,8 +364,8 @@ pub const Index = struct {
 
     fn checkExact(index: Index, of: Of) Refused!void {
         if (index.summary.len == 0 or index.summary.len % filter.block_bytes != 0) return error.NotIndex;
-        var taken: u64 = 0;
-        var heap_at: u64 = 0;
+        var taken: usize = 0;
+        var heap_at: usize = 0;
         var previous: ?[]const u8 = null;
         for (0..index.keys) |k| {
             const key = index.tableAt(k);
@@ -406,7 +406,7 @@ pub const Index = struct {
     }
 
     /// The `i`th entry of an exact index's keys' table.
-    fn tableAt(index: Index, i: usize) struct { at: u64, len: u64, first: u64, count: u64 } {
+    fn tableAt(index: Index, i: usize) struct { at: usize, len: usize, first: usize, count: usize } {
         const r = index.table[i * key_bytes ..][0..key_bytes];
         return .{
             .at = std.mem.readInt(u32, r[0..4], .little),

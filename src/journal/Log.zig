@@ -2841,7 +2841,8 @@ fn indexedSeqAtOrAfter(log: *Self, io: Io, at: usize, want: Time) OpenError!?Seq
         // some of the records, and any of the others could be the answer.
         return null;
     }
-    for (0..indexed.entries.raw()) |slot| {
+    var slot: u64 = 0;
+    while (slot < indexed.entries.raw()) : (slot += 1) {
         const entry = (try log.indexEntryAt(io, file, slot)) orelse return null;
         if (!values.below(entry.at, want)) return entry.seq;
     }
