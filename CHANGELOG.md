@@ -60,6 +60,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A sink is never moved past records a compaction removed before it was handed them: it is stale, and `recover` says `HistoryDropped`.
 - An event whose maps hold more than 128 keys and a `Raw` whose objects hold more than 128 names are appended, where each was `OutOfMemory`.
 - The empty string is a key of an exact index like any other: room is made for it before its record is written, where a segment's first record has it too.
+- A segment whose distinct keys come to 4 GiB in an exact index is sealed early, as one past `Options.index_memory` is. An index no file can hold is passed over by `buildIndexes`, and its segment read whole.
 
 ## [0.12.0] - 2026-12-22
 

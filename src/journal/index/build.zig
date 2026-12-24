@@ -174,8 +174,10 @@ comptime {
 pub const NewKeys = struct { count: usize = 0, bytes: usize = 0 };
 
 /// One index's entries for one segment, keys interned by `keyHash`, which is the
-/// filter's but for the tests that make keys share one.
-pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
+/// filter's but for the tests that make keys share one, and their bytes at most
+/// `most_heap_bytes`, which is what `KeySpan.at` and an index file's header can
+/// say but for the test of that limit.
+pub fn PendingWith(comptime keyHash: fn ([]const u8) u64, comptime most_heap_bytes: u32) type {
     return struct {
         const Self = @This();
 
@@ -223,13 +225,14 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
 
         /// Room for `records` more records of an exact index and for the keys
         /// `new` among theirs, grown through `budget`: `error.IndexMemory`
-        /// when it would pass its limit. What is grown stays, charged, until
-        /// `deinit`.
+        /// when it would pass its limit, or the keys' bytes would pass
+        /// `most_heap_bytes`. What is grown stays, charged, until `deinit`.
         pub fn reserveExact(p: *Self, budget: *Budget, records: usize, new: NewKeys) (Allocator.Error || BudgetError)!void {
             budget.refused = false;
             const gpa = budget.allocator();
             p.exact.ensureUnusedCapacity(gpa, records) catch return refusal(budget);
             if (new.count == 0) return;
+            if (new.bytes > most_heap_bytes - p.heap.items.len) return error.IndexMemory;
             p.heap.ensureUnusedCapacity(gpa, new.bytes) catch return refusal(budget);
             p.spans.ensureUnusedCapacity(gpa, new.count) catch return refusal(budget);
             p.table.ensureUnusedCapacityContext(gpa, @intCast(new.count), .{ .pending = p }) catch return refusal(budget);
@@ -249,9 +252,9 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
 
         /// A record whose exact key is `key` added, its key interned, what
         /// it grows charged to `budget`: `error.KeyTooLong` past
-        /// `format.max_key_bytes`, `error.IndexMemory` when the budget would
-        /// be passed. Nothing is added on an error. After a `reserveExact`
-        /// that made room for it, it allocates nothing.
+        /// `format.max_key_bytes`, `error.IndexMemory` when the budget or
+        /// `most_heap_bytes` would be passed. Nothing is added on an error.
+        /// After a `reserveExact` that made room for it, it allocates nothing.
         pub fn addExact(p: *Self, budget: *Budget, key: []const u8, seq: Seq, offset: Bytes) (Allocator.Error || BudgetError || KeyError)!void {
             if (key.len > format.max_key_bytes) return error.KeyTooLong;
             const counted = try p.past(seq);
@@ -351,7 +354,7 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
 
         /// The index file of these entries for segment and index `of`, into
         /// `out`: each record under its own whole key.
-        pub fn encode(p: *const Self, gpa: Allocator, of: format.Of, out: *std.ArrayList(u8)) Allocator.Error!void {
+        pub fn encode(p: *const Self, gpa: Allocator, of: format.Of, out: *std.ArrayList(u8)) (Allocator.Error || format.TooLarge)!void {
             aegis.assert.invariant(!of.extra and of.base_seq.eql(p.base), "a pending index keeps no extra column, and is encoded for its own segment");
             const entries = try gpa.alloc(format.Entry, p.len());
             defer gpa.free(entries);
@@ -369,7 +372,7 @@ pub fn PendingWith(comptime keyHash: fn ([]const u8) u64) type {
 }
 
 /// A pending index over the filter's hash.
-pub const Pending = PendingWith(filter.hash);
+pub const Pending = PendingWith(filter.hash, std.math.maxInt(u32));
 
 /// The longest index file name: a segment's 20 digits, `.`, the index's
 /// name, and the extension.
@@ -516,7 +519,7 @@ fn sameHash(_: []const u8) u64 {
 test "keys sharing a hash are kept apart, and each record is filed under its own key at the seal" {
     const gpa = testing.allocator;
     var budget: Budget = .init(gpa, values.furthest);
-    var p: PendingWith(sameHash) = .{};
+    var p: PendingWith(sameHash, std.math.maxInt(u32)) = .{};
     defer p.deinit(&budget);
     p.clear(.fromRaw(10));
     const keys = [_][]const u8{ "alpha", "beta", "alpha", "a key longer than eight bytes", "beta", "gamma" };
@@ -536,6 +539,22 @@ test "keys sharing a hash are kept apart, and each record is filed under its own
         for (keys) |other| expected += @intFromBool(std.mem.eql(u8, other, k));
         try expect.equal(expected, run.end - run.first);
     }
+}
+
+test "keys past what a span and a file can say are refused as memory is, before any is added, and those there still take records" {
+    var budget: Budget = .init(testing.allocator, values.furthest);
+    var p: PendingWith(filter.hash, 8) = .{};
+    defer p.deinit(&budget);
+    p.clear(.fromRaw(1));
+    try p.addExact(&budget, "abcde", .fromRaw(1), .fromRaw(0));
+    try expect.failure(error.IndexMemory, p.reserveExact(&budget, 1, .{ .count = 1, .bytes = 4 }));
+    try expect.failure(error.IndexMemory, p.addExact(&budget, "wxyz", .fromRaw(2), .fromRaw(10)));
+    try expect.equal(1, p.len());
+    try testing.expect(p.isNew("wxyz"));
+    try p.addExact(&budget, "xyz", .fromRaw(2), .fromRaw(10));
+    try p.addExact(&budget, "abcde", .fromRaw(3), .fromRaw(20));
+    try p.addExact(&budget, "", .fromRaw(4), .fromRaw(30));
+    try expect.equal(4, p.len());
 }
 
 test "an ordered pending index encodes its keys, and its file is named for the segment and the index" {

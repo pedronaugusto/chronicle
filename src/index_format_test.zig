@@ -228,6 +228,30 @@ test "a file's header is the same bytes on every host, its zero bytes zero, and 
     }
 }
 
+test "more records, key bytes or filter bytes than the header can count make no file" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const long: [40]u8 = @splat('k');
+    var many: [33]Entry = undefined;
+    for (&many, 0..) |*entry, i| entry.* = .exact("a", .fromRaw(100 + i), .fromRaw(i), 0);
+    var keyed: [22]Entry = undefined;
+    for (&keyed, 0..) |*entry, i| entry.* = .exact(long[0 .. i % 2], .fromRaw(100 + i), .fromRaw(i), 0);
+    var ordered: [33]Entry = undefined;
+    for (&ordered, 0..) |*entry, i| entry.* = .ordered(i, .fromRaw(100 + i), .fromRaw(i));
+    // A filter of one or two keys is 32 bytes, and an ordered index's summary 16.
+    const exact = ofKind(.exact, false);
+    try expect.failure(error.IndexTooLarge, format.encodeWithin(gpa, exact, &many, 32, &out));
+    try expect.failure(error.IndexTooLarge, format.encodeWithin(gpa, exact, &.{.exact(&long, .fromRaw(100), .fromRaw(0), 0)}, 39, &out));
+    try expect.failure(error.IndexTooLarge, format.encodeWithin(gpa, exact, &keyed, 31, &out));
+    try expect.failure(error.IndexTooLarge, format.encodeWithin(gpa, ofKind(.ordered, false), &ordered, 32, &out));
+    // Each at the limit is a file.
+    try format.encodeWithin(gpa, exact, &many, 33, &out);
+    try expect.equal(33, (try Index.parse(.init(out.items), exact)).postings);
+    try format.encodeWithin(gpa, exact, &keyed, 32, &out);
+    try expect.equal(2, (try Index.parse(.init(out.items), exact)).keys);
+}
+
 test "a file's header alone says which segment and index it describes" {
     const gpa = testing.allocator;
     const of = ofKind(.exact, true);

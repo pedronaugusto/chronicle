@@ -561,6 +561,33 @@ test "a version raised makes every file of the index stale, and buildIndexes wri
     try testing.expect(status.indexes[0].indexed == 2 and status.indexes[0].rebuilt == 2 and status.indexes[1].rebuilt == 0);
 }
 
+test "a segment whose index no file can hold is passed over by buildIndexes, which goes on to the others and ends" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try Journal.open(gpa, io, place.path, options);
+    defer journal.deinit(io);
+    for (0..7) |i| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = i } }, .{});
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    for ([_][]const u8{ "00000000000000000001.account.cdx", "00000000000000000004.account.cdx" }) |name| try dir.deleteFile(io, name);
+    // No task is using the journal: what a build of segment 1 leaves, past a header's counts.
+    const s = journal.state.state.teardown();
+    const first = s.log.segments.items[0];
+    try s.indexes.unindexable.append(gpa, .{ .base_seq = first.base_seq.raw(), .segment_bytes = first.bytes.raw(), .index = 0 });
+
+    try expect.equal(Journal.BuildProgress{ .segment = .fromRaw(4), .left = 0 }, (try journal.buildIndexes(io)).?);
+    try testing.expect(try journal.buildIndexes(io) == null);
+    const status = try journal.indexStatus(io);
+    try testing.expect(status.indexes[0].indexed == 1 and status.indexes[0].missing == 1);
+    // Read whole, its records are found.
+    const walk = try journal.readIndexed(io, "account", 1, .after(.fromRaw(0)));
+    defer walk.deinit(io);
+    try expect.equal(chronicle.Seq.fromRaw(2), (try walk.next(io)).?.seq);
+    try testing.expect(try walk.next(io) == null);
+}
+
 test "a journal opened to read builds no index" {
     const io = testing.io;
     var place = try Place.init();

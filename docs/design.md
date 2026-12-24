@@ -493,8 +493,11 @@ without it (each record decoded, a stub passed over, its keys computed as an
 append computes them, an exact key too long being no key), and its files written
 under the lock, through `format.encode` as a seal does, so a built file and a
 sealed one are the same bytes; a segment whose length changed or that went while
-it was read is left for the next call. `indexStatus` counts per index the sealed
-segments with and without a current file, by the summaries or else by each
+it was read is left for the next call. An index whose records, keys' bytes or
+filter's bytes pass the header's 32-bit counts (`error.IndexTooLarge`) has no
+file: `buildIndexes` notes it and goes on, and its segment is read whole. The
+active segment seals early before its keys' bytes come that far. `indexStatus`
+counts per index the sealed segments with and without a current file, by the summaries or else by each
 file's header and name read into the stack (it allocates nothing; a file that
 cannot be read is missing), the segments reads read whole, the files built, and
 the early seals for `index_memory`.

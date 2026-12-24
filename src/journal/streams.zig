@@ -112,7 +112,7 @@ fn indexOf(base_seq: Seq, segment_bytes: Bytes) format.Of {
 
 /// The index file of a segment holding `placed` (in the order they were
 /// appended), into `out`.
-pub fn encode(gpa: Allocator, base_seq: Seq, segment_bytes: Bytes, placed: []const Placed, out: *std.ArrayList(u8)) Allocator.Error!void {
+pub fn encode(gpa: Allocator, base_seq: Seq, segment_bytes: Bytes, placed: []const Placed, out: *std.ArrayList(u8)) (Allocator.Error || format.TooLarge)!void {
     const entries = try gpa.alloc(format.Entry, placed.len);
     defer gpa.free(entries);
     for (entries, placed) |*e, p| e.* = .exact(p.id, p.entry.seq, p.entry.offset, p.entry.version.raw());

@@ -1163,7 +1163,9 @@ pub fn Journal(comptime Event: type) type {
         /// was declared or its version raised, one whose file was damaged,
         /// removed or found not to describe it, one that sealed while its
         /// indexes in memory could not hold all its records. Null when every
-        /// sealed segment has them. A program runs it on its own `Io`, a
+        /// sealed segment has them, but one whose index no file can hold,
+        /// having more records or bytes of keys than its 32-bit counts can
+        /// say: that one is read whole. A program runs it on its own `Io`, a
         /// segment a call, as long as it likes: reads by key are right
         /// throughout, reading whole a segment that has no file yet.
         ///

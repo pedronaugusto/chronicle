@@ -175,6 +175,9 @@ pub fn Journal(comptime Event: type) type {
             buf: std.ArrayList(u8) = .empty,
             /// The sealed segments' indexes' summaries, read for reads by key.
             summaries: field_index.read.Summaries,
+            /// The sealed segments' indexes that no file can hold, as
+            /// `buildIndexes` found: not built again.
+            unindexable: std.ArrayList(field_index.read.Summaries.Of) = .empty,
             /// Per index, how many segments reads by key have read whole for
             /// want of a current index file.
             scanned: [declared.count]u64 = @splat(0),
@@ -192,6 +195,13 @@ pub fn Journal(comptime Event: type) type {
                 for (&ix.pendings) |*p| p.deinit(&ix.budget);
                 ix.buf.deinit(gpa);
                 ix.summaries.deinit(gpa);
+                ix.unindexable.deinit(gpa);
+            }
+
+            /// Whether no file can hold the index `of`.
+            fn isUnindexable(ix: *const Indexes, of: field_index.read.Summaries.Of) bool {
+                for (ix.unindexable.items) |each| if (std.meta.eql(each, of)) return true;
+                return false;
             }
 
             /// The segments were read again or rewritten: the active
@@ -200,6 +210,7 @@ pub fn Journal(comptime Event: type) type {
             fn reread(ix: *Indexes, gpa: Allocator) void {
                 ix.stale = true;
                 ix.summaries.clear(gpa);
+                ix.unindexable.clearRetainingCapacity();
             }
         };
 
@@ -1754,7 +1765,8 @@ pub fn Journal(comptime Event: type) type {
                 /// Sealed segments with a file that describes them.
                 indexed: usize = 0,
                 /// Sealed segments without one: read whole by reads by key
-                /// until `buildIndexes` writes it.
+                /// until `buildIndexes` writes it, or for good where a segment
+                /// has more than a file's 32-bit counts can say.
                 missing: usize = 0,
                 /// Segments reads by key have read whole for want of one.
                 scanned: u64 = 0,
@@ -1771,7 +1783,7 @@ pub fn Journal(comptime Event: type) type {
         /// the summaries hold, else the file read and checked, its summary
         /// kept. Under the lock.
         fn indexCurrent(self: *Self, s: *State, io: Io, segment: Log.Segment, i: usize) (Allocator.Error || Io.Cancelable)!bool {
-            const of: field_index.read.Summaries.Of = .{ .base_seq = segment.base_seq.raw(), .segment_bytes = segment.bytes.raw(), .index = @intCast(i) };
+            const of = indexSummary(segment, i);
             if (s.indexes.summaries.get(of)) |found| return found == .summary;
             const name: field_index.build.FileName = .of(segment.base_seq, nameOf(i));
             const limit = (segment.bytes.mul(10) catch values.furthest).add(.fromRaw(4096)) catch values.furthest;
@@ -1787,12 +1799,18 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// Which declared indexes of sealed segment `segment` lack a current
-        /// file. A segment with no records needs none.
+        /// file. A segment with no records needs none, and an index no file
+        /// can hold is not one to build.
         fn indexesNeeded(self: *Self, s: *State, io: Io, segment: Log.Segment) (Allocator.Error || Io.Cancelable)![declared.count]bool {
             var needed: [declared.count]bool = @splat(false);
             if (segment.count().eql(values.no_records)) return needed;
-            for (&needed, 0..) |*need, i| need.* = !try self.indexCurrent(s, io, segment, i);
+            for (&needed, 0..) |*need, i| need.* = !s.indexes.isUnindexable(indexSummary(segment, i)) and !try self.indexCurrent(s, io, segment, i);
             return needed;
+        }
+
+        /// What the summaries know index `i` of `segment` by.
+        fn indexSummary(segment: Log.Segment, i: usize) field_index.read.Summaries.Of {
+            return .{ .base_seq = segment.base_seq.raw(), .segment_bytes = segment.bytes.raw(), .index = @intCast(i) };
         }
 
         /// The sealed segments: all but the newest, which is being appended to.
@@ -1875,15 +1893,7 @@ pub fn Journal(comptime Event: type) type {
                 if (now.base_seq == segment.base_seq) break now.bytes.eql(segment.bytes);
             } else false;
             if (gone and still) return error.FileNotFound;
-            if (still) inline for (0..declared.count) |i| if (needed[i]) {
-                const of = fileOf(segment, i);
-                try field_index.format.encode(self.gpa, of, entries[i].items, &s.indexes.buf);
-                const name: field_index.build.FileName = .of(segment.base_seq, declared.names[i]);
-                try s.log.writeCache(io, name.slice(), s.indexes.buf.items);
-                const written = field_index.format.Index.parse(.init(s.indexes.buf.items), of) catch aegis.assert.never("an index file encode wrote is one parse reads");
-                try s.indexes.summaries.put(self.gpa, .{ .base_seq = segment.base_seq.raw(), .segment_bytes = segment.bytes.raw(), .index = i }, written);
-                s.indexes.rebuilt[i] +|= 1;
-            };
+            if (still) for (&entries, 0..) |*list, i| if (needed[i]) try self.fileIndex(s, io, segment, i, list.items);
             var left: usize = 0;
             for (sealedSegments(s)) |each| {
                 const lacking = try self.indexesNeeded(s, io, each);
@@ -1892,12 +1902,28 @@ pub fn Journal(comptime Event: type) type {
             return .{ .segment = segment.base_seq, .left = left };
         }
 
+        /// Write index `i`'s file of sealed segment `segment`, whose records
+        /// are `entries`, and keep its summary; or, where no file can hold
+        /// them, note that, and the segment goes on being read whole.
+        fn fileIndex(self: *Self, s: *State, io: Io, segment: Log.Segment, i: usize, entries: []const field_index.format.Entry) BuildError!void {
+            const of = fileOf(segment, i);
+            field_index.format.encode(self.gpa, of, entries, &s.indexes.buf) catch |err| switch (err) {
+                error.IndexTooLarge => return s.indexes.unindexable.append(self.gpa, indexSummary(segment, i)),
+                error.OutOfMemory => |e| return e,
+            };
+            const name: field_index.build.FileName = .of(segment.base_seq, nameOf(i));
+            try s.log.writeCache(io, name.slice(), s.indexes.buf.items);
+            const written = field_index.format.Index.parse(.init(s.indexes.buf.items), of) catch aegis.assert.never("an index file encode wrote is one parse reads");
+            try s.indexes.summaries.put(self.gpa, indexSummary(segment, i), written);
+            s.indexes.rebuilt[i] +|= 1;
+        }
+
         /// Whether segment `segment`'s file of index `i` says it describes
         /// it: the summaries' word, else the file's header and name read into
         /// the stack, the rest unread. One that cannot be read or does not say
         /// so is missing. Under the lock; it allocates nothing.
         fn headerCurrent(s: *State, io: Io, segment: Log.Segment, i: usize) Io.Cancelable!bool {
-            const of: field_index.read.Summaries.Of = .{ .base_seq = segment.base_seq.raw(), .segment_bytes = segment.bytes.raw(), .index = @intCast(i) };
+            const of = indexSummary(segment, i);
             if (s.indexes.summaries.get(of)) |found| return found == .summary;
             const name: field_index.build.FileName = .of(segment.base_seq, nameOf(i));
             const file = s.log.dir.borrow().openFile(io, name.slice(), .{}) catch |err| switch (err) {
@@ -3451,7 +3477,7 @@ pub fn Journal(comptime Event: type) type {
             ix.stale = false;
         }
 
-        fn writeFieldIndex(self: *Self, s: *State, io: Io, segment: Log.Segment, comptime i: usize) (Allocator.Error || Log.WriteFileError)!void {
+        fn writeFieldIndex(self: *Self, s: *State, io: Io, segment: Log.Segment, comptime i: usize) (Allocator.Error || field_index.format.TooLarge || Log.WriteFileError)!void {
             const of: field_index.format.Of = .{
                 .base_seq = segment.base_seq,
                 .segment_bytes = segment.bytes,
@@ -3537,7 +3563,7 @@ pub fn Journal(comptime Event: type) type {
             book.filed = active.bytes;
         }
 
-        fn writeStreamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment, placed: []const streams.Placed) (Allocator.Error || Log.WriteFileError)!void {
+        fn writeStreamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment, placed: []const streams.Placed) (Allocator.Error || field_index.format.TooLarge || Log.WriteFileError)!void {
             const buf = &s.streams.buf;
             try streams.encode(self.gpa, segment.base_seq, segment.bytes, placed, buf);
             const name = Log.segmentName(Log.stream_index_extension, segment.base_seq);
@@ -3575,7 +3601,11 @@ pub fn Journal(comptime Event: type) type {
             }
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.gpa);
-            try streams.encode(self.gpa, segment.base_seq, segment.bytes, placed.items, &out);
+            streams.encode(self.gpa, segment.base_seq, segment.bytes, placed.items, &out) catch |err| switch (err) {
+                // The lookup needs the index whole in memory, and there is
+                // none that large.
+                error.IndexTooLarge, error.OutOfMemory => return error.OutOfMemory,
+            };
             const bytes = try out.toOwnedSlice(self.gpa);
             // A segment that gives a stream's versions out of order is not
             // one this journal wrote: no index of it would be read.

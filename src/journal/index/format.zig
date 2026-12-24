@@ -182,10 +182,21 @@ fn postingBytes(kind: Kind, extra: bool) usize {
     };
 }
 
+/// More records, or more bytes of keys or of their filter, than the header's
+/// 32-bit counts can say: no index file holds them.
+pub const TooLarge = error{IndexTooLarge};
+
 /// The index file of `entries` (any order) into `out`, for segment and index
 /// `of`. Every entry's offset lies inside the segment and its seq at or after
 /// the segment's first; an ordered index's entries' `key.len` is 0.
-pub fn encode(gpa: Allocator, of: Of, entries: []const Entry, out: *std.ArrayList(u8)) Allocator.Error!void {
+/// `error.IndexTooLarge` when no file can hold them.
+pub fn encode(gpa: Allocator, of: Of, entries: []const Entry, out: *std.ArrayList(u8)) (Allocator.Error || TooLarge)!void {
+    return encodeWithin(gpa, of, entries, std.math.maxInt(u32), out);
+}
+
+/// `encode`, each of the header's counts at most `most`: lower than what 32
+/// bits hold only for the tests of the limit.
+pub fn encodeWithin(gpa: Allocator, of: Of, entries: []const Entry, most: u32, out: *std.ArrayList(u8)) (Allocator.Error || TooLarge)!void {
     aegis.assert.invariant(validName(of.name), "an index's name is lower-case letters, digits and `_`, a letter first, at most 32 bytes");
     const order = try gpa.dupe(Entry, entries);
     defer gpa.free(order);
@@ -211,6 +222,8 @@ pub fn encode(gpa: Allocator, of: Of, entries: []const Entry, out: *std.ArrayLis
         .exact => filter.blocksFor(keys) * filter.block_bytes,
         .ordered => ordered_summary_bytes,
     };
+    // There are no more keys than postings.
+    for ([_]usize{ order.len, heap_bytes, summary_bytes }) |counted| if (counted > most) return error.IndexTooLarge;
     out.clearRetainingCapacity();
     const header: Header = .{
         .format = format,
