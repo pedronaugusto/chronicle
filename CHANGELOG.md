@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Pins warp 0.5.4.
+
 ### Fixed
 
 - The empty string is a key of an exact index like any other: room is made for it before its record is written, where a segment's first record has it too.
