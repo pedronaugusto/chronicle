@@ -796,10 +796,23 @@ fn segmentIndex(log: *const Self, base_seq: Seq) ?usize {
 /// Close the active segment, forget every segment, and read the directory
 /// again. The directory handle and the lock are kept, so this is also how
 /// `compact` picks up the files it has just rearranged.
+///
+/// Until the directory has been read whole the segments known are the ones
+/// from before, and an error leaves those: each was described, so a read finds
+/// its records, or finds its file gone and says so. A segment listed and not
+/// described yet says it holds nothing, and a read would pass over it.
 fn load(log: *Self, io: Io) OpenError!void {
     log.closeActive(io);
     log.releaseIndex(io);
-    log.segments.clearRetainingCapacity();
+    var known: std.ArrayList(Segment) = .empty;
+    std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
+    defer known.deinit(log.gpa);
+    const chain = log.chain;
+    errdefer {
+        log.closeActive(io);
+        std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
+        log.chain = chain;
+    }
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
     log.durable = values.beginning;
