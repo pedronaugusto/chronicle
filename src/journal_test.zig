@@ -20,9 +20,14 @@ const aegis = @import("aegis");
 const Flag = enum(u8) { down, up };
 const seam = @import("airlock.testing");
 const Seam = seam.Seam;
-/// The lock helper's path, from the build: `zig build test` compiles it
-/// beside this suite.
-const test_options = @import("chronicle_test_options");
+/// The lock helper's path, which the run gives the tests: the build compiles
+/// it beside this suite.
+fn lockHelper() ![]const u8 {
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    return testing.allocator.dupe(u8, env.get("CHRONICLE_LOCK_HELPER") orelse return error.NoLockHelper);
+}
+
 /// The events of a tiny registry: enough shape to fold, and an `unknown` arm
 /// so a record from an older schema has somewhere to land.
 const Event = union(enum) {
@@ -5362,7 +5367,8 @@ test "a second backup removes segments no longer in the source" {
 
 test "a backup taken while another process appends opens as a journal" {
     const io = testing.io;
-    const helper = test_options.lock_helper;
+    const helper = try lockHelper();
+    defer testing.allocator.free(helper);
 
     var ws = try Workspace.init("log");
     defer ws.deinit();
@@ -5462,7 +5468,8 @@ test "a reader backup refreshes rotations and never copies an ahead snapshot" {
 
 test "a second writer is refused while the first holds the lock" {
     const io = testing.io;
-    const helper = test_options.lock_helper;
+    const helper = try lockHelper();
+    defer testing.allocator.free(helper);
 
     var ws = try Workspace.init("log");
     defer ws.deinit();
@@ -7116,7 +7123,8 @@ test "a sequence of calls, cut off part-way through" {
 
 fn fuzzCrash(_: void, c: *shakedown.Case) anyerror!void {
     const io = std.testing.io;
-    const helper = test_options.lock_helper;
+    const helper = try lockHelper();
+    defer testing.allocator.free(helper);
 
     var ws = try Workspace.init("log");
     defer ws.deinit();

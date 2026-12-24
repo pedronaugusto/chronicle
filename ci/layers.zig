@@ -52,7 +52,6 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
         "airlock",
         "airlock.testing",
         "builtin",
-        "chronicle_test_options",
         "reactor",
         "shakedown",
         "std",
