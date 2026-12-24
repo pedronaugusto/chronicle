@@ -739,7 +739,7 @@ pub fn Journal(comptime Event: type) type {
 
         pub const BackupError = RefreshError || Log.BackupError;
 
-        pub const TruncateError = CompactError || Log.TruncateError;
+        pub const TruncateError = CompactError || Log.TruncateError || error{ CorruptSnapshot, SnapshotTooLarge };
 
         /// The line, as written, except for the checksum `append` appends to
         /// it. Field order here is the field order on disk.
@@ -2774,26 +2774,25 @@ pub fn Journal(comptime Event: type) type {
         /// are cut. The numbers a truncation frees are handed out again, so
         /// such a snapshot would later look current over a history it never
         /// saw. Gone first: a crash before the cut leaves a log with no
-        /// snapshot, which replays from the start, never a stale one. A
-        /// snapshot that cannot be read is left for `open` and `loadSnapshot`
-        /// to report.
+        /// snapshot, which replays from the start, never a stale one. One
+        /// that cannot be read does not say which records it was folded
+        /// from, so it is the error, with nothing cut.
         fn retireSnapshotAfter(self: *Self, s: *State, io: Io, seq: Seq) TruncateError!void {
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena.deinit();
-            const Document = struct { seq: u64 };
-            const document = (readDocument(
-                s,
-                io,
-                arena.allocator(),
-                Document,
-                Log.snapshot_name,
-                self.config.max_snapshot_bytes,
-            ) catch |err| switch (err) {
+            const document = try self.snapshotDocument(s, io, arena.allocator(), struct { seq: u64 }) orelse return;
+            if (values.below(seq, .fromRaw(document.seq))) try s.log.removeSnapshot(io);
+        }
+
+        /// The snapshot's file as `Document`, or null when there is none.
+        fn snapshotDocument(self: *const Self, s: *State, io: Io, arena: Allocator, Document: type) (Allocator.Error || Io.Cancelable || error{ UnsupportedFormat, SnapshotTooLarge, CorruptSnapshot })!?Document {
+            return readDocument(s, io, arena, Document, Log.snapshot_name, self.config.max_snapshot_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
-                else => return,
-            }) orelse return;
-            if (values.below(seq, .fromRaw(document.seq))) try s.log.removeSnapshot(io);
+                error.UnsupportedFormat => return error.UnsupportedFormat,
+                error.StreamTooLong => return error.SnapshotTooLarge,
+                error.MalformedDocument => return error.CorruptSnapshot,
+            };
         }
 
         pub fn compact(self: *Self, io: Io, keep_after_seq: Seq) CompactError!void {
@@ -4111,20 +4110,7 @@ pub fn Journal(comptime Event: type) type {
             defer arena.deinit();
 
             const Document = struct { seq: u64, state: []const u8 };
-            const document = (readDocument(
-                s,
-                io,
-                arena.allocator(),
-                Document,
-                Log.snapshot_name,
-                self.config.max_snapshot_bytes,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
-                error.UnsupportedFormat => return error.UnsupportedFormat,
-                error.StreamTooLong => return error.SnapshotTooLarge,
-                else => return error.CorruptSnapshot,
-            }) orelse return null;
+            const document = try self.snapshotDocument(s, io, arena.allocator(), Document) orelse return null;
             // A truncation can move the log behind a snapshot that was
             // already published. The log is authoritative; restoring state
             // from beyond its newest record would resurrect the cut history.

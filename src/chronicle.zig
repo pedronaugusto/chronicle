@@ -608,8 +608,12 @@ pub fn Journal(comptime Event: type) type {
         /// * `SeqInsideBatch` — the cut falls inside an atomic batch, which is
         ///   in the log whole or not at all. Cut before its first record or
         ///   after its last.
+        /// * `CorruptSnapshot`, `SnapshotTooLarge`, `UnsupportedFormat` — the
+        ///   snapshot could not be read, so whether it describes a record the
+        ///   cut removes is not known. Take a `snapshot` first, or remove the
+        ///   file.
         ///
-        /// Neither changes anything.
+        /// None of them changes anything.
         pub const TruncateError = State.TruncateError;
 
         /// The journal's recovery and persistence state at one instant.
@@ -1552,7 +1556,10 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// A snapshot taken after `seq` describes records this cuts, so it is
         /// removed first; `loadSnapshot` then finds none, and the fold
-        /// replays from the start of the log.
+        /// replays from the start of the log. A snapshot that cannot be read
+        /// does not say what it describes, so nothing is cut and the error is
+        /// `loadSnapshot`'s: `error.CorruptSnapshot`, `error.SnapshotTooLarge`
+        /// or `error.UnsupportedFormat`. A `snapshot` taken first replaces it.
         ///
         /// Owned batches remain valid. A sink that had one of the records cut is
         /// stale until `recover`; the others go on with the next `append`.

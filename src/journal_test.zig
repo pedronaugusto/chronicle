@@ -10088,6 +10088,42 @@ test "a truncation refused as below the oldest record keeps the snapshot" {
     try expect.equal(Seq.fromRaw(9), snapshot.seq);
 }
 
+test "a truncation that cannot read the snapshot changes nothing, and is made once a snapshot replaces it" {
+    const io = testing.io;
+    const Unread = struct { document: ?[]const u8, says: Journal.TruncateError };
+    for ([_]Unread{
+        // The snapshot of record 9 itself, past the limit it is read with.
+        .{ .document = null, .says = error.SnapshotTooLarge },
+        .{ .document = "not a snapshot", .says = error.CorruptSnapshot },
+        .{ .document = "{\"fmt\":2,\"seq\":9}", .says = error.UnsupportedFormat },
+    }) |unread| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        var options = small(3, 1024);
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, options);
+            defer journal.deinit(io);
+            for (1..10) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i), "n"), .{});
+            try journal.snapshot(io, "the state through record nine, longer than the limit");
+        }
+        if (unread.document) |document| try ws.write(try ws.sub(chronicle.snapshot_name), document);
+
+        options.max_snapshot_bytes = .fromRaw(48);
+        options.check_snapshot = false;
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        try expect.failure(unread.says, journal.truncateAfter(io, Seq.fromRaw(5)));
+        try expectHolds(io, journal, 1, 9);
+        try testing.expect(!(try journal.status(io)).persistence_failed);
+
+        try journal.snapshot(io, "nine");
+        try journal.truncateAfter(io, Seq.fromRaw(5));
+        try expectHolds(io, journal, 1, 5);
+        for (6..11) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), created(@intCast(i + 100), "n"), .{});
+        try testing.expect((try journal.loadSnapshot(testing.allocator, io)) == null);
+    }
+}
+
 test "an atomic batch stays in one segment past the segment's limits" {
     const io = testing.io;
     var ws = try Workspace.init("log");

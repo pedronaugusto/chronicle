@@ -31,6 +31,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
 - The `truncations` file may hold more than one line for a stream, the last being its point. 0.12 reads such a file, but refuses the journal where a crash left the file a torn end: a journal that was once truncated by this version is not promised to open with 0.12.
 - `TruncateError` holds `SeqInsideBatch`: a `truncateAfter` whose `seq` has records of one atomic batch on both sides is refused.
+- `TruncateError` holds `CorruptSnapshot` and `SnapshotTooLarge`: a `truncateAfter` that cannot read the snapshot changes nothing. It made the cut and left the snapshot, which could be handed out later over other records.
 
 ### Added
 
