@@ -1601,7 +1601,10 @@ fn rebuildIndex(log: *Self, io: Io, segment: Segment) OpenError!void {
     log.releaseIndex(io);
     const file = try log.dir.borrow().createFile(io, &segmentName(index_extension, segment.base_seq), .{ .truncate = true });
     defer file.close(io);
-    var writer = file.writer(io, log.index_buf);
+    // A buffer of its own: `index_buf` is the active segment's, and holds the
+    // entries of records committed since it was last flushed.
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writer(io, &buffer);
     var builder: Builder = .init(segment.base_seq, log.options.index_interval_bytes);
     try writer.interface.writeAll(&placeholderHeader(segment.base_seq, log.options.index_interval_bytes));
     var sink: IndexSink = .{ .builder = &builder, .writer = &writer };

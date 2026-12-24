@@ -4065,6 +4065,41 @@ test "a lookup by time rebuilds a stale index and reads the rest from it" {
     try testing.expectEqualStrings("gone again", try ws.read(try ws.index(1)));
 }
 
+test "a lookup that builds a sealed segment's index leaves the newest segment's as it was" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    var options = small(4, 1);
+    options.index_interval_bytes = Bytes.fromRaw(0);
+    // Segment 1's records are long, so that an offset of theirs is past the
+    // end of the newest segment.
+    const long: [2000]u8 = @splat('n');
+    {
+        const journal = try Journal.open(testing.allocator, io, ws.path, options);
+        defer journal.deinit(io);
+        for (1..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i * 10)), created(@intCast(i), if (i < 5) &long else "n"));
+    }
+    try ws.root.deleteFile(io, try ws.index(1));
+
+    const journal = try Journal.open(testing.allocator, io, ws.path, options);
+    defer journal.deinit(io);
+    // Segment 9 starts here, and its index's entries are not written yet.
+    for (6..12) |i| _ = try journal.append(io, .fromRaw(@intCast(i * 10)), created(@intCast(i), "n"));
+    try testing.expect(!ws.exists(try ws.index(1)));
+    try expect.equal(@as(?Seq, Seq.fromRaw(2)), try journal.seqAtOrAfter(io, .fromRaw(20)));
+    try testing.expect(ws.exists(try ws.index(1)));
+
+    for (8..11) |cursor| {
+        const walk = try journal.replay(io, Seq.fromRaw(cursor));
+        defer walk.deinit(io);
+        for (cursor + 1..12) |seq| {
+            const record = (try walk.next(io)) orelse return error.TestExpectedRecord;
+            try expect.equal(Seq.fromRaw(seq), record.seq);
+        }
+        try testing.expect(try walk.next(io) == null);
+    }
+}
+
 test "a record with no timestamp is named rather than stepped over" {
     const io = testing.io;
     var ws = try Workspace.init("log");
