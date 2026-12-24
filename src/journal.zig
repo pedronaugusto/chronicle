@@ -278,6 +278,16 @@ pub fn Journal(comptime Event: type) type {
                 };
             }
 
+            /// The records in the files are about to be cut, rewritten or read
+            /// again. Called before the log does any of it, so that whatever
+            /// fails after, a walk chosen before knows, and what the book and
+            /// the indexes say of the segments is asked of the files again.
+            fn filesMove(s: *State, gpa: Allocator) void {
+                s.moves +%= 1;
+                s.streams.stale = true;
+                s.indexes.reread(gpa);
+            }
+
             /// The tail after a cursor. The window borrows the state: it is good
             /// until the guard it came from is released.
             fn tailSince(s: *const State, cursor: Seq) TailWindow {
@@ -2117,13 +2127,9 @@ pub fn Journal(comptime Event: type) type {
         /// `.after_failure`, the records a sync may have lost are
         /// made durable before anybody is told of them.
         fn readAgain(self: *Self, s: *State, io: Io, how: enum { as_it_is, after_failure }) RefreshError!void {
-            // Before anything can fail: what the book says of the active
-            // segment is of the one before, and `fillTail` may not be reached.
-            s.streams.stale = true;
-            s.moves +%= 1;
+            s.filesMove(self.gpa);
             try s.log.reload(io);
             if (how == .after_failure) try s.log.writeAgain(io);
-            s.indexes.reread(self.gpa);
             s.clearTail();
             // A writer's points are the file's already. A reader's are read
             // after the segments: a writer moves a point before it cuts what
@@ -2754,9 +2760,8 @@ pub fn Journal(comptime Event: type) type {
             const cut = try s.log.cutAfter(io, seq) orelse return;
             try self.retireSnapshotAfter(s, io, seq);
             errdefer s.log.write_failed = s.log.rearranging;
-            s.moves +%= 1;
+            s.filesMove(self.gpa);
             try s.log.truncateTo(io, cut);
-            s.indexes.reread(self.gpa);
             s.clearTail();
             try self.fillTail(s, io);
         }
@@ -2804,9 +2809,8 @@ pub fn Journal(comptime Event: type) type {
                 s.log.write_failed = s.log.rearranging;
                 s.dropTailBefore(values.following(s.log.baseSeq()));
             }
-            s.moves +%= 1;
+            s.filesMove(self.gpa);
             try s.log.compact(io, keep_after_seq);
-            s.indexes.reread(self.gpa);
             // The streams' records below their truncation points become
             // stubs: their events leave the files.
             try self.redactTruncated(s, io);
@@ -3816,7 +3820,7 @@ pub fn Journal(comptime Event: type) type {
             s.streams.noteRedacted();
             if (rewrote) {
                 try s.log.reload(io);
-                s.indexes.summaries.clear(self.gpa);
+                s.indexes.reread(self.gpa);
             }
         }
 
