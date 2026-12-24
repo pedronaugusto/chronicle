@@ -426,6 +426,31 @@ test "a stream truncated before a version is read from there, keeps its version,
     try expect.equal(StreamVersion.fromRaw(7), after.version.?);
 }
 
+test "a truncation past a stream's newest record takes what it holds, and leaves its version and its next appends" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    for ([_]StreamVersion{ .fromRaw(100), .fromRaw(std.math.maxInt(u64)) }, [_][]const u8{ "p", "q" }) |before, id| {
+        {
+            const journal = try Journal.open(testing.allocator, io, place.path, .{});
+            defer journal.deinit(io);
+            // A stream with no record has none to take, and starts at 1.
+            try journal.truncateStreamBefore(io, stream(id), before);
+            try expect.equal(chronicle.no_version, try journal.streamVersion(io, stream(id)));
+            for (1..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream(id) } });
+            try journal.truncateStreamBefore(io, stream(id), before);
+            try expect.equal(StreamVersion.fromRaw(5), try journal.streamVersion(io, stream(id)));
+        }
+        const journal = try Journal.open(testing.allocator, io, place.path, .{});
+        defer journal.deinit(io);
+        var buf: [8]u32 = undefined;
+        try expect.equalSlices(u32, &.{}, try amounts(journal, id, chronicle.no_version, &buf));
+        const next = try journal.append(io, .fromRaw(6), deposit(6), .{ .stream = .{ .id = stream(id), .expect = .{ .exact = .fromRaw(5) } } });
+        try expect.equal(StreamVersion.fromRaw(6), next.version.?);
+        try expect.equalSlices(u32, &.{6}, try amounts(journal, id, chronicle.no_version, &buf));
+    }
+}
+
 test "a truncation point is added to its file, which stays in proportion to the streams truncated" {
     const io = testing.io;
     var place = try Place.init();
@@ -464,6 +489,7 @@ test "a truncation point is added to its file, which stays in proportion to the 
     try expect.equal(bytes + filled, last.size);
     try testing.expect(filled > 0 and filled < (last.size / 512 + 1) * "{\"s\":\"s199\",\"tb\":2}\n".len);
     // One stream's point moved again and again leaves no more lines than twice the streams and some.
+    for (2..1002) |_| _ = try journal.append(io, .fromRaw(0), deposit(1), .{ .stream = .{ .id = stream("s0") } });
     for (3..1003) |version| try journal.truncateStreamBefore(io, stream("s0"), .fromRaw(version));
     const file = try dir.readFileAlloc(io, "truncations", testing.allocator, .unlimited);
     defer testing.allocator.free(file);

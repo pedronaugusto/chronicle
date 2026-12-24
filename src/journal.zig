@@ -3117,8 +3117,9 @@ pub fn Journal(comptime Event: type) type {
         /// Make `stream`'s records below version `before` unreadable now:
         /// `readStream` starts at `before`, and one asked to start below it
         /// is `error.StreamCompacted`. The next `compact` removes their
-        /// events from the files. A point at or below the stream's current
-        /// one changes nothing. Durable when it returns.
+        /// events from the files. A point past the stream's newest record is
+        /// the one just past it, and one at or below the stream's current one
+        /// changes nothing. Durable when it returns.
         pub fn truncateStreamBefore(self: *Self, io: Io, stream: Stream, before: StreamVersion) TruncateStreamError!void {
             var guard = try self.state.acquire(io);
             defer guard.deinit(io);
@@ -3130,10 +3131,15 @@ pub fn Journal(comptime Event: type) type {
             const now = s.streams.truncation(stream.bytes);
             if (!(now.compare(before) == .lt)) return;
             // The head stays where it is: truncating removes records, not the
-            // stream's place.
+            // stream's place. A point further on would move it, since a stream
+            // stands no lower than just before its point.
             const head = try self.streamHead(s, io, stream.bytes);
-            try s.streams.setTruncation(stream.bytes, before);
-            self.writeTruncation(s, io, stream.bytes, before) catch |err| {
+            if (head == no_version) return;
+            const past = head.successor() catch before;
+            const point = if (past.compare(before) == .lt) past else before;
+            if (now.compare(point) != .lt) return;
+            try s.streams.setTruncation(stream.bytes, point);
+            self.writeTruncation(s, io, stream.bytes, point) catch |err| {
                 s.streams.restoreTruncation(stream.bytes, now);
                 return err;
             };

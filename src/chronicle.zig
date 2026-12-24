@@ -892,7 +892,9 @@ pub fn Journal(comptime Event: type) type {
         /// Make `stream`'s records below version `before` unreadable, now
         /// and durably: what a request to delete a person's data needs, but
         /// for each record's checksum, which stays in the files.
-        /// `readStream` starts at `before`; the stream keeps its version.
+        /// `readStream` starts at `before`; the stream keeps its version. A
+        /// `before` past the stream's newest record takes the records it holds
+        /// now, and no later one.
         /// The next `compact` takes their events out of the files, leaving
         /// each one's place: a global `replay` steps over them from then,
         /// and shows them until then.
