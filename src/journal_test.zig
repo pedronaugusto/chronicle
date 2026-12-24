@@ -7954,6 +7954,9 @@ test "a reader's refresh reads a sealed segment again when its file was changed 
     try ws.write(try ws.segment(1), bytes);
     // With its index gone, what is read of it is its last record.
     try ws.root.deleteFile(io, try ws.index(1));
+    // Past that tick too, so that the changed file is not the newest there is.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try fill(io, writer, 6, 6, "name");
     try expect.failure(error.ChecksumMismatch, reader.refresh(io));
 }
 
