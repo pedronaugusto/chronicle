@@ -647,6 +647,12 @@ test "a segment cut by a compaction says in its header that it holds stubs" {
     try expect.equal(chronicle.Records.fromRaw(3), try journal.verify(io));
 }
 
+/// Every write to a file so far: at an offset, as the log appends, and one
+/// after the other, as a segment is copied into the file that replaces it.
+fn fileWrites(fio: *const shakedown.FaultIo) u64 {
+    return fio.count(.fileWritePositional) + fio.count(.file_write_streaming);
+}
+
 test "a compaction that finds only stubs below the truncation points writes no segment, and opens none for them" {
     const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
     defer fio.deinit();
@@ -669,18 +675,18 @@ test "a compaction that finds only stubs below the truncation points writes no s
             // The stream indexes that went with the segments rewritten are built again here, not in what is counted.
             const warm = try journal.readStream(io, stream("keep"), chronicle.no_version);
             warm.deinit();
-            const before = fio.count(.fileWritePositional);
+            const before = fileWrites(fio);
             const opened_before = fio.count(.dirOpenFile);
             try journal.compact(io, chronicle.beginning);
-            written[0] = fio.count(.fileWritePositional) - before;
+            written[0] = fileWrites(fio) - before;
             opened.* = fio.count(.dirOpenFile) - opened_before;
         }
         // An open does not know what is a stub: the segments are looked at, and not written.
         const journal = try Journal.open(testing.allocator, io, place.path, options);
         defer journal.deinit(io);
-        const before = fio.count(.fileWritePositional);
+        const before = fileWrites(fio);
         try journal.compact(io, chronicle.beginning);
-        written[1] = fio.count(.fileWritePositional) - before;
+        written[1] = fileWrites(fio) - before;
         if (!truncated) continue;
         // A point that moves on makes stubs of what it passed.
         try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(6));
