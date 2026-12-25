@@ -144,6 +144,14 @@ pub fn minus(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
     return a.sub(b) catch @panic("a length or offset of one segment fell below zero");
 }
 
+/// How far the next multiple of `part` lies past `offset`: a whole `part`
+/// where `offset` is one itself.
+pub fn untilMultiple(offset: Bytes, part: Bytes) Bytes {
+    const parts = offset.ratio(part) catch @panic("a part of a file is no bytes long");
+    const whole = part.mul(parts) catch @panic("a multiple at or below an offset passed 64 bits");
+    return minus(part, minus(offset, whole));
+}
+
 /// Where two values of one aegis scalar domain stand to each other.
 pub fn order(a: anytype, b: @TypeOf(a)) std.math.Order {
     return a.compare(b);

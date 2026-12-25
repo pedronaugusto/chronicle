@@ -2428,6 +2428,7 @@ pub fn Journal(comptime Event: type) type {
             var guard = self.state.acquireUncancelable(io);
             defer guard.deinit(io);
             while (guard.value().subscriptions.isHeld(sink)) {
+                // glint-ignore: Z026 -- `.none` has no deadline, and `recovered` has no limit: neither error can come
                 guard.waitUncancelable(&self.recovered, io, .none) catch |err| switch (err) {
                     error.Timeout, error.WaiterLimit => unreachable, // unreachable: `.none` has no deadline, and `recovered` has no limit
                 };
@@ -3957,12 +3958,11 @@ pub fn Journal(comptime Event: type) type {
             // One that fails may have left some of the line.
             book.points = null;
             var end = file.bytes;
-            const at_once = comptime Log.written_at_once.raw();
-            const room = at_once - end.raw() % at_once;
-            if (line.len > room) {
-                const empty: [at_once]u8 = @splat('\n');
-                try s.log.extendFile(io, truncations_name, end, empty[0..@intCast(room)]);
-                end = values.plus(end, .fromRaw(room));
+            const room = values.untilMultiple(end, Log.written_at_once);
+            if (values.below(room, .fromRaw(line.len))) {
+                const empty: [Log.written_at_once.raw()]u8 = @splat('\n');
+                try s.log.extendFile(io, truncations_name, end, empty[0..@intCast(room.raw())]);
+                end = values.plus(end, room);
             }
             try s.log.extendFile(io, truncations_name, end, line);
             book.points = .{ .bytes = values.plus(end, .fromRaw(line.len)), .lines = file.lines + 1 };
@@ -3970,7 +3970,7 @@ pub fn Journal(comptime Event: type) type {
 
         comptime {
             // The braces, names and quotes of a line, its newline, and a version's 20 digits.
-            if (streams.max_id_bytes + "{\"s\":\"\",\"tb\":}\n".len + 20 > Log.written_at_once.raw()) @compileError("chronicle: a truncation's line does not fit in what a disk writes at once");
+            if (values.below(Log.written_at_once, .fromRaw(streams.max_id_bytes + "{\"s\":\"\",\"tb\":}\n".len + 20))) @compileError("chronicle: a truncation's line does not fit in what a disk writes at once");
         }
 
         /// Every truncation point, written whole and atomically.

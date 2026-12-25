@@ -371,20 +371,23 @@ pub const Segment = struct {
     const Seen = struct {
         inode: Io.File.INode,
         size: u64,
-        mtime: Io.Timestamp,
-        ctime: Io.Timestamp,
+        mtime: Stamp,
+        ctime: Stamp,
+
+        /// A file's time, as the filesystem gives it.
+        const Stamp = aegis.units.Instant(.real, .nanosecond, i96);
 
         fn of(stat: Io.File.Stat) Seen {
-            return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime };
+            return .{ .inode = stat.inode, .size = stat.size, .mtime = .fromTimestamp(stat.mtime, .exact), .ctime = .fromTimestamp(stat.ctime, .exact) };
         }
 
-        fn latest(seen: Seen) i96 {
-            return @max(seen.mtime.nanoseconds, seen.ctime.nanoseconds);
+        fn latest(seen: Seen) Stamp {
+            return values.greater(seen.mtime, seen.ctime);
         }
 
         fn eql(a: Seen, b: Seen) bool {
             return a.inode == b.inode and a.size == b.size and
-                a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+                a.mtime.eql(b.mtime) and a.ctime.eql(b.ctime);
         }
     };
 
@@ -959,14 +962,14 @@ fn keepProven(log: *Self, io: Io, known: []const Segment) OpenError!void {
     var at: usize = 0;
     for (segments[0 .. segments.len - 1]) |*segment| {
         const seen = (try log.seenOf(io, segment.base_seq)) orelse continue;
-        if (seen.latest() >= newest.latest()) continue;
+        if (!values.below(seen.latest(), newest.latest())) continue;
         segment.seen = seen;
         while (at < known.len and known[at].base_seq.compare(segment.base_seq) == .lt) at += 1;
         if (at == known.len) continue;
         const before = known[at];
         if (before.base_seq != segment.base_seq or !before.isDescribed()) continue;
         // A length taken as shorter than the file's left out its end.
-        if (before.bytes.raw() != seen.size) continue;
+        if (!before.bytes.eql(.fromRaw(seen.size))) continue;
         if (before.seen == null or !before.seen.?.eql(seen)) continue;
         segment.* = before;
         segment.index = .unchecked;
@@ -2864,9 +2867,9 @@ fn indexedSeqAtOrAfter(log: *Self, io: Io, at: usize, want: Time) OpenError!?Seq
         // some of the records, and any of the others could be the answer.
         return null;
     }
-    var slot: u64 = 0;
-    while (slot < indexed.entries.raw()) : (slot += 1) {
-        const entry = (try log.indexEntryAt(io, file, slot)) orelse return null;
+    var slot = values.no_records;
+    while (values.below(slot, indexed.entries)) : (slot = values.plus(slot, .fromRaw(1))) {
+        const entry = (try log.indexEntryAt(io, file, slot.raw())) orelse return null;
         if (!values.below(entry.at, want)) return entry.seq;
     }
     return null;
@@ -3259,7 +3262,7 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
         try active.index_file.borrow().setLength(io, at.index_length.raw());
         active.index_writer.pos = at.index_length.raw();
     } else {
-        active.index_writer.interface.end = @intCast(at.index_length.raw() - active.index_writer.pos);
+        active.index_writer.interface.end = @intCast(values.minus(at.index_length, .fromRaw(active.index_writer.pos)).raw());
     }
     active.builder = at.builder;
     log.segments.items[log.segments.items.len - 1] = at.segment;
