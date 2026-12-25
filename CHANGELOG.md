@@ -30,7 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After `truncateAfter`, a sink that had a cut record is stale until `recover`.
 - `waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
 - The `truncations` file may hold more than one line for a stream, the last being its point. 0.12 reads such a file, but refuses the journal where a crash left the file a torn end: a journal that was once truncated by this version is not promised to open with 0.12.
-- `TruncateError` holds `SeqInsideBatch`: a `truncateAfter` whose `seq` has records of one atomic batch on both sides is refused.
+- `TruncateError` holds `SeqInsideBatch`: a `truncateAfter` whose `seq` has records of one atomic batch on both sides is refused with it, where 0.12.1 refuses it with `BrokenBatch`.
 - `TruncateError` holds `CorruptSnapshot` and `SnapshotTooLarge`: a `truncateAfter` that cannot read the snapshot changes nothing. It made the cut and left the snapshot, which could be handed out later over other records.
 
 ### Added
@@ -61,14 +61,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `subscribe` no longer fails for a record another sink had not been handed: each has its own position.
 - A sink is never moved past records a compaction removed before it was handed them: it is stale, and `recover` says `HistoryDropped`.
 - An event whose maps hold more than 128 keys and a `Raw` whose objects hold more than 128 names are appended, where each was `OutOfMemory`.
-- The empty string is a key of an exact index like any other: room is made for it before its record is written, where a segment's first record has it too.
 - A segment whose distinct keys come to 4 GiB in an exact index is sealed early, as one past `Options.index_memory` is. An index no file can hold is passed over by `buildIndexes`, and its segment read whole.
 - A lookup of a stream not in memory costs the same however many streams have come and gone from the `Options.stream_heads` kept.
-- A replay from a cursor in the newest segment reads every record after it once a lookup by time, a `subscribe` or a `recover` has built an older segment's missing index: the two indexes no longer share a buffer.
-- A `truncateAfter` inside an atomic batch changes nothing. It took the batch's records before the cut too, and under `.on_truncated = .fail` left a journal that did not open.
-- A `truncateAfter` that is refused keeps the snapshot.
-- After a `truncateAfter` or a `compact` whose records could not be read back, a stream stands at the version of its newest record left, and an append into it takes the next.
-- After a `refresh` that failed, a replay hands on every record after its cursor that the journal knew, or says that a segment is gone. It could pass over a whole segment and give no error. A stream is answered for by the truncation points that go with the segments read.
+- After a `refresh` that failed, a stream is answered for by the truncation points that go with the segments read.
 - A read by key that meets a damaged record in a segment a compaction has replaced goes on with the records the compaction kept.
 - `truncateStreamBefore` with a version past the stream's newest record takes the records the stream holds and leaves its version. It moved the version up to the one given, and could leave none for the next append.
 - A `refresh` on a writer after a failed sync makes the records it finds durable before a sink or a waiter is told of them, as `reconcile` does.
@@ -77,6 +72,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `compact` that cuts inside a segment with stubs in it writes the new one with the same format in its header, so a version that does not know stubs refuses it.
 - A `backup` into the directory of an earlier one removes the stream and field indexes built there, as it does the segments they describe.
 - A reader's `backup` whose segment a `compact` replaces while it is copied is an error, where the new segment is longer than the one it replaces too. It could return a copy with a record cut short.
+
+## [0.12.1] - 2026-12-25
+
+### Changed
+
+- Pins warp 0.5.4.
+
+### Fixed
+
+- The empty string is a key of an exact index like any other: room is made for it before its record is written, where a segment's first record has it too.
+- A replay from a cursor in the newest segment reads every record after it once a lookup by time or a `subscribe` has built an older segment's missing index: the two indexes no longer share a buffer.
+- After a `refresh` that failed, a replay hands on every record after its cursor that the journal knew, or says that a segment is gone. It could pass over a whole segment and give no error.
+- A `truncateAfter` whose `seq` has records of one atomic batch on both sides is refused with `error.BrokenBatch`, and changes nothing. It took the batch's records before the cut too, and under `.on_truncated = .fail` left a journal that did not open.
+- A `truncateAfter` that is refused keeps the snapshot.
+- After a `truncateAfter` or a `compact` whose records could not be read back, a stream stands at the version of its newest record left, and an append into it takes the next.
 
 ## [0.12.0] - 2026-12-22
 
