@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
 ### Breaking
 
 - `Journal(Event).append` takes `AppendOptions` last, and `Journal(Event).appendAll` takes `AppendAllOptions` where it took a `Commit`: `append(io, at, event, .{})`, `appendAll(io, entries, .{ .commit = .atomic })`. Both return `Appended`, whose number is `.seq`.
@@ -44,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Pins strand 0.18.0, airlock 0.9.0, warp 0.6.0 and aegis 0.6.0.
 - A `subscribe` over a long history does not hold the journal's lock while it reads: appends go on beside it. The last 1024 records or fewer are handed over under the lock, and so is what is left after four passes over the files.
 - The first append to a new stream, and any lookup of a stream not in memory, no longer reads the stream index of every sealed segment: the filters are kept in memory, under `Options.summary_memory`, and a segment that cannot hold the stream is not opened.
 - With more sealed segments than `Options.summary_memory` has room for, reads by key go on finding most of the summaries that fit: the one dropped is drawn at random. Before, the least recently used was dropped, which was the next one asked for, so every read opened every index file.
