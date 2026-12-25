@@ -8,27 +8,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- `append` takes `AppendOptions` last, and `appendAll` takes `AppendAllOptions` where it took a `Commit`: `append(io, at, event, .{})`, `appendAll(io, entries, .{ .commit = .atomic })`. Both return `Appended`, whose number is `.seq`.
-- `appendDeferred` is gone: `append(io, at, event, .{ .durability = .deferred })`.
-- `appendIf` is gone: `append(io, at, event, .{ .expect = seq })`.
-- `appendAllIf` is gone: `appendAll(io, entries, .{ .expect = seq })`.
-- `appendTo` is gone: `append(io, at, event, .{ .stream = .{ .id = stream, .expect = expected } })`.
-- `appendAllTo` is gone: `appendAll(io, entries, .{ .stream = .{ .id = stream, .expect = expected } })`.
-- `Expected` is gone: the `expect` option says what the newest record must be, and what was found is in `AppendDiagnostics.newest`, which the `diagnostics` option points at.
-- `AppendIfError` and `StreamAppendError` are gone: `AppendError`, which holds the expectation errors and those of reading the stream indexes.
+- `Journal(Event).append` takes `AppendOptions` last, and `Journal(Event).appendAll` takes `AppendAllOptions` where it took a `Commit`: `append(io, at, event, .{})`, `appendAll(io, entries, .{ .commit = .atomic })`. Both return `Appended`, whose number is `.seq`.
+- `Journal(Event).appendDeferred` is gone: `append(io, at, event, .{ .durability = .deferred })`.
+- `Journal(Event).appendIf` is gone: `append(io, at, event, .{ .expect = seq })`.
+- `Journal(Event).appendAllIf` is gone: `appendAll(io, entries, .{ .expect = seq })`.
+- `Journal(Event).appendTo` is gone: `append(io, at, event, .{ .stream = .{ .id = stream, .expect = expected } })`.
+- `Journal(Event).appendAllTo` is gone: `appendAll(io, entries, .{ .stream = .{ .id = stream, .expect = expected } })`.
+- `Journal(Event).Expected` is gone: the `expect` option says what the newest record must be, and what was found is in `AppendDiagnostics.newest`, which the `diagnostics` option points at.
+- `Journal(Event).AppendIfError` and `Journal(Event).StreamAppendError` are gone: `AppendError`, which holds the expectation errors and those of reading the stream indexes.
 - `Appended.version` is optional: null when no stream was named.
-- `openWithSnapshot` is gone: `open`, then `loadSnapshot(gpa, io)`.
-- `Opened` and `OpenWithSnapshotError` are gone: `open` returns the journal and `loadSnapshot` the snapshot, each with an error set of its own, `OpenError` and `LoadSnapshotError`.
-- `OpenError` holds `CorruptSnapshot` and `SnapshotTooLarge`. `refresh`, `reconcile` and the seeks return `RefreshError`, which does not.
+- `Journal(Event).openWithSnapshot` is gone: `open`, then `loadSnapshot(gpa, io)`.
+- `Journal(Event).Opened` and `Journal(Event).OpenWithSnapshotError` are gone: `open` returns the journal and `loadSnapshot` the snapshot, each with an error set of its own, `OpenError` and `LoadSnapshotError`. (`Journal(Event).Opened.journal`, `Journal(Event).Opened.snapshot`.)
+- `OpenError` holds `CorruptSnapshot` and `SnapshotTooLarge`. `Journal(Event).refresh`, `Journal(Event).streamVersion`, `reconcile` and the seeks return `RefreshError`, which does not.
 - `open` refuses a journal whose snapshot cannot be read, before it repairs anything; `.check_snapshot = false` opens it.
 - `Sink.ctx` and `Sink.f` are gone: embed the `Sink` in the fold, set `applyFn`, and find the fold with `@fieldParentPtr`. `applyFn` takes the `Io` too, and may fail. A fold whose bytes are its snapshot keeps them in a struct apart from the sink, which holds addresses.
-- `subscribe` takes a slice of sink pointers and a cursor: `subscribe(io, &.{&fold.sink}, chronicle.beginning)`.
-- `subscribeFrom` is gone: `subscribe(io, &.{&fold.sink}, from)`.
-- `subscribeAll` and `subscribeAllFrom` are gone: `subscribe(io, &sinks, from)`.
+- `Journal(Event).subscribe` takes a slice of sink pointers and a cursor: `subscribe(io, &.{&fold.sink}, chronicle.beginning)`.
+- `Journal(Event).subscribeFrom` is gone: `subscribe(io, &.{&fold.sink}, from)`.
+- `Journal(Event).subscribeAll` and `Journal(Event).subscribeAllFrom` are gone: `subscribe(io, &sinks, from)`.
 - `subscribe` from `beginning` on a log whose start is gone is `error.HistoryDropped`, as from any other cursor. A fold that wants what is left passes `try (try journal.oldestSeq(io)).predecessor()`.
-- `unsubscribe` takes the sink's pointer, returns nothing and cannot be canceled.
+- `Journal(Event).unsubscribe` takes the sink's pointer, returns nothing and cannot be canceled.
 - After `truncateAfter`, a sink that had a cut record is stale until `recover`.
-- `waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
+- `Journal(Event).waitPast` takes an `Io.Timeout` and may return `error.Timeout`; `.none` is what it did.
 - The `truncations` file may hold more than one line for a stream, the last being its point. 0.12 reads such a file, but refuses the journal where a crash left the file a torn end: a journal that was once truncated by this version is not promised to open with 0.12.
 - `TruncateError` holds `SeqInsideBatch`: a `truncateAfter` whose `seq` has records of one atomic batch on both sides is refused with it, where 0.12.1 refuses it with `BrokenBatch`.
 - `TruncateError` holds `CorruptSnapshot` and `SnapshotTooLarge`: a `truncateAfter` that cannot read the snapshot changes nothing. It made the cut and left the snapshot, which could be handed out later over other records.
