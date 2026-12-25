@@ -1,6 +1,6 @@
 .{
     .name = .chronicle,
-    .version = "0.12.0",
+    .version = "0.12.1",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xdc91dbecd4617a72,
     .dependencies = .{
