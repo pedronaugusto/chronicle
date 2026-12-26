@@ -6,7 +6,7 @@ folding them into state.
 
 ## Install
 
-Requires Zig 0.17. Fetch with `zig fetch --save
+Requires Zig 0.17.1. Fetch with `zig fetch --save
 git+https://github.com/pedronaugusto/chronicle`, then obtain the `chronicle` module
 through `b.dependency` and add it to your executable's imports. Forward your target and
 optimize settings.
