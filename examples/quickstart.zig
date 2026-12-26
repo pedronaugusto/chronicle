@@ -26,6 +26,9 @@ pub fn main(init: std.process.Init) !void {
         .deposited => |e| cents += e.cents,
         .withdrawn => |e| cents -= e.cents,
     };
-    std.debug.print("balance: {d} cents\n", .{cents});
+    var buffer: [64]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    try stdout.interface.print("balance: {d} cents\n", .{cents});
+    try stdout.interface.flush();
 }
 // --- README:quickstart ---
