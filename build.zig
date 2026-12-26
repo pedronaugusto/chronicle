@@ -142,6 +142,12 @@ pub fn dev(b: *std.Build, tools: type) void {
     // CI wiring
     //=====================================================================
 
+    // A project that depends on chronicle by path, with the packages its
+    // manifest depends on and nothing else to fetch: the build a consumer gets.
+    preflight.addConsumerCheck(b, p, .{
+        .package = "chronicle",
+        .program = p.path("ci/consumer.zig"),
+    });
     // `bay bench` times each program in bench/ in ReleaseFast, one
     // after another, each running every workload it has; `bay test`
     // runs each once with `--smoke`.
@@ -164,12 +170,6 @@ pub fn dev(b: *std.Build, tools: type) void {
             .target = target,
             .optimize = optimize,
         },
-    });
-    // A project that depends on chronicle by path, with the packages its
-    // manifest depends on and nothing else to fetch: the build a consumer gets.
-    preflight.addConsumerCheck(b, p, .{
-        .package = "chronicle",
-        .program = p.path("ci/consumer.zig"),
     });
 }
 

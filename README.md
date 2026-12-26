@@ -210,6 +210,7 @@ exercises schema migration.
   the records'.
 - It does not serialize the application's snapshot state for it.
 - It does not choose retention policy or protect history automatically from compaction.
+- It does not build for 32-bit x86.
 
 ## Built with
 
