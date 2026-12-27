@@ -1,14 +1,20 @@
 //! Many streams in one journal: versions, expectations, reads of one
 //! stream, the stream indexes beside sealed segments, the heads kept in
 //! memory, and truncation. Every test opens a real journal on a real
-//! directory.
+//! directory, except the one that runs the model on a simulated disk.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 const Io = std.Io;
 const chronicle = @import("chronicle.zig");
 const shakedown = @import("shakedown");
+const seam = @import("airlock.testing");
+
+const os = builtin.target.os.tag;
+/// The simulated disk's names, as this platform's file systems compare them.
+const names: @FieldType(shakedown.Sim.Fs.Options, "names") = if (os.isDarwin()) .darwin else if (os == .windows) .windows else .posix;
 
 const Event = union(enum) {
     deposited: struct { amount: u32 },
@@ -55,8 +61,7 @@ fn sdxName(buf: *[64]u8, base: u64) []const u8 {
 }
 
 /// The amounts of `id`'s records from `from` on, in order.
-fn amounts(journal: *Journal, id: []const u8, from: StreamVersion, out: []u32) ![]u32 {
-    const io = testing.io;
+fn amounts(io: Io, journal: *Journal, id: []const u8, from: StreamVersion, out: []u32) ![]u32 {
     const walk = try journal.readStream(io, stream(id), from);
     defer walk.deinit();
     var n: usize = 0;
@@ -103,10 +108,10 @@ test "each stream numbers its own records, and a record carries its stream insid
     try expect.equal(@as(?u64, 2), streams_seen[3]);
 
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 10, 11 }, try amounts(journal, "acct-a", chronicle.no_version, &buf));
-    try expect.equalSlices(u32, &.{11}, try amounts(journal, "acct-a", .fromRaw(2), &buf));
-    try expect.equalSlices(u32, &.{20}, try amounts(journal, "acct-b", chronicle.no_version, &buf));
-    try expect.equalSlices(u32, &.{}, try amounts(journal, "acct-c", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 10, 11 }, try amounts(io, journal, "acct-a", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{11}, try amounts(io, journal, "acct-a", .fromRaw(2), &buf));
+    try expect.equalSlices(u32, &.{20}, try amounts(io, journal, "acct-b", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{}, try amounts(io, journal, "acct-c", chronicle.no_version, &buf));
     try expect.equal(StreamVersion.fromRaw(2), try journal.streamVersion(io, stream("acct-a")));
     try expect.equal(chronicle.no_version, try journal.streamVersion(io, stream("acct-c")));
 }
@@ -165,7 +170,7 @@ test "a stream's records in sealed segments are found through their stream index
         }
         try testing.expect(try journal.segmentCount(io) >= 3);
         var buf: [8]u32 = undefined;
-        try expect.equalSlices(u32, &.{ 0, 2, 4, 6, 8 }, try amounts(journal, "even", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{ 0, 2, 4, 6, 8 }, try amounts(io, journal, "even", chronicle.no_version, &buf));
     }
     // Every sealed segment has its stream index.
     var dir = try Io.Dir.cwd().openDir(io, place.path, .{ .iterate = true });
@@ -182,8 +187,8 @@ test "a stream's records in sealed segments are found through their stream index
     try expect.equal(StreamVersion.fromRaw(5), try journal.streamVersion(io, stream("even")));
     try expect.equal(StreamVersion.fromRaw(5), try journal.streamVersion(io, stream("odd")));
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 1, 3, 5, 7, 9 }, try amounts(journal, "odd", chronicle.no_version, &buf));
-    try expect.equalSlices(u32, &.{ 7, 9 }, try amounts(journal, "odd", .fromRaw(4), &buf));
+    try expect.equalSlices(u32, &.{ 1, 3, 5, 7, 9 }, try amounts(io, journal, "odd", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 7, 9 }, try amounts(io, journal, "odd", .fromRaw(4), &buf));
     const next = try journal.append(io, .fromRaw(10), deposit(10), .{ .stream = .{ .id = stream("odd"), .expect = .{ .exact = .fromRaw(5) } } });
     try expect.equal(StreamVersion.fromRaw(6), next.version.?);
 }
@@ -207,7 +212,7 @@ test "a stream index that is missing or damaged is rebuilt from its segment" {
     const journal = try Journal.open(testing.allocator, io, place.path, options);
     defer journal.deinit(io);
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 0, 1, 2, 3, 4, 5 }, try amounts(journal, "s", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 0, 1, 2, 3, 4, 5 }, try amounts(io, journal, "s", chronicle.no_version, &buf));
 }
 
 /// A stream index in the format before, as its encoder wrote it, of segment `base` whose file is `segment_bytes` long: one stream,
@@ -250,7 +255,7 @@ test "a stream index of the format before, whole and checked as it was, is read 
     const journal = try Journal.open(testing.allocator, io, place.path, options);
     defer journal.deinit(io);
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 0, 1, 2, 3, 4, 5 }, try amounts(journal, "s", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 0, 1, 2, 3, 4, 5 }, try amounts(io, journal, "s", chronicle.no_version, &buf));
     try expect.equal(StreamVersion.fromRaw(6), try journal.streamVersion(io, stream("s")));
     // The one read in its place is this format's.
     const rebuilt = try dir.readFileAlloc(io, sdxName(&name, 1), testing.allocator, .unlimited);
@@ -337,7 +342,7 @@ test "a clean close leaves the newest segment's stream index, and the first call
         try expect.equal(StreamVersion.fromRaw(3), try journal.streamVersion(io, stream("even")));
         try expect.equal(StreamVersion.fromRaw(3), try journal.streamVersion(io, stream("odd")));
         var buf: [4]u32 = undefined;
-        try expect.equalSlices(u32, &.{ 1001, 1003, 1005 }, try amounts(journal, "odd", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{ 1001, 1003, 1005 }, try amounts(io, journal, "odd", chronicle.no_version, &buf));
     }
     // Without it, the first call that names a stream reads the segment.
     try dir.deleteFile(io, sdxName(&name, 1));
@@ -395,7 +400,7 @@ test "a batch into a stream takes its next versions, all or none" {
     const again = try journal.appendAll(io, entries[0..2], .{ .stream = .{ .id = stream("b"), .expect = .{ .exact = .fromRaw(3) } } });
     try expect.equal(StreamVersion.fromRaw(5), again.version.?);
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 1, 2, 3, 1, 2 }, try amounts(journal, "b", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 1, 2, 3, 1, 2 }, try amounts(io, journal, "b", chronicle.no_version, &buf));
 }
 
 test "a stream truncated before a version is read from there, keeps its version, and stays so after a reopen" {
@@ -409,17 +414,17 @@ test "a stream truncated before a version is read from there, keeps its version,
         for (0..6) |i| _ = try journal.append(io, .fromRaw(@intCast(i)), deposit(@intCast(i)), .{ .stream = .{ .id = stream("person-7") } });
         try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(5));
         var buf: [8]u32 = undefined;
-        try expect.equalSlices(u32, &.{ 4, 5 }, try amounts(journal, "person-7", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{ 4, 5 }, try amounts(io, journal, "person-7", chronicle.no_version, &buf));
         try expect.failure(error.StreamCompacted, journal.readStream(io, stream("person-7"), .fromRaw(2)));
         try expect.equal(StreamVersion.fromRaw(6), try journal.streamVersion(io, stream("person-7")));
     }
     const journal = try Journal.open(testing.allocator, io, place.path, options);
     defer journal.deinit(io);
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 4, 5 }, try amounts(journal, "person-7", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 4, 5 }, try amounts(io, journal, "person-7", chronicle.no_version, &buf));
     // Truncated past every record: the stream keeps its place.
     try journal.truncateStreamBefore(io, stream("person-7"), .fromRaw(7));
-    try expect.equalSlices(u32, &.{}, try amounts(journal, "person-7", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{}, try amounts(io, journal, "person-7", chronicle.no_version, &buf));
     try expect.equal(StreamVersion.fromRaw(6), try journal.streamVersion(io, stream("person-7")));
     try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("person-7"), .expect = .no_stream } }));
     const after = try journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("person-7"), .expect = .{ .exact = .fromRaw(6) } } });
@@ -444,10 +449,10 @@ test "a truncation past a stream's newest record takes what it holds, and leaves
         const journal = try Journal.open(testing.allocator, io, place.path, .{});
         defer journal.deinit(io);
         var buf: [8]u32 = undefined;
-        try expect.equalSlices(u32, &.{}, try amounts(journal, id, chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{}, try amounts(io, journal, id, chronicle.no_version, &buf));
         const next = try journal.append(io, .fromRaw(6), deposit(6), .{ .stream = .{ .id = stream(id), .expect = .{ .exact = .fromRaw(5) } } });
         try expect.equal(StreamVersion.fromRaw(6), next.version.?);
-        try expect.equalSlices(u32, &.{6}, try amounts(journal, id, chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{6}, try amounts(io, journal, id, chronicle.no_version, &buf));
     }
 }
 
@@ -610,8 +615,8 @@ test "compaction takes a truncated stream's events out of the files and leaves e
         while (try walk.next(io)) |record| : (n += 1) seqs[n] = record.seq.raw();
         try expect.equalSlices(u64, &.{ 2, 4, 6, 7, 8 }, seqs[0..n]);
         var buf: [8]u32 = undefined;
-        try expect.equalSlices(u32, &.{1006}, try amounts(journal, "person-7", chronicle.no_version, &buf));
-        try expect.equalSlices(u32, &.{ 1001, 1003, 1005, 1007 }, try amounts(journal, "keep", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{1006}, try amounts(io, journal, "person-7", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{ 1001, 1003, 1005, 1007 }, try amounts(io, journal, "keep", chronicle.no_version, &buf));
         _ = try journal.append(io, .fromRaw(9), deposit(9), .{ .stream = .{ .id = stream("person-7"), .expect = .{ .exact = .fromRaw(4) } } });
     }
     // Reopened and checked through: every link holds across the stubs.
@@ -849,7 +854,7 @@ test "a cut whose records could not be read back leaves each stream at the versi
         try expect.equal(StreamVersion.fromRaw(left + 1), next.version.?);
         var buf: [8]u32 = undefined;
         const held: []const u32 = if (cut == .compact) &.{ 3, 4, 5, 6, 7 } else &.{ 1, 2, 3, 7 };
-        try expect.equalSlices(u32, held, try amounts(journal, "a", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, held, try amounts(io, journal, "a", chronicle.no_version, &buf));
     }
 }
 
@@ -900,7 +905,7 @@ test "a stream whose records are dropped with their segments keeps its version, 
     try expect.failure(error.WrongExpectedVersion, journal.append(io, .fromRaw(8), deposit(8), .{ .stream = .{ .id = stream("old"), .expect = .no_stream } }));
     try expect.failure(error.StreamCompacted, journal.readStream(io, stream("both"), .fromRaw(1)));
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{5}, try amounts(journal, "both", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{5}, try amounts(io, journal, "both", chronicle.no_version, &buf));
     try expect.equal(StreamVersion.fromRaw(3), try journal.streamVersion(io, stream("both")));
 }
 
@@ -934,7 +939,7 @@ test "a cut whose truncation points cannot be written removes nothing, and the n
             // The records are there, and are read.
             try expect.equal(Seq.fromRaw(1), try journal.oldestSeq(io));
             var buf: [8]u32 = undefined;
-            try expect.equalSlices(u32, &.{ 1, 2, 3, 4 }, try amounts(journal, "old", .fromRaw(1), &buf));
+            try expect.equalSlices(u32, &.{ 1, 2, 3, 4 }, try amounts(io, journal, "old", .fromRaw(1), &buf));
 
             switch (cut) {
                 .drop => _ = try journal.dropSegmentsBefore(io, .fromRaw(4)),
@@ -967,7 +972,7 @@ test "a reader's refresh reads the streams' truncation points again" {
     try reader.refresh(io);
     var buf: [8]u32 = undefined;
     try expect.failure(error.StreamCompacted, reader.readStream(io, stream("p"), .fromRaw(1)));
-    try expect.equalSlices(u32, &.{ 3, 4, 5, 6 }, try amounts(reader, "p", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 3, 4, 5, 6 }, try amounts(io, reader, "p", chronicle.no_version, &buf));
 
     // Every record of the stream gone: it stands at the version it had.
     try writer.compact(io, .fromRaw(6));
@@ -1020,7 +1025,7 @@ test "a backup carries the streams' truncation points" {
     const journal = try Journal.open(testing.allocator, io, copy, .{});
     defer journal.deinit(io);
     var buf: [8]u32 = undefined;
-    try expect.equalSlices(u32, &.{ 2, 3 }, try amounts(journal, "p", chronicle.no_version, &buf));
+    try expect.equalSlices(u32, &.{ 2, 3 }, try amounts(io, journal, "p", chronicle.no_version, &buf));
 }
 
 test "a backup into the directory of an earlier one leaves none of the indexes built there" {
@@ -1040,7 +1045,7 @@ test "a backup into the directory of an earlier one leaves none of the indexes b
     {
         const copied = try Journal.open(testing.allocator, io, copy, options);
         defer copied.deinit(io);
-        try expect.equalSlices(u32, &.{ 1, 2, 3, 4, 5 }, try amounts(copied, "p", chronicle.no_version, &buf));
+        try expect.equalSlices(u32, &.{ 1, 2, 3, 4, 5 }, try amounts(io, copied, "p", chronicle.no_version, &buf));
     }
     var name: [64]u8 = undefined;
     try dir.access(io, sdxName(&name, 1), .{});
@@ -1060,13 +1065,9 @@ test "a backup into the directory of an earlier one leaves none of the indexes b
 /// only while its stream holds what it expected, all of a batch or none,
 /// and otherwise is `WrongExpectedVersion` with nothing written; each stream
 /// reads back its own records in order, the global sequence holding them all.
-fn streamProgram(_: void, c: *shakedown.Case) anyerror!void {
-    const io = testing.io;
-    const s = c.source;
-    var place = try Place.init();
-    defer place.deinit();
+fn streamProgram(io: Io, path: []const u8, s: *shakedown.Source) !void {
     const options: Journal.Options = .{ .max_segment_records = .fromRaw(3) };
-    var journal = try Journal.open(testing.allocator, io, place.path, options);
+    var journal = try Journal.open(testing.allocator, io, path, options);
     defer journal.deinit(io);
     const ids = [_][]const u8{ "s0", "s1", "s2" };
     var versions: [3]u64 = @splat(0);
@@ -1078,7 +1079,7 @@ fn streamProgram(_: void, c: *shakedown.Case) anyerror!void {
     while (s.more(30)) {
         if (shakedown.gen.intRange(s, u8, 0, 9) == 0) {
             journal.deinit(io);
-            journal = try Journal.open(testing.allocator, io, place.path, options);
+            journal = try Journal.open(testing.allocator, io, path, options);
             continue;
         }
         const k = shakedown.gen.intRange(s, usize, 0, ids.len - 1);
@@ -1119,12 +1120,40 @@ fn streamProgram(_: void, c: *shakedown.Case) anyerror!void {
     }
     var buf: [64]u32 = undefined;
     for (ids, 0..) |id, k| {
-        try expect.equalSlices(u32, written[k][0..counts[k]], try amounts(journal, id, chronicle.no_version, &buf));
+        try expect.equalSlices(u32, written[k][0..counts[k]], try amounts(io, journal, id, chronicle.no_version, &buf));
         const version = try journal.streamVersion(io, stream(id));
         if (versions[k] == 0) try expect.equal(chronicle.no_version, version) else try expect.equal(StreamVersion.fromRaw(versions[k]), version);
     }
 }
 
+/// `streamProgram` on a simulated disk, where a sync costs no time.
+fn simulatedStreams(_: void, c: *shakedown.Case) anyerror!void {
+    const Run = struct {
+        fn run(io: Io, s: *shakedown.Source) !void {
+            const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+            defer h.destroy();
+            try streamProgram(h.io(), "log", s);
+        }
+    };
+    const sim = try c.sim(.{ .fs = .{ .names = names } });
+    switch (sim.run(Run.run, .{ sim.io(), c.source })) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.Unfinished,
+    }
+}
+
 test "appends into streams hold to their expectations, all or none, against a model" {
-    try shakedown.check(testing.allocator, {}, streamProgram, .{ .cases = 150 });
+    try shakedown.check(testing.allocator, {}, simulatedStreams, .{ .cases = 1000 });
+}
+
+/// `streamProgram` on a real directory, every append synced.
+fn realStreams(_: void, c: *shakedown.Case) anyerror!void {
+    var place = try Place.init();
+    defer place.deinit();
+    try streamProgram(testing.io, place.path, c.source);
+}
+
+test "appends into streams hold to their expectations on a real disk" {
+    try shakedown.check(testing.allocator, {}, realStreams, .{ .cases = 8 });
 }
