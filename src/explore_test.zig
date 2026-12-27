@@ -4,6 +4,9 @@
 //! what holds here holds for every interleaving of those steps, not for the
 //! ones a thread scheduler happened to pick. A wait's timeout is
 //! measured on the simulation's clock, which moves only as its tasks sleep.
+//!
+//! The tasks an open proves its sealed segments with are held besides to start
+//! only once it waits for them, the latest a task of a group may.
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -480,4 +483,96 @@ test "a fold dropped while it is recovered, or while its journal compacts or app
     try expectEvery(@as(Dropped, .{ .from = 0 }), droppedBody, &.{ .@"a drop between two records handed on without the lock", .@"a drop during a compaction", .@"a drop between two records of an append's batch" });
     try expectEvery(@as(Dropped, .{ .from = nearly }), droppedBody, &.{.@"a drop between two records handed on under the lock"});
     try expectEvery(@as(Dropped, .{ .from = 0, .rests = true }), droppedBody, &.{ .@"a drop between two records handed on without the lock", .@"an append to a journal whose fold was dropped" });
+}
+
+/// The segments sealed in the log an open is given: enough that it proves them
+/// in tasks of a group.
+const sealed_segments = 5;
+const segment_records = 2;
+/// The records of those segments, and one in the segment being written to.
+const sealed_and_one = sealed_segments * segment_records + 1;
+
+const sealing: Journal.Options = .{ .sync = .never, .max_segment_records = .fromRaw(segment_records) };
+
+/// Each of the opens below has a disk of its own, which holds what this wrote.
+fn sealedLog() !shakedown.Sim.Fs.Snapshot {
+    const Writer = struct {
+        fn run(io: Io) !void {
+            const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+            defer h.destroy();
+            const hooked = h.io();
+            const journal = try Journal.open(testing.allocator, hooked, "log", sealing);
+            defer journal.deinit(hooked);
+            for (1..sealed_and_one + 1) |seq| _ = try journal.append(hooked, .fromRaw(@intCast(seq)), .{ .created = .{ .id = @intCast(seq) } }, .{});
+        }
+    };
+    const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+    defer sim.deinit();
+    try finished(sim.run(Writer.run, .{sim.io()}));
+    return sim.fs().snapshot();
+}
+
+fn finished(outcome: shakedown.Sim.Outcome) !void {
+    switch (outcome) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.Unfinished,
+    }
+}
+
+/// Opens the log and reads it whole. `opened` is how many files the open
+/// itself opened, `waits` how often it waited for tasks not done yet.
+fn openSealed(io: Io, sim: *shakedown.Sim, opened: *u64, waits: *u64) !void {
+    const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+    defer h.destroy();
+    const hooked = h.io();
+    const journal = try Journal.open(testing.allocator, hooked, "log", sealing);
+    defer journal.deinit(hooked);
+    const calls = sim.faults().?;
+    opened.* = calls.count(.dirOpenFile);
+    waits.* = calls.count(.groupAwait);
+    try testing.expectEqual(@as(usize, sealed_segments + 1), try journal.segmentCount(hooked));
+    try testing.expect((try journal.verify(hooked)).eql(.fromRaw(sealed_and_one)));
+}
+
+test "an open whose tasks start only once it waits for them opens no file more than one whose tasks run at once" {
+    const disk = try sealedLog();
+    defer disk.deinit();
+    const Start = shakedown.Sim.AsyncStart;
+    var opened: [2]u64 = undefined;
+    var waits: [2]u64 = undefined;
+    for ([_]Start{ .eager, .deferred }, &opened, &waits) |start, *files, *waited| {
+        const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .async_start = start, .fault_part = .{}, .watchdog = null });
+        defer sim.deinit();
+        sim.fs().restore(disk);
+        try finished(sim.run(openSealed, .{ sim.io(), sim, files, waited }));
+    }
+    // The tasks of the second were all still to run when it waited; a proof
+    // looked at before then is not there, and its segment is read again.
+    try testing.expectEqual([2]u64{ 0, 1 }, waits);
+    try testing.expectEqual(opened[0], opened[1]);
+}
+
+test "an open canceled as it waits for tasks that have not started is canceled, and the next one reads the log" {
+    const disk = try sealedLog();
+    defer disk.deinit();
+    const Canceled = struct {
+        fn run(io: Io, sim: *shakedown.Sim) !void {
+            const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
+            defer h.destroy();
+            try testing.expectError(error.Canceled, Journal.open(testing.allocator, h.io(), "log", sealing));
+            var opened: u64 = undefined;
+            var waits: u64 = undefined;
+            try openSealed(io, sim, &opened, &waits);
+        }
+    };
+    const sim = try shakedown.Sim.init(testing.allocator, .{
+        .fs = .{ .names = names },
+        .async_start = .deferred,
+        .faults = &.{.{ .at = .{ .nth = .{ .call = .groupAwait, .n = 1 } }, .fault = .cancel }},
+        .watchdog = null,
+    });
+    defer sim.deinit();
+    sim.fs().restore(disk);
+    try finished(sim.run(Canceled.run, .{ sim.io(), sim }));
 }
