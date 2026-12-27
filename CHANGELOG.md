@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-27
+
 ### Changed
 
 - The README opens its usage with a short whole program, `examples/quickstart.zig`, which the tests run.
