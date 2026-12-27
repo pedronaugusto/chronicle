@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The README opens its usage with a short whole program, `examples/quickstart.zig`, which the tests run.
+- Pins warp 0.7.0.
 
 ## [0.13.0] - 2026-12-25
 
