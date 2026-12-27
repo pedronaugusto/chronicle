@@ -23,8 +23,8 @@
 
         // Record and index CRC-32C, with runtime CPU dispatch.
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp#484575b9f098c2dadaedfe34ff48dd3d5af419c0",
-            .hash = "warp-0.6.0-JASxFcOqNgCfatnKrEVoXcTjlO4WhQy7qC4f6Pl3kXYl",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.7.0#abb2e54800e64f15b950f2f1ce77369eff24017f",
+            .hash = "warp-0.7.0-JASxFQK8NgAXttZ9_L8HZneBNNF3BCsHe1NvPcIWdl96",
         },
 
         .aegis = .{
@@ -53,8 +53,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#2fb4dedb4bed3b32ec98f9f10e0afe2160b1410e",
-            .hash = "preflight-0.27.0-LX1ZwrmsSgAKcxJqkXSGYtsv90ri4Nz-p4pxGs3DFzeu",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.27.0#20108539ee2c4f8aa85fb0b8ffa01a14c324d9b0",
+            .hash = "preflight-0.27.0-LX1ZwoLNSgCf2WZ4l8ALeXSCmGIRE4rEcjaSdLkoz5wa",
         },
     },
 }
