@@ -159,6 +159,14 @@ pub fn Journal(comptime Event: type) type {
         /// back the sinks it had, and waited on by whoever has to call one of
         /// them next, or never again.
         recovered: aegis.Condition,
+        /// The most records a `subscribe` or a `recover` leaves to be handed on
+        /// under the lock while it has passes left without it, so how much
+        /// reading an append waits for. Always `locked_records`, but in this
+        /// package's test of every order: a lower number has a short history
+        /// walked without the lock first, as only a long one is otherwise, and
+        /// that test writes and reads its history once for each order. Set
+        /// before another task has the journal, and read without the lock.
+        few_enough: Records = locked_records,
 
         /// The active segment's field indexes, built as records are appended
         /// and written beside it when it seals. Stale when they may not hold
@@ -2340,7 +2348,7 @@ pub fn Journal(comptime Event: type) type {
                     }
                     const from = Subscriptions.begin(places, s.log.baseSeq(), s.seq) orelse s.seq;
                     const left = values.span(values.following(from), s.seq) orelse values.no_records;
-                    if (passes == unlocked_passes or values.atMost(left, locked_records)) {
+                    if (passes == unlocked_passes or values.atMost(left, self.few_enough)) {
                         try self.deliver(s, io, places, until);
                         if (until == .one_fails) if (Subscriptions.firstFailure(places)) |err| return err;
                         self.giveBack(s, io, places);
