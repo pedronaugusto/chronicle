@@ -95,7 +95,7 @@ fn fill(journal: *J, io: Io, count: usize) !void {
 
 pub fn main(init: std.process.Init) !void {
     const io, const gpa = .{ init.io, init.gpa };
-    out_writer = Io.File.stdout().writer(io, &out_buffer);
+    out_writer = Io.File.stdout().writerStreaming(io, &out_buffer);
     out = &out_writer.interface;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 1 or (args.len == 2 and std.mem.eql(u8, args[1], "--smoke"))) {

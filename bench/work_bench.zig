@@ -39,7 +39,7 @@ fn elapsed(io: Io, start: Io.Timestamp) f64 {
 }
 fn metric(io: Io, name: []const u8, value: f64, unit: []const u8) !void {
     var buffer: [512]u8 = undefined;
-    var out = Io.File.stdout().writer(io, &buffer);
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
     // Five columns: a ratio is named `ratio`, everything else `elapsed`.
     const kind = if (std.mem.eql(u8, unit, "ratio")) "ratio" else "elapsed";
     try out.interface.print("chronicle\t{s}\t{s}\t{d:.3}\t{s}\n", .{ name, kind, value, unit });

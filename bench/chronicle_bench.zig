@@ -114,7 +114,7 @@ fn seconds(started: std.Io.Timestamp, io: std.Io) f64 {
 
 fn printMetric(io: std.Io, workload: []const u8, metric: []const u8, value: f64, unit: []const u8) !void {
     var buffer: [512]u8 = undefined;
-    var out = std.Io.File.stdout().writer(io, &buffer);
+    var out = std.Io.File.stdout().writerStreaming(io, &buffer);
     try out.interface.print("chronicle\t{s}\t{s}\t{d:.6}\t{s}\n", .{ workload, metric, value, unit });
     try out.interface.flush();
 }
