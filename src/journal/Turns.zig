@@ -28,7 +28,7 @@ pub const Place = struct {
     stands: enum { waiting, leads, taken } = .waiting,
     /// Set when the place is to lead, and when it has been answered: once,
     /// whichever comes.
-    told: Io.Event = .unset,
+    told: aegis.Signal(void) = .init(),
 
     pub fn of(node: *List.Node) *Place {
         return @fieldParentPtr("node", node);
@@ -60,7 +60,7 @@ pub fn wait(turns: *Turns, io: Io, place: *Place) Io.Cancelable!Turn {
             return .leads;
         }
     }
-    place.told.wait(io) catch |err| switch (err) {
+    _ = place.told.wait(io) catch |err| switch (err) {
         error.Canceled => {
             {
                 var guard = turns.queue.acquireUncancelable(io);
@@ -78,7 +78,7 @@ pub fn wait(turns: *Turns, io: Io, place: *Place) Io.Cancelable!Turn {
                     .taken => {},
                 }
             }
-            place.told.waitUncancelable(io);
+            _ = place.told.waitUncancelable(io);
             io.recancel();
             return .answered;
         },
@@ -117,7 +117,7 @@ pub fn answer(turns: *Turns, io: Io, taken: List, leader: *Place) void {
         // Read first: the task may be gone, and its stack with it, once told.
         each = node.next;
         const place: *Place = .of(node);
-        if (place != leader) place.told.set(io);
+        if (place != leader) tell(place, io);
     }
     var guard = turns.queue.acquireUncancelable(io);
     defer guard.deinit(io);
@@ -133,7 +133,11 @@ fn handOn(queue: *Queue, io: Io) void {
     };
     const next: *Place = .of(first);
     next.stands = .leads;
-    next.told.set(io);
+    tell(next, io);
+}
+
+fn tell(place: *Place, io: Io) void {
+    aegis.assert.invariant(place.told.set(io, {}), "a place is told once");
 }
 
 const testing = std.testing;
@@ -189,12 +193,12 @@ test "those that come while one leads are taken together by the next" {
         for (places[1..]) |*place| guard.value().waiting.append(&place.node);
     }
     turns.answer(io, first, &places[0]);
-    try testing.expect(places[1].told.isSet() and places[1].stands == .leads);
-    try testing.expect(!places[2].told.isSet() and !places[3].told.isSet());
+    try testing.expect(places[1].told.get() != null and places[1].stands == .leads);
+    try testing.expect(places[2].told.get() == null and places[3].told.get() == null);
     const second = turns.take(io);
     try expect.equal(@as(usize, 3), second.len());
     turns.answer(io, second, &places[1]);
-    try testing.expect(places[2].told.isSet() and places[3].told.isSet());
+    try testing.expect(places[2].told.get() != null and places[3].told.get() != null);
     try testing.expect(places[2].stands == .taken and places[3].stands == .taken);
     // Nobody waits: the next to come leads at once.
     var last: Place = .{};
@@ -213,7 +217,7 @@ test "a lead given up goes to the next, and to nobody when there is none" {
         guard.value().waiting.append(&second.node);
     }
     turns.leave(io, &first);
-    try testing.expect(second.told.isSet() and second.stands == .leads);
+    try testing.expect(second.told.get() != null and second.stands == .leads);
     turns.leave(io, &second);
     var third: Place = .{};
     try expect.equal(Turn.leads, try turns.wait(io, &third));

@@ -3468,7 +3468,9 @@ pub fn Journal(comptime Event: type) type {
             /// Stream `id` is read from version `point` on, whatever it holds,
             /// and stands no lower than just before it.
             fn raise(spans: *Spans, id: []const u8, point: StreamVersion) Allocator.Error!void {
-                const below_point = point.predecessor() catch return;
+                const below_point = point.predecessor() catch |err| switch (err) {
+                    error.IdUnderflow => return, // from the very first on: nothing is left out
+                };
                 if (spans.map.getPtr(id)) |span| {
                     span.* = .{ .first = values.greater(span.first, point), .newest = values.greater(span.newest, below_point) };
                     return;

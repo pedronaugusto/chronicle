@@ -15,7 +15,6 @@ const Event = union(enum) {
 const Journal = chronicle.Journal(Event);
 const Seq = chronicle.Seq;
 const Records = chronicle.Records;
-const Bytes = chronicle.Bytes;
 
 /// Where the version's digit is in a header this package writes.
 const digit_at = "{\"chronicle\":".len;

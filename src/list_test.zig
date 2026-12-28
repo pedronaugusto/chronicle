@@ -8,7 +8,6 @@ const chronicle = @import("chronicle.zig");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const seam = @import("airlock.testing");
-const Stream = chronicle.Stream;
 const StreamVersion = chronicle.StreamVersion;
 
 const Event = union(enum) {
