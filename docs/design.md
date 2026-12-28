@@ -238,18 +238,17 @@ alone a segment with one that does not hold. Until it has, no sync of the record
 all (`syncRecords`), whoever asks: `finish` is refused, as an append is. A process that ends after the failure and
 before that leaves nothing for the next open to know it by.
 
-**A compaction leaves no mark.** `compact` that keeps nothing starts its new segment with
-the chain tip of the last record as root, then removes the older segments, oldest first.
-Stopped between the two, by a crash or an error, it leaves an ordinary journal with some old
-segments still in it: one unbroken run up to the newest record, which every open takes for
-the journal, and which the next `compact` removes. An open cannot finish it, because a root
-that did not link, the mark it once had, is what damage looks like too. A `compact` whose
-cut falls inside a segment does leave a mark, the rewritten segment beside the one it
-replaces, ending in the same record: a writer's open or `reconcile` that finds the two
-removes the older segments. Once `compact` has returned nothing comes back, as each unlink
-is synced before the next and the last before it returns. The root is that record's
-checksum, which stays in the header after the record is gone, as a kept record's `p` and a
-stub's `p` and `c` do.
+**An interrupted compaction is an ordinary journal.** `compact` that keeps nothing starts its
+new segment with the chain tip of the last record as root, then removes the older segments,
+oldest first. Stopped between the two, by a crash or an error, it leaves a journal with some
+old segments still in it: one unbroken run up to the newest record, which every open takes
+for the journal, and which the next `compact` removes. An open does not finish it. A `compact`
+whose cut falls inside a segment leaves the rewritten segment beside the one it replaces,
+ending in the same record: a writer's open or `reconcile` that finds the two removes the
+older segments. Once `compact` has returned nothing comes back, as each unlink is synced
+before the next and the last before it returns. The root is that record's checksum, which
+stays in the header after the record is gone, as a kept record's `p` and a stub's `p` and
+`c` do.
 
 **An index keeps that record.** The `.idx` header (format 4) holds the first record of the
 newest commit without `u` in its segment, so an open that has to look at an older segment
@@ -303,6 +302,58 @@ made before it. So `dropSegmentsBefore` and `compact` sync the directory before 
 unlink when it is not known (`Log.syncUnlinks`), as an open that finishes a compaction does:
 otherwise the directory could be left with no segment, and the numbers start again at one.
 
+## Where a log begins
+
+A chain of checksums proves every record after the first it holds, and says nothing of what
+was before that one. A log whose oldest segment starts at record 1000 and links to a record
+nobody has could be a log 999 records were dropped from, or one whose first files were lost.
+So a drop says that it was one.
+
+**On disk.** The version in a segment's header is one of three:
+
+| `chronicle` | the segment holds | |
+| --- | --- | --- |
+| 1 | records | the log goes on from the segment before it |
+| 2 | records and stubs | the same |
+| 3 | records and stubs | the log may begin here: what was before it was dropped on purpose |
+
+`base` is then the first record the log keeps, and `root` the checksum of the record dropped
+before it, which `base`'s own `p` repeats. chronicle 0.13 and before read 1 and 2, and
+refuse a 3 by name, `UnsupportedFormat`. A mark in the header, and not a file beside the
+segments, is copied, backed up and lost with the segment it speaks of.
+
+**When it is written.** `dropSegmentsBefore`, `retain` and `compact` mark the oldest segment
+they keep before they unlink the first they drop (`Log.markStart`), and sync the mark under
+every policy, `.never` too: an unlink that reached the disk without it would be a loss. The
+mark is one digit written over another in the header's line, so a power cut leaves the old
+one or the new, the file is as long as it was, and no index of it changes. A segment
+`compact` writes is marked as it is written. A mark says that a log *may* begin at the
+segment, so one that a drop never got to remove anything before is harmless, and is left.
+
+**What an open checks.** The oldest segment starts at record 1, or is marked. Neither, and
+the segments before it are missing: `HistoryMissing`, from a writer and a reader. One
+exception: a drop unlinks oldest first, so one cut short leaves unmarked segments with the
+marked one after them. Their history was on its way out, so the open takes them, and a
+writer's marks the oldest before it does anything else. An open removes nothing because of
+a mark. `truncateAfter` marks the oldest segment before it cuts, as the mark that
+speaks for it may be in what it removes.
+
+**The way past a refusal** is the caller's word: `Options.on_missing = .accept` opens the
+log from where it does begin, and a writer's open marks it, so it is asked once. A log
+dropped or compacted by 0.13 or before is such a log: nothing in it says what was before.
+
+Not covered, since no file is left to say it: newest segments that are gone, whose records
+the log then never had, and every segment gone, which is a new journal.
+
+**Retention** is one call, `retain`, that takes the limits and drops the whole oldest
+segments that pass any of them: older than a moment, more bytes than so many, more records
+than so many. The caller says when, and what the time is; chronicle reads no clock and
+starts no task for it. It never drops the newest segment, so the numbers go on, nor one
+holding a record after `keep_after`, which is where a reader's cursor or a snapshot goes. It
+is `dropSegmentsBefore` with the number worked out under the same lock, so it
+raises streams' points, marks and unlinks as that does. An age is held against a segment's
+newest `at`, which its index has; a segment goes only when all of it is past the limit.
+
 ## Streams
 
 A record in a stream carries `s` (its id) and `sv` (its version) before `ev`,
@@ -352,6 +403,12 @@ stream and version. A compaction between two of them can rewrite a segment under
 place, so a line that is not the record's sends the read back to the indexes for the
 places left: the records that are gone leave it, and none appended since joins it.
 
+**Listing them.** `streams` gathers every id from the stream indexes, the active segment's
+records and the points, with the newest version of each and the first one a read may start
+at. A stream whose records were all truncated or dropped is in the list, its first version
+one past its newest: its versions go on from there, so it is still a stream of the journal.
+It reads each segment's index once, never the records, and holds an entry a stream.
+
 **Truncation.** `truncateStreamBefore` records the point in the `truncations` file
 (one `{"s":..,"tb":..}` line each, a stream's last line being its point)
 before it returns; a read starts at the point. The first point a journal moves after its
@@ -383,8 +440,8 @@ point each stream had when a compaction last made them: no record is ever append
 its stream's point, so what is below that one is stubs, and a compaction looks only for
 records between it and a point that has moved since. After an open it looks once at every
 segment that may hold one, and writes none where nothing changes. A
-segment with a stub in it is format 2 in its header, so chronicle 0.10 refuses it
-rather than read a stub as a record.
+segment with a stub in it is format 2 in its header, or format 3 where the log begins
+with it (below), so chronicle 0.10 refuses it rather than read a stub as a record.
 
 ## Field indexes
 
@@ -573,6 +630,49 @@ An append that nobody waits on costs the condition's own lock taken and released
 and no system call; the suite counts the `Io`'s futex calls through shakedown's
 `FaultIo` to hold that.
 
+### Appends that share a sync
+
+A sync covers everything written before it, so appends waiting for one another have no
+reason to make one each. An append puts its request, which lies on its own stack, in a queue
+with a lock of its own, and then waits for the journal's. Whoever gets that lock takes all
+of the queue: it places, encodes and stages each request in turn, writes them, syncs once,
+publishes the records and says to each how its own went, then lets the lock go. A
+caller that gets the lock and finds its answer there returns it. So the appends that arrive
+during a sync share the next one, one that nobody waits beside costs an uncontended lock
+more, and there is no task, no delay and no option for it.
+
+- **A caller is told its record is durable when it is.** An answer is given after the sync
+  that covers it, never before.
+- **Each request is judged as if it were alone.** It sees the records staged before it as
+  written: `.expect` and a stream's version are held against those. One that is refused is
+  taken back to where it began, and the others stand.
+- **A sync or a write that fails is everybody's.** Every request with a record staged gets
+  the error, none is published, and the journal latches as it does for one append. A
+  request not staged yet is `PersistenceFailed`, as it would be a moment later.
+- **On disk** they are the records of so many appends: those after the first carry `u`,
+  since the one before was not durable as they were written, and no open can tell them from
+  a `.group`. Each atomic batch is still whole or absent.
+- A caller canceled before its request is taken withdraws it. Once taken it is answered,
+  and the cancellation is handed on to the caller's next call.
+- Sinks are fed by whoever leads, before the lock is let go, so a sink may run in another
+  appender's task. It never runs in two at once.
+
+### A sync every so many
+
+`Sync.every` is the same mechanism with fewer syncs: a group is written and published, and
+synced only if it brings what is not durable to a limit in `records` or `bytes`, or finds
+the oldest of it older than `after`. Between two syncs it is `.on_segment`. An append says
+in `Appended.durable` whether its record was durable as it returned, `Status.durable` is the
+newest record that is, and `sync` makes all of them. `records = 100` therefore means that a
+power cut takes at most 99 records whose appends returned, and never one that was told
+otherwise.
+
+Time passes with no append to look at it. `keepSynced` is the loop that does, run by the
+caller in a task of its own until it is canceled: it sleeps until the oldest record not
+durable has waited `after`, and syncs. chronicle starts no task, so without it `after` is
+looked at by appends alone. The clock is read only where `after` is set; it is the
+monotonic one, and nothing of it is written.
+
 ### What takes the lock for no state
 
 `openedWith` and `Tailer.cursor` read values the lock does not protect (the options
@@ -631,6 +731,27 @@ It reports removed records through `lost` and not as an error, because the reade
 on. Once the record after its own has been removed as well, no link names its record,
 and a cut before that is reported as records lost.
 
+## Reading backwards
+
+`replayBack` hands on the records before a number, newest first, and `readStreamBack` those
+of one stream. A segment is read from its end in blocks by strand's `Tail`, one block held
+at a time, so a reader that stops after ten records has read about ten records. Where the
+walk begins inside a segment the index finds the place, with at most one index interval read
+forwards. A whole walk reads the bytes `replay` reads, once each.
+
+**It proves what `replay` proves.** Going forwards a record is checked against the one
+before it; going backwards the same link is held from the other end: the record's checksum
+must be the `p` of the one read before it, its number one less. At the front of a
+segment its first record must link to the header's `root`, and the next segment back must
+end in the record that root names. The first link of all, between the record the walk starts
+at and the one after it, is checked too where there is one after. A batch is checked when its
+last record is met. Each line goes through the same parser, so a damaged record is the same
+error from either side: `replay` and `replayBack` stop on the two sides of the same line.
+
+A stream's walk takes its places from the stream indexes one segment at a time, newest
+first, and each line is checked against its place as `readStream` does. It ends at the
+stream's point, where `readStream` would begin.
+
 ## What was left out, and why
 
 - **Queries over several indexes, or expressions over fields.** That is a query
@@ -641,6 +762,12 @@ and a cut before that is reported as records lost.
   reads of selective keys close to it.
 - **Unique constraints.** A journal records what happened; uniqueness is the
   application's, through an append's `.expect`.
+
+- **Compressed sealed segments.** The proof is of lines as they were written, and
+  an index names a place in the file.
+- **Retention by itself.** An option that dropped segments at a rotation would drop
+  history from inside an append, by a limit set in another place. `retain` is one line where
+  the caller wants it.
 
 - **`own.Owned` for an encoded record.** A `Built` record's arena moves from a
   local to the tail array, whose elements are moved by `removePrefix`, or is
