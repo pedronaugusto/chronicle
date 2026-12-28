@@ -53,6 +53,10 @@ pub const Access = Log.Access;
 
 pub const Sync = Log.Sync;
 
+pub const Every = Log.Every;
+
+pub const Duration = values.Duration;
+
 pub const Flush = Log.Flush;
 
 pub const flush: Flush = Log.flush;
@@ -735,6 +739,11 @@ pub fn Journal(comptime Event: type) type {
             seq: Seq,
             /// Its version in its stream; null when no stream was named.
             version: ?StreamVersion = null,
+            /// Whether it was durable, and every record before it, as the
+            /// append returned. Always under `Sync.always`, but for a
+            /// `.deferred` one; now and then under `Sync.every`, whose append
+            /// that reaches a limit makes what waited durable.
+            durable: bool = false,
         };
 
         pub const Commit = enum {
@@ -1065,7 +1074,7 @@ pub fn Journal(comptime Event: type) type {
             /// against and numbered after.
             newest: Seq,
             /// `.now` when any of them asks for it: one sync is of them all.
-            durability: Durability = .deferred,
+            durability: Durability,
             /// Set when records of a refused request could not be taken back,
             /// and with them what was staged before.
             lost: bool = false,
@@ -1084,13 +1093,14 @@ pub fn Journal(comptime Event: type) type {
             if (s.log.write_failed) return refuseFrom(taken.first, error.PersistenceFailed);
             const before = s.seq;
             const segments_before = s.log.segments.items.len;
-            var group: Group = .{ .newest = before };
+            // What waits under `Sync.every` is bounded, whoever wrote it.
+            var group: Group = .{ .newest = before, .durability = if (self.config.sync == .every) .now else .deferred };
             var each = taken.first;
             while (each) |node| : (each = node.next) {
                 if (Request.of(node).options.durability == .now) group.durability = .now;
             }
             const failed = self.stageGroup(s, io, taken, &group) orelse failed: {
-                if (group.newest == before) return;
+                if (group.newest == before) return sayDurable(s, taken);
                 break :failed self.commitGroup(s, io, group.durability);
             };
             if (failed) |err| {
@@ -1109,11 +1119,23 @@ pub fn Journal(comptime Event: type) type {
             // Not kept past the largest group there is every day.
             if (s.staged.capacity > kept_staged) s.staged.clearAndFree(self.gpa);
             s.seq = group.newest;
+            sayDurable(s, taken);
             s.feed(io);
             self.wake(io);
             // Last, so that a sink reading these records was reading memory
             // that still existed.
             self.trimTail(s);
+        }
+
+        /// Say of each record told of in `taken` whether it is durable.
+        fn sayDurable(s: *const State, taken: std.DoublyLinkedList) void {
+            var each = taken.first;
+            while (each) |node| : (each = node.next) {
+                const request: *Request = .of(node);
+                // glint-ignore: Z026 -- a refused request has no record to say it of, and its error is its answer
+                const appended = if (request.outcome) |*appended| appended else |_| continue;
+                appended.durable = s.log.isDurable(appended.seq);
+            }
         }
 
         /// Answer the request at `from` and every one after it with `err`.
@@ -2410,6 +2432,10 @@ pub fn Journal(comptime Event: type) type {
             /// network mount on macOS, which declines `F_FULLFSYNC`. Null
             /// before a sync.
             flushed: ?Flush,
+            /// The newest record known to be durable, every one before it with
+            /// it. What is after it a power cut may take. Null for a `.read`
+            /// journal, which cannot know.
+            durable: ?Seq,
             /// Sinks that are behind the newest record or void because a call
             /// failed or a record they had was cut.
             stale_sinks: usize,
@@ -2423,6 +2449,7 @@ pub fn Journal(comptime Event: type) type {
                 .persistence_failed = s.log.write_failed,
                 .dropped_bytes = s.log.dropped_bytes,
                 .flushed = s.log.flushed,
+                .durable = if (self.config.access == .read) null else values.lesser(s.log.durable, s.seq),
                 .stale_sinks = s.subscriptions.staleCount(s.seq),
             };
         }
@@ -2952,6 +2979,48 @@ pub fn Journal(comptime Event: type) type {
             defer _ = io.swapCancelProtection(protection);
             errdefer s.log.write_failed = true;
             try s.log.syncThrough(io, seq);
+        }
+
+        pub const SyncError = Io.Cancelable || Log.SyncRecordsError || error{ReadOnly};
+
+        pub fn sync(self: *Self, io: Io) SyncError!Seq {
+            var guard = try self.state.acquire(io);
+            defer guard.deinit(io);
+            const s = guard.value();
+            if (self.config.access == .read) return error.ReadOnly;
+            const newest = s.seq;
+            try self.makeDurable(s, io, newest);
+            return newest;
+        }
+
+        pub fn keepSynced(self: *Self, io: Io) SyncError!void {
+            if (self.config.access == .read) return error.ReadOnly;
+            const after = switch (self.config.sync) {
+                .every => |every| every.after orelse return,
+                .always, .on_segment, .never => return,
+            };
+            while (true) {
+                const due: Io.Timeout = due: {
+                    var guard = try self.state.acquire(io);
+                    defer guard.deinit(io);
+                    while (true) {
+                        const s = guard.value();
+                        if (s.log.syncDue(after)) |due| {
+                            const now: values.Moment = .fromTimestamp(Io.Clock.awake.now(io), .exact);
+                            if (values.below(now, due)) break :due .{ .deadline = due.toIoTimestamp() };
+                            try self.makeDurable(s, io, s.seq);
+                        }
+                        // Nothing waits: until something is appended.
+                        guard.wait(&self.changed, io, .none) catch |err| switch (err) {
+                            error.Canceled => return error.Canceled,
+                            error.Timeout => aegis.assert.never("a wait with no timeout does not time out"),
+                            error.WaiterLimit => unreachable, // unreachable: `changed` has no limit
+                        };
+                    }
+                };
+                // Without the lock: appends go on, and may sync meanwhile.
+                try due.sleep(io);
+            }
         }
 
         pub fn dropSegmentsBefore(self: *Self, io: Io, seq: Seq) DropError!u64 {

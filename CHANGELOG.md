@@ -10,12 +10,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A segment the log may begin at is format 3: the oldest one a `compact`, a `retain` or a `dropSegmentsBefore` keeps says in its header that what was before it was dropped on purpose. chronicle 0.13 and older refuse such a journal with `UnsupportedFormat`. A journal nothing was ever dropped from is written as before, and they read it.
 - An existing journal whose start was dropped by chronicle 0.13 or older says nothing of it, and is refused with `HistoryMissing`, as one that lost its first files is. Open it once for writing with `.on_missing = .accept`: it then says where it begins, and every later open takes it. A journal that starts at record 1 opens as it did.
+- `Sync` is a tagged union, for the limits of its new member `every`: `.always`, `.on_segment` and `.never` are written as before, and an exhaustive `switch` needs the member. (`Options.sync`, `Journal(Event).Options`.)
+- `Journal(Event).Status` has the field `durable`.
 - `HistoryMissing` joins the errors of an open, and so every set that holds them: `Journal(Event).RefreshError`, `Journal(Event).OpenError`, `Journal(Event).LoadSnapshotError`, `Journal(Event).ReconcileError`, `Journal(Event).StreamReadError`, `Journal(Event).TruncateStreamError`, `Journal(Event).SeekError`, `Journal(Event).CompactError`, `Journal(Event).DropError`, `Journal(Event).TruncateError` and `Journal(Event).BackupError`.
 
 ### Added
 
 - `Journal(Event).retain(io, retention)` drops the oldest whole segments while the log is past a limit of `Retention`: `before` a moment, `max_bytes`, `max_records`. `keep_after` holds what a reader or a snapshot still needs. It returns how many went.
 - Appends that wait for one another share one sync: those that come while a sync is made are written together after it and made durable by the next, whichever tasks they are of. Each `append` and `appendAll` still returns only once its own records are durable, is judged as if those before it were written, and is refused alone. On disk they read as the records of a `.group` do, and every version that reads those reads them.
+- `Options.sync = .{ .every = .{ .records, .bytes, .after } }` (`Every`, `Duration`): a sync as soon as so many records or bytes wait for one, or the oldest has waited so long. `Appended.durable` says whether a record was durable as its append returned, `Status.durable` which is the newest that is, `Journal(Event).sync(io)` makes all of them, and `Journal(Event).keepSynced(io)` holds the journal to `after` between appends in a task of the caller's (`Journal(Event).SyncError`).
 - `Journal(Event).replayBack(io, before)` walks the log from a record, or from the newest, back to the oldest, and `Journal(Event).readStreamBack(io, stream, before)` one stream. They prove what `replay` and `readStream` prove and report damage as they do, and read only as far back as they are asked for.
 - `Options.on_missing` (`OnMissing`): whether a log that starts after record 1 and does not say why is refused, the default, or taken as it is.
 

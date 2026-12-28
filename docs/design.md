@@ -23,9 +23,12 @@ number could stand where an offset was wanted and compile. They are
   and every size in `Options`.
 - `Records` (`aegis.units.Count`): how many records, whether a segment's limit,
   a tail's, a `verify`'s result or the entries an index holds.
+- `Duration` (`aegis.units.Duration(.millisecond, u32)`): how long a record may
+  wait for its sync. The monotonic readings it is measured between are a
+  `Moment`, inside the package alone.
 - `Time` (`aegis.units.Instant(.real, .millisecond, i64)`): when the caller
   said a record happened, milliseconds since the Unix epoch. chronicle stores
-  what it is handed and never reads a clock; the index's bisection treats the
+  what it is handed and never reads that clock; the index's bisection treats the
   times as ordered only when they are. A record's `at`, an `Entry`'s, a
   segment's lowest and highest and `seqAtOrAfter`'s argument are all `Time`.
 
@@ -347,7 +350,7 @@ the log then never had, and every segment gone, which is a new journal.
 
 **Retention** is one call, `retain`, that takes the limits and drops the whole oldest
 segments that pass any of them: older than a moment, more bytes than so many, more records
-than so many. The caller says when, and what the time is; chronicle reads no clock and
+than so many. The caller says when, and what the time is; chronicle does not ask, and
 starts no task for it. It never drops the newest segment, so the numbers go on, nor one
 holding a record after `keep_after`, which is where a reader's cursor or a snapshot goes. It
 is `dropSegmentsBefore` with the number worked out under the same lock, so it
@@ -664,7 +667,8 @@ and no call to the system, and there is no task, no delay and no option for it.
 `Sync.every` is the same mechanism with fewer syncs: a group is written and published, and
 synced only if it brings what is not durable to a limit in `records` or `bytes`, or finds
 the oldest of it older than `after`. Between two syncs it is `.on_segment`. An append says
-in `Appended.durable` whether its record was durable as it returned, `Status.durable` is the
+in `Appended.durable` whether its record was durable as it returned (a `.deferred` one
+counts like any other, or the bound would not hold), `Status.durable` is the
 newest record that is, and `sync` makes all of them. `records = 100` therefore means that a
 power cut takes at most 99 records whose appends returned, and never one that was told
 otherwise.

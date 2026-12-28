@@ -131,14 +131,31 @@ appends only while the newest record is still the one the caller expected, and o
 returns `error.WrongExpectedSeq`; `.diagnostics` then says what the newest is. With
 `.durability = .deferred`, either publishes at once and syncs nothing: the records are
 durable with the next append that is, a rotation, a snapshot or `finish`. The
-`.on_segment` policy syncs at sealing and at `finish`; `.never` leaves record writeback to the
-operating system. Structural replacement flushes still apply under both policies. After a
+`.on_segment` policy syncs at sealing and at `finish`, and `.every` also as soon as so many
+records or bytes wait, or the oldest has waited so long; `.never` leaves record writeback to the
+operating system. Structural replacement flushes still apply under all of them. After a
 power cut a `.never` journal may not open; `.on_segment` is the cheap policy whose journal
 always does. A `.never` journal opened later under another policy has what was never synced
 made durable by its first commit. That is read from the records, so it does not hold for
 those written by 0.11, nor for a journal copied by another program without a sync:
 `backup` makes a copy that is durable. After a sync of the directory fails, the journal
 cannot prove that a segment's name reached the disk, even when a later sync succeeds.
+
+Under `.every`, `Appended.durable` says whether a record was durable as its append returned,
+`status().durable` is the newest that is, and `sync` makes all of them. With
+`.records = 100` a power cut takes at most the last 99. Time passes with no append to look at
+it, so `keepSynced` is for a task of the program's own:
+
+<!-- BEGIN GENERATED zig build docs -- every -->
+```zig
+// A sync for a hundred records, or once the oldest has waited 50 ms.
+const ledger = try Ledger.open(gpa, io, path, .{
+    .sync = .{ .every = .{ .records = .fromRaw(100), .after = .fromRaw(50) } },
+});
+defer ledger.deinit(io);
+var syncing = try io.concurrent(Ledger.keepSynced, .{ ledger, io });
+```
+<!-- END GENERATED -->
 
 Durable writes are [airlock](https://github.com/pedronaugusto/airlock)'s: `fcntl(F_FULLFSYNC)`
 on macOS, `fsync` on Linux and `NtFlushBuffersFile` on Windows, with the data-only sync
@@ -267,7 +284,7 @@ const dropped = try ledger.retain(io, .{
 <!-- END GENERATED -->
 
 `dropSegmentsBefore` drops the segments through a sequence number, and `compact` cuts inside
-one. All three are explicit calls: the journal reads no clock and drops nothing by itself.
+one. All three are explicit calls: the journal drops nothing by itself.
 Before anything goes, the oldest segment kept is made to say that the log begins there
 (format 3 in its header, which chronicle 0.13 and older refuse by name). So a log that was
 cut on purpose opens, and `oldestSeq` says where it begins, while one whose first files are

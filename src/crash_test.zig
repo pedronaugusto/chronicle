@@ -53,6 +53,9 @@ const Kind = enum {
     deferred_atomic,
     /// One record at a time, made durable by the rotations alone.
     on_segment,
+    /// One record at a time, a sync as soon as three wait for one, and one
+    /// asked for at the end.
+    every,
     /// Every record, then a compaction keeping those after the fourth.
     compact,
     /// Every record, then a compaction keeping none.
@@ -124,7 +127,7 @@ const Kind = enum {
             .policies, .policies_unindexed, .cut_back => 2,
             // The append after the batch goes into the same segment, so its
             // sync is what makes the batch durable, and not a rotation's.
-            .together, .deferred_group, .deferred_atomic => 5,
+            .together, .every, .deferred_group, .deferred_atomic => 5,
             else => 3,
         };
     }
@@ -329,6 +332,7 @@ pub const Operation = struct {
         if (s.kind.endsUnderNever()) return s.runUnderNever(io);
         var opened = options();
         if (s.kind == .on_segment) opened.sync = .on_segment;
+        if (s.kind == .every) opened.sync = .{ .every = .{ .records = .fromRaw(3) } };
         opened.max_segment_records = Records.fromRaw(s.kind.segment());
         const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
         defer journal.deinit(io);
@@ -380,12 +384,19 @@ pub const Operation = struct {
                 if (next % 3 == 1) s.acknowledged = next - 1;
                 continue;
             }
+            if (s.kind == .every) {
+                const told = try journal.append(io, .fromRaw(@intCast(next)), long(next), .{});
+                // Told so, or no more than two waiting beside it.
+                s.acknowledged = @max(s.acknowledged, if (told.durable) next else next -| 2);
+                continue;
+            }
             _ = try journal.append(io, .fromRaw(@intCast(next)), event(next), .{});
             s.acknowledged = next;
         }
         switch (s.kind) {
             .appends, .group, .atomic, .together, .deferred, .deferred_group, .deferred_atomic, .on_segment => {},
             .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back, .same_length, .drop_never, .empty_never => unreachable, // unreachable: returned above
+            .every => s.acknowledged = (try journal.sync(io)).raw(),
             .drop => _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(6)),
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
@@ -890,6 +901,10 @@ test "every crash: an atomic batch published before it is durable, then appends"
 
 test "every crash: records a rotation alone makes durable" {
     try everyCrash(.on_segment);
+}
+
+test "every crash: a sync for every three records, and never more than two lost" {
+    try everyCrash(.every);
 }
 
 test "every crash: a compaction that keeps nothing" {

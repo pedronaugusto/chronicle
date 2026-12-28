@@ -217,9 +217,13 @@ pub const OnMissing = enum {
 ///
 /// What "durable" costs is a platform's answer and not this package's:
 /// `flush` names the call, and README.md gives the rules per platform.
-pub const Sync = enum {
+pub const Sync = union(enum) {
     /// Flush once per `commit`.
     always,
+    /// Flush when a segment is sealed, when the log is closed, and in between
+    /// as soon as what is not durable has reached a limit: `.on_segment` with
+    /// a bound on what a power cut takes.
+    every: Every,
     /// Flush when a segment is sealed and when the log is closed. Between
     /// those, an appended record has reached the operating system only.
     on_segment,
@@ -240,6 +244,21 @@ pub const Sync = enum {
     /// written by 0.11 say nothing, and are taken for durable, the name of a
     /// segment they begin with them.
     never,
+};
+
+/// How much may wait for a sync under `Sync.every`: the append that brings it
+/// to any of the limits given makes all of it durable, its own records too.
+/// With none given it is `Sync.on_segment`.
+pub const Every = struct {
+    /// How many records. `100` lets a power cut take at most the last 99 whose
+    /// appends have returned; `1` and `0` are `Sync.always`.
+    records: ?Records = null,
+    /// How many bytes of the log.
+    bytes: ?Bytes = null,
+    /// How long the oldest of them may wait, by the monotonic clock. An append
+    /// looks at it, and between appends `Journal.keepSynced`; without that a
+    /// journal nothing is appended to leaves its last records waiting.
+    after: ?values.Duration = null,
 };
 
 /// What a durable write reached: airlock's `Reached`, weakest first. `.full`
@@ -302,6 +321,8 @@ fn syncWritten(log: *Self, io: Io, which: Which, level: airlock.Level) (airlock.
     log.flushed = try syncFile(io, log.options.blocking, log.active.?.file.borrow().*, level);
     log.head_unsynced = false;
     log.durable = newest.last_seq;
+    log.synced_bytes = newest.bytes;
+    log.waiting_since = null;
     log.vouched = true;
 }
 
@@ -588,6 +609,12 @@ flushed: ?Flush,
 /// The newest record known to be durable, every one before it with it:
 /// records past it are in the files and may be only there (`syncThrough`).
 durable: Seq,
+/// How long the newest segment was when a sync last covered it. What it has
+/// grown by since is what waits for one, under `Every.bytes`.
+synced_bytes: Bytes,
+/// When the oldest record that waits for a sync was written, under
+/// `Every.after`; null when none waits, and for one an open found.
+waiting_since: ?values.Moment,
 /// Whether the newest segment's name may be only in memory: made under
 /// `Options.sync = .never`, or found by an open, which cannot tell.
 name_unsynced: bool,
@@ -757,6 +784,8 @@ pub fn open(log: *Self, gpa: Allocator, io: Io, path: []const u8, options: Optio
         .clones = 0,
         .flushed = null,
         .durable = values.beginning,
+        .synced_bytes = values.no_bytes,
+        .waiting_since = null,
         .name_unsynced = true,
         .head_unsynced = true,
         .vouched = false,
@@ -919,6 +948,8 @@ fn load(log: *Self, io: Io) OpenError!void {
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
     log.durable = values.beginning;
+    log.synced_bytes = values.no_bytes;
+    log.waiting_since = null;
     log.name_unsynced = true;
     log.head_unsynced = true;
     log.vouched = false;
@@ -944,6 +975,7 @@ fn load(log: *Self, io: Io) OpenError!void {
         log.head_unsynced = false;
         log.vouched = true;
         log.closed = log.segments.items[log.segments.items.len - 1].bytes;
+        log.synced_bytes = log.closed.?;
         return;
     };
     // Under `Options.sync = .never` nothing asks, until a cursor or a snapshot
@@ -954,6 +986,7 @@ fn load(log: *Self, io: Io) OpenError!void {
         log.name_unsynced = false;
     };
     log.vouched = !log.unsyncedBefore();
+    if (log.isDurable(log.lastSeq())) log.synced_bytes = log.segments.items[log.segments.items.len - 1].bytes;
 }
 
 /// The newest record the files say was durable: the one before the newest
@@ -3438,22 +3471,58 @@ pub fn admit(log: *Self, io: Io, line_bytes: usize, unsynced: bool, sync_first: 
     return .{ .rotation = .may_rotate, .unsynced = false };
 }
 
-/// Put everything `stageLine` has written into the file, and — under
-/// `Options.sync = .always` — on the disk.
+/// Put everything `stageLine` has written into the file, and on the disk where
+/// `Options.sync` is `.always`, or `.every` and what waits has reached a limit.
 ///
 /// One `fsync` however many records were staged, which is what makes a batch
 /// cost one where a record at a time costs one each.
 pub fn commit(log: *Self, io: Io) Self.AppendError!void {
     try log.commitDeferred();
-    if (log.options.sync == .always) {
+    if (log.syncsNow(io)) {
         try log.syncActive(io);
         log.record_syncs += 1;
     }
 }
 
+/// Whether the commit being made is one that syncs. Its records are in the
+/// file.
+fn syncsNow(log: *Self, io: Io) bool {
+    const every = switch (log.options.sync) {
+        .always => return true,
+        .on_segment, .never => return false,
+        .every => |every| every,
+    };
+    const newest = log.lastSeq();
+    if (log.isDurable(newest)) return false;
+    if (every.records) |most| {
+        const waiting = values.span(values.following(log.durable), newest) orelse return true;
+        if (!values.below(waiting, most)) return true;
+    }
+    if (every.bytes) |most| {
+        const bytes = log.segments.items[log.segments.items.len - 1].bytes;
+        const waiting = bytes.sub(log.synced_bytes) catch bytes;
+        if (!values.below(waiting, most)) return true;
+    }
+    if (every.after) |most| {
+        const now: values.Moment = .fromTimestamp(Io.Clock.awake.now(io), .exact);
+        const since = log.waiting_since orelse now;
+        log.waiting_since = since;
+        if (!values.below(now, since.saturatingAdd(most.convert(.nanosecond, i96, .exact)))) return true;
+    }
+    return false;
+}
+
+/// When what waits for a sync has waited `after`; null when nothing does. What
+/// an open found, of which nothing says since when, is due already.
+pub fn syncDue(log: *const Self, after: values.Duration) ?values.Moment {
+    if (log.isDurable(log.lastSeq())) return null;
+    const since = log.waiting_since orelse return .epoch;
+    return since.saturatingAdd(after.convert(.nanosecond, i96, .exact));
+}
+
 /// Put everything `stageLine` has written into the file and no further: the
 /// bytes reach the operating system, and whatever makes the file durable
-/// next — a `commit` under `Options.sync = .always`, a rotation, a close —
+/// next — a `commit` that syncs, a rotation, a close —
 /// makes them durable with it, the file being written in order.
 pub fn commitDeferred(log: *Self) Self.AppendError!void {
     if (log.active == null) return error.ReadOnly;
@@ -3650,6 +3719,7 @@ fn rotate(log: *Self, io: Io) StageError!void {
     fresh.header_bytes = started.header_bytes;
     fresh.bytes = started.header_bytes;
     log.segments.appendAssumeCapacity(fresh);
+    log.synced_bytes = fresh.bytes;
     log.closed = null;
     log.rearranging = false;
 }

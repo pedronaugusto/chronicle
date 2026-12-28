@@ -70,8 +70,8 @@ pub const Bytes = implementation.Bytes;
 pub const Records = implementation.Records;
 
 /// When the caller said a record happened: milliseconds since the Unix epoch,
-/// on the wall clock (`std.Io.Clock.real`). chronicle never reads a clock; it
-/// stores the time it is handed and searches by it (`seqAtOrAfter`). An aegis
+/// on the wall clock (`std.Io.Clock.real`). chronicle never reads that clock;
+/// it stores the time it is handed and searches by it (`seqAtOrAfter`). An aegis
 /// instant, so a count of seconds or a reading of another clock cannot be
 /// passed for one; `Time.fromRaw(ms)` makes one, and
 /// `Time.fromTimestamp(std.Io.Clock.real.now(io), .down)` reads one off `std.Io`.
@@ -110,6 +110,13 @@ pub const Access = Log.Access;
 /// How often `append` makes the bytes it wrote durable. README.md states the
 /// promise each level carries, per platform.
 pub const Sync = Log.Sync;
+
+/// The limits of `Sync.every`: how many records, how many bytes and how long
+/// may wait for a sync.
+pub const Every = Log.Every;
+
+/// How long a record may wait for its sync: milliseconds, `Duration.fromRaw(ms)`.
+pub const Duration = implementation.Duration;
 
 /// What a durable write reached: airlock's `Reached`, weakest first.
 pub const Flush = Log.Flush;
@@ -544,6 +551,11 @@ pub fn Journal(comptime Event: type) type {
         /// run into the timeout.
         pub const WaitError = State.WaitError;
 
+        /// Errors from `sync` and `keepSynced`. `Poisoned`: a write or a sync
+        /// failed before, and what the disk has is not known until
+        /// `reconcile`.
+        pub const SyncError = State.SyncError;
+
         /// Errors from `seqAtOrAfter`, which may have to rebuild an index
         /// before it can answer and so can fail at everything `refresh` can.
         pub const SeekError = State.SeekError;
@@ -751,6 +763,33 @@ pub fn Journal(comptime Event: type) type {
             return State.finish(self.inner(), io);
         }
 
+        /// Make every record appended so far durable, whatever `Options.sync`
+        /// asks of appends, and return the newest: from then on no power cut
+        /// takes it or one before it. Nothing is synced when they all are.
+        ///
+        /// A sync that fails latches the journal as an append's does, and
+        /// until `reconcile` this is `error.Poisoned` where a record is not
+        /// known to be durable. `error.ReadOnly` for a `.read` journal.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn sync(self: *Self, io: Io) SyncError!Seq {
+            return State.sync(self.inner(), io);
+        }
+
+        /// Hold the journal to `Every.after` between appends: wait until a
+        /// record has waited that long, sync, and again, until canceled. For a
+        /// task of the caller's own, since chronicle starts none:
+        ///
+        ///     var syncing = try io.concurrent(Ledger.keepSynced, .{ ledger, io });
+        ///
+        /// Appends go on while it waits. It returns at once where
+        /// `Options.sync` gives no `after`. A sync that fails ends it with the
+        /// error and latches the journal as an append's does; after
+        /// `reconcile`, call it again. Cancel it before `deinit`.
+        pub fn keepSynced(self: *Self, io: Io) SyncError!void {
+            return State.keepSynced(self.inner(), io);
+        }
+
         /// Release the lock and every allocation. It writes what `finish`
         /// would, as best it can, and reports nothing; call `finish` first
         /// where the shutdown write must be known to have happened. Call
@@ -818,7 +857,12 @@ pub fn Journal(comptime Event: type) type {
         /// not leave whole on: each says that it was written over records not
         /// yet durable (`"u"`, before `"c"`), so an open tells them from
         /// damage, and what a power cut takes is a suffix, never a gap. Under
-        /// `.on_segment` and `.never` it is `.now`.
+        /// `.every`, `.on_segment` and `.never` it is `.now`.
+        ///
+        /// **`Appended.durable`** says whether the record was durable as the
+        /// append returned, which under `Sync.every` one append in so many
+        /// finds. `Status.durable` is the newest record that is, and `sync`
+        /// makes all of them.
         ///
         /// **Appends that wait for one another share a sync.** Those that come
         /// while one is being made are written together after it, by the task
@@ -1646,7 +1690,7 @@ pub fn Journal(comptime Event: type) type {
         /// `Options.max_segment_bytes` and `max_segment_records` say how finely
         /// it cuts. The newest segment always stays.
         ///
-        /// chronicle reads no clock and runs nothing by itself: `before` is a
+        /// chronicle does not ask what the time is and runs nothing by itself: `before` is a
         /// moment on the clock the records were stamped by, and the program
         /// calls this when it likes. A segment's newest time comes from its
         /// index, and one whose index is gone has it built again.

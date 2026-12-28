@@ -56,6 +56,22 @@ fn trim(ledger: *Ledger, io: std.Io, a_month_ago: chronicle.Time) !u64 {
     return dropped;
 }
 
+/// A journal whose appends do not each wait for the disk.
+fn hurry(gpa: std.mem.Allocator, io: std.Io, path: []const u8, now: chronicle.Time) !void {
+    // --- README:every ---
+    // A sync for a hundred records, or once the oldest has waited 50 ms.
+    const ledger = try Ledger.open(gpa, io, path, .{
+        .sync = .{ .every = .{ .records = .fromRaw(100), .after = .fromRaw(50) } },
+    });
+    defer ledger.deinit(io);
+    var syncing = try io.concurrent(Ledger.keepSynced, .{ ledger, io });
+    // --- README:every ---
+    defer syncing.cancel(io) catch |err| if (err != error.Canceled) std.log.err("the journal is not synced: {t}", .{err});
+
+    const deposited = try ledger.append(io, now, .{ .deposited = .{ .id = 1, .cents = 100 } }, .{});
+    if (try ledger.sync(io) != deposited.seq) return error.UnexpectedSequence;
+}
+
 /// What a program shows of its journal first: the newest records.
 fn newest(ledger: *Ledger, io: std.Io, output: *std.Io.Writer) !void {
     // --- README:back ---
@@ -144,6 +160,7 @@ pub fn main() !void {
     if (restored.totals.cents != balances.totals.cents) return error.FoldMismatch;
     if (last != chronicle.Seq.fromRaw(3)) return error.UnexpectedSequence;
     try newest(reopened, io, output);
+    try hurry(gpa, io, "chronicle-example/hurried", .fromRaw(0));
     // One segment, which is the newest, so nothing goes.
     if (try trim(reopened, io, .fromRaw(0)) != 0) return error.UnexpectedDrop;
     try output.flush();
