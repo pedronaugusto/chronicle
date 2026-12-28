@@ -2970,7 +2970,10 @@ fn endOf(log: *Self, io: Io, segment: Segment, at: usize, seq: Seq, linked: bool
             end = scan.position;
             continue;
         }
-        return .{ .end = end orelse scan.line_start, .link = (fieldsOf(line) orelse return error.CorruptRecord).backLink() };
+        // Of the record right after it alone: where that one is damaged, what
+        // a later one links to is no word on this.
+        const follows = record.seq == values.following(seq);
+        return .{ .end = end orelse scan.line_start, .link = if (follows) (fieldsOf(line) orelse return error.CorruptRecord).backLink() else null };
     }
     return .{ .end = end orelse segment.bytes, .link = null };
 }

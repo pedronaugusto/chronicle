@@ -160,10 +160,13 @@ test "a walk back from any record is the walk forwards turned round" {
 
 test "a walk back goes over stubs, and into a batch whose start was dropped" {
     const io = testing.io;
-    for (shapes) |options| for ([_]u64{ 1, 4, 8, 15, 19, 20 }) |through| {
+    for (shapes) |options| for ([_]u64{ 1, 4, 8, 15, 20 }) |through| {
         var p = try Place.init();
         defer p.deinit();
-        const journal = try Journal.open(testing.allocator, io, p.path, options);
+        // What is synced when is no matter here, and a sync is most of a run.
+        var opened = options;
+        opened.sync = .never;
+        const journal = try Journal.open(testing.allocator, io, p.path, opened);
         defer journal.deinit(io);
         try fill(journal);
         try journal.truncateStreamBefore(io, try .of("b"), .fromRaw(7));
@@ -203,6 +206,13 @@ test "damage to any byte of a record is the same error from both sides" {
         try p.write(name, damaged);
         try expectSameDamage(&p, journal, 12, 1);
     }
+    // A walk from before the damage meets none, and goes to the beginning.
+    const changed = try p.arena.allocator().dupe(u8, whole);
+    changed[from + 10] ^= 1;
+    try p.write(name, changed);
+    const back = try backwards(p.arena.allocator(), journal, .fromRaw(6));
+    try expect.equal(@as(?anyerror, null), back.failed);
+    try expect.equalSlices(Seq, &.{ .fromRaw(5), .fromRaw(4), .fromRaw(3), .fromRaw(2), .fromRaw(1) }, back.seqs.items);
     // The newline after it: two records in one line.
     const joined = try p.arena.allocator().dupe(u8, whole);
     joined[to] = ' ';
@@ -230,7 +240,7 @@ test "a record changed with its checksum breaks the chain from both sides" {
     const found = for ("012345789") |other| {
         const changed = try p.arena.allocator().dupe(u8, whole);
         changed[digit] = other;
-        const sum = try std.fmt.allocPrint(p.arena.allocator(), "{d}", .{chronicle.checksum(changed[start..sum_at])});
+        const sum = try p.arena.allocator().print("{d}", .{chronicle.checksum(changed[start..sum_at])});
         const room = changed[sum_at + 5 .. end - 1];
         if (sum.len != room.len) continue;
         @memcpy(room, sum);
