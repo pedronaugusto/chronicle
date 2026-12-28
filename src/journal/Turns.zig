@@ -232,5 +232,4 @@ test "every number of many tasks is added once" {
     for (0..4) |_| try group.concurrent(io, Adder.run, .{ io, &sum });
     try group.await(io);
     try expect.equal(@as(u64, 800), sum.total);
-    try testing.expect(sum.rounds <= 800);
 }

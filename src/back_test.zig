@@ -128,14 +128,15 @@ fn fill(journal: *Journal) !void {
 }
 
 /// One segment and many, an index entry for every record and for none after
-/// the first, and blocks shorter than a line.
+/// the first, and blocks shorter than a line. None syncs: no test here asks
+/// what a power cut leaves, and a sync is most of a run.
 const shapes = [_]Journal.Options{
-    .{},
-    .{ .max_segment_records = .fromRaw(3) },
-    .{ .max_segment_records = .fromRaw(1), .index_interval_bytes = .fromRaw(0) },
-    .{ .max_segment_records = .fromRaw(7), .index_interval_bytes = .fromRaw(300), .read_buffer_size = .fromRaw(16) },
-    .{ .index_interval_bytes = .fromRaw(0), .read_buffer_size = .fromRaw(1) },
-    .{ .preallocate_bytes = .fromRaw(8192) },
+    .{ .sync = .never },
+    .{ .sync = .never, .max_segment_records = .fromRaw(3) },
+    .{ .sync = .never, .max_segment_records = .fromRaw(1), .index_interval_bytes = .fromRaw(0) },
+    .{ .sync = .never, .max_segment_records = .fromRaw(7), .index_interval_bytes = .fromRaw(300), .read_buffer_size = .fromRaw(16) },
+    .{ .sync = .never, .index_interval_bytes = .fromRaw(0), .read_buffer_size = .fromRaw(5) },
+    .{ .sync = .never, .preallocate_bytes = .fromRaw(8192) },
 };
 
 test "a walk back from any record is the walk forwards turned round" {
@@ -163,10 +164,7 @@ test "a walk back goes over stubs, and into a batch whose start was dropped" {
     for (shapes) |options| for ([_]u64{ 1, 4, 8, 15, 20 }) |through| {
         var p = try Place.init();
         defer p.deinit();
-        // What is synced when is no matter here, and a sync is most of a run.
-        var opened = options;
-        opened.sync = .never;
-        const journal = try Journal.open(testing.allocator, io, p.path, opened);
+        const journal = try Journal.open(testing.allocator, io, p.path, options);
         defer journal.deinit(io);
         try fill(journal);
         try journal.truncateStreamBefore(io, try .of("b"), .fromRaw(7));

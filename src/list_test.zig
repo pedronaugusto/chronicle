@@ -59,7 +59,7 @@ fn fill(io: Io, journal: *Journal) !void {
     }
 }
 
-const options: Journal.Options = .{ .max_segment_records = .fromRaw(2) };
+const options: Journal.Options = .{ .sync = .never, .max_segment_records = .fromRaw(2) };
 
 test "the streams listed are those the records are in, in the order of their ids, from any journal of the log" {
     const io = testing.io;

@@ -417,7 +417,8 @@ fn canceledAnywhere(io: Io) !void {
     const h = try seam.Seam.create(testing.allocator, io, .{ .trace = .off });
     defer h.destroy();
     const hooked = h.io();
-    const journal = try Journal.open(testing.allocator, hooked, "log", .{});
+    // Under a policy that syncs, each run would be longer and meet no more.
+    const journal = try Journal.open(testing.allocator, hooked, "log", .{ .sync = .never });
     defer journal.deinit(hooked);
     var asks = [_]Ask{
         .{ .entries = &.{noted(1)} },

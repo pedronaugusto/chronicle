@@ -97,8 +97,10 @@ const Place = struct {
     }
 };
 
+/// Under `.never`: a sync is most of a run, and what is synced when is asked
+/// where a test sets the policy itself, and by the crashes.
 fn options() Journal.Options {
-    return .{ .max_segment_records = .fromRaw(3) };
+    return .{ .sync = .never, .max_segment_records = .fromRaw(3) };
 }
 
 /// Records `first` to `last`, each stamped ten times its number.
@@ -411,7 +413,14 @@ test "nothing is unlinked until the mark is synced, under .never too" {
     for ([_]chronicle.Sync{ .always, .never }) |sync| {
         var place = try Place.init();
         defer place.deinit();
-        try place.fill(10);
+        {
+            // Every record durable, so that the mark's sync is the one there is.
+            var filled = options();
+            filled.sync = .always;
+            const journal = try Journal.open(testing.allocator, io, place.path, filled);
+            defer journal.deinit(io);
+            try append(io, journal, 1, 10);
+        }
         const hooked = try seam.Seam.create(testing.allocator, io, .{});
         defer hooked.destroy();
         var opened = options();
@@ -539,14 +548,7 @@ test "retain out of memory drops nothing, and asked again it finishes" {
     while (true) : (fail_at += 1) {
         var place = try Place.init();
         defer place.deinit();
-        {
-            // Synced or not is no matter here, and a sync is most of a run.
-            var filled = options();
-            filled.sync = .never;
-            const journal = try Journal.open(testing.allocator, io, place.path, filled);
-            defer journal.deinit(io);
-            try append(io, journal, 1, 10);
-        }
+        try place.fill(10);
         var failing: testing.FailingAllocator = .init(testing.allocator, .{});
         const journal = try Journal.open(failing.allocator(), io, place.path, options());
         defer journal.deinit(io);
