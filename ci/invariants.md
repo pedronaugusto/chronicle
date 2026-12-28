@@ -32,6 +32,20 @@
 - A record without `"u":1` says that every record before its commit, and the name of its
   segment, was durable as it was written. An open cuts the newest segment at most once, never before a place such
   a record proves, and never removes a segment because a root does not link.
+- An append returns only once its own records are as durable as it asked, whichever
+  task wrote them. Appends that share a write and a sync are each judged against the
+  records staged before them; one refused leaves the others, and a write or a sync that
+  fails is the error of every one it covered and publishes none of them.
+- Under `Sync.every`, neither `Appended.durable` nor `Status.durable` says of a record
+  that it is durable before a sync has covered it and the name of its segment.
+- A log that begins after record 1 because records were dropped or compacted away says
+  so in a segment's header, durably before the first of them is removed. A segment
+  written by a rotation names the oldest record there was then (`oldest`). A log whose
+  headers name a record before its first segment, with none saying it was let go, is
+  `HistoryMissing` unless the caller accepts it; one that says neither is opened, and
+  `Status.history` is `unknown`.
+- A list of the streams is of one moment: read without the lock, it is begun again if
+  `State.moves` has changed since.
 - Sequence numbers (`Seq`), byte counts (`Bytes`) and record counts (`Records`) are
   distinct aegis types; arithmetic on them is checked in every build, and a number
   from outside the process is range-checked where it enters (a segment name from 1

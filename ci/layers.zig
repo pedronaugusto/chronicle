@@ -4,6 +4,7 @@ const gantry = @import("gantry");
 pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "primitives", .patterns = &.{
         "src/journal/Encoding.zig",
+        "src/journal/Turns.zig",
         "src/journal/copy.zig",
         "src/journal/jsonl.zig",
         "src/journal/values.zig",
@@ -66,6 +67,7 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
 
 pub const required = [_][]const u8{
     "src/journal/Encoding.zig",
+    "src/journal/Turns.zig",
     "src/journal/copy.zig",
     "src/journal/jsonl.zig",
     "src/journal/values.zig",

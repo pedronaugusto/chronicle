@@ -19,6 +19,26 @@
       "imports": [
         "chronicle"
       ]
+    },
+    "zig build docs -- every": {
+      "source": "examples/usage.zig",
+      "region": "every",
+      "imports": []
+    },
+    "zig build docs -- streams": {
+      "source": "examples/usage.zig",
+      "region": "streams",
+      "imports": []
+    },
+    "zig build docs -- back": {
+      "source": "examples/usage.zig",
+      "region": "back",
+      "imports": []
+    },
+    "zig build docs -- retention": {
+      "source": "examples/usage.zig",
+      "region": "retention",
+      "imports": []
     }
   }
 }
