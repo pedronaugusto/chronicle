@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- A segment the log may begin at is format 3: the oldest one a `compact`, a `retain` or a `dropSegmentsBefore` keeps says in its header that what was before it was dropped on purpose. chronicle 0.13 and older refuse such a journal with `UnsupportedFormat`. A journal nothing was ever dropped from is written as before, and they read it.
+- An existing journal whose start was dropped by chronicle 0.13 or older says nothing of it, and is refused with `HistoryMissing`, as one that lost its first files is. Open it once for writing with `.on_missing = .accept`: it then says where it begins, and every later open takes it. A journal that starts at record 1 opens as it did.
+- `HistoryMissing` joins the errors of an open, and so every set that holds them: `Journal(Event).RefreshError`, `Journal(Event).OpenError`, `Journal(Event).LoadSnapshotError`, `Journal(Event).ReconcileError`, `Journal(Event).StreamReadError`, `Journal(Event).TruncateStreamError`, `Journal(Event).SeekError`, `Journal(Event).CompactError`, `Journal(Event).DropError`, `Journal(Event).TruncateError` and `Journal(Event).BackupError`.
+
+### Added
+
+- `Journal(Event).retain(io, retention)` drops the oldest whole segments while the log is past a limit of `Retention`: `before` a moment, `max_bytes`, `max_records`. `keep_after` holds what a reader or a snapshot still needs. It returns how many went.
+- `Options.on_missing` (`OnMissing`): whether a log that starts after record 1 and does not say why is refused, the default, or taken as it is.
+
 ## [0.13.1] - 2026-12-27
 
 ### Changed

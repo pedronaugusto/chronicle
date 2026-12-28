@@ -42,6 +42,20 @@ const Balances = struct {
     }
 };
 
+/// What a program that keeps its journal short calls now and then.
+fn trim(ledger: *Ledger, io: std.Io, a_month_ago: chronicle.Time) !u64 {
+    // --- README:retention ---
+    // A month or a gigabyte, whichever is less, and in either case whatever a
+    // named reader has yet to read.
+    const dropped = try ledger.retain(io, .{
+        .before = a_month_ago,
+        .max_bytes = .fromRaw(1 << 30),
+        .keep_after = try ledger.minCursor(io),
+    });
+    // --- README:retention ---
+    return dropped;
+}
+
 pub fn main() !void {
     var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = safe_allocator.deinit();
@@ -116,5 +130,7 @@ pub fn main() !void {
     if (readers.items().len != 0) return error.UnexpectedReader;
     if (restored.totals.cents != balances.totals.cents) return error.FoldMismatch;
     if (last != chronicle.Seq.fromRaw(3)) return error.UnexpectedSequence;
+    // One segment, which is the newest, so nothing goes.
+    if (try trim(reopened, io, .fromRaw(0)) != 0) return error.UnexpectedDrop;
     try output.flush();
 }

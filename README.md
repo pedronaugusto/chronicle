@@ -187,8 +187,8 @@ each record with a stub: its place in the sequence and in its stream, a checksum
 own (`sc`), and the original record's `c` unchanged, so the chain and every record after it
 still verify. Until that compaction a global `replay` still shows the records; afterwards
 it steps over the stubs. What stays of a removed record is its checksum, in the stub or, once
-`compact` drops the record itself, in the link of what comes after it. A segment with stubs is format 2, which chronicle 0.10 and older
-refuse by its header.
+`compact` drops the record itself, in the link of what comes after it. A segment with stubs
+is format 2, which chronicle 0.10 and older refuse by its header.
 
 An event declares its field indexes as `pub const chronicle = .{ .indexes = &.{
 chronicle.index("account", 1, .exact, accountOf) } }`: each a name, a version, a kind
@@ -232,8 +232,29 @@ hands one out at any time: restore the bytes, then subscribe after that sequence
 refuses a journal whose snapshot cannot be read, and leaves every record as it was, since
 after a compaction the snapshot is the only copy of the start; `.check_snapshot = false`
 opens it for the records that are left. Named tailers persist committed cursors.
-Compaction, segment removal and backup are explicit calls; the journal does not decide
-which history a reader may discard. [examples/migrate.zig](examples/migrate.zig)
+
+`retain` keeps a journal short: it drops the oldest whole segments while the log is past an
+age, a size or a count, and never one with a record after `keep_after`.
+
+<!-- BEGIN GENERATED zig build docs -- retention -->
+```zig
+// A month or a gigabyte, whichever is less, and in either case whatever a
+// named reader has yet to read.
+const dropped = try ledger.retain(io, .{
+    .before = a_month_ago,
+    .max_bytes = .fromRaw(1 << 30),
+    .keep_after = try ledger.minCursor(io),
+});
+```
+<!-- END GENERATED -->
+
+`dropSegmentsBefore` drops the segments through a sequence number, and `compact` cuts inside
+one. All three are explicit calls: the journal reads no clock and drops nothing by itself.
+Before anything goes, the oldest segment kept is made to say that the log begins there
+(format 3 in its header, which chronicle 0.13 and older refuse by name). So a log that was
+cut on purpose opens, and `oldestSeq` says where it begins, while one whose first files are
+gone is `error.HistoryMissing`; `.on_missing = .accept` opens what is left of it.
+[examples/migrate.zig](examples/migrate.zig)
 exercises schema migration.
 
 ## Scope
@@ -245,7 +266,7 @@ exercises schema migration.
   one index by one key or one range, with no joins across indexes and no other order than
   the records'.
 - It does not serialize the application's snapshot state for it.
-- It does not choose retention policy or protect history automatically from compaction.
+- It does not drop history by itself, nor protect it from a call that does.
 - It does not build for 32-bit x86.
 
 ## Built with

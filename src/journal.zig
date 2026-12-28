@@ -45,6 +45,8 @@ pub const beginning = values.beginning;
 pub const Raw = json.Raw;
 
 pub const OnTruncated = Log.OnTruncated;
+pub const OnMissing = Log.OnMissing;
+pub const Retention = Log.Retention;
 
 pub const Access = Log.Access;
 
@@ -492,6 +494,10 @@ pub fn Journal(comptime Event: type) type {
             /// finish (see `OnTruncated`). Ignored under
             /// `.read`, which repairs nothing.
             on_truncated: OnTruncated = .drop,
+            /// What to do with a log that starts after its first record and
+            /// does not say that what was before was dropped on purpose
+            /// (see `OnMissing`).
+            on_missing: OnMissing = .fail,
             /// How much of the log `open` reads back before it returns.
             verify: Verify = .quick,
             /// Called for a record written at a version below
@@ -876,6 +882,7 @@ pub fn Journal(comptime Event: type) type {
                 try guard.value().log.open(gpa, io, path, .{
                     .access = options.access,
                     .on_truncated = options.on_truncated,
+                    .on_missing = options.on_missing,
                     .sync = options.sync,
                     .write_buffer_size = options.write_buffer_size,
                     .read_buffer_size = options.read_buffer_size,
@@ -2743,6 +2750,24 @@ pub fn Journal(comptime Event: type) type {
             // bytes of a record and its flush.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
+            return self.dropThrough(s, io, seq);
+        }
+
+        pub fn retain(self: *Self, io: Io, retention: Retention) DropError!u64 {
+            var guard = try self.state.acquire(io);
+            defer guard.deinit(io);
+            const s = guard.value();
+            // As for `dropSegmentsBefore`: a cancel is taken at the lock.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            if (self.config.access == .read) return error.ReadOnly;
+            if (s.log.rearranging) return error.WriteFailed;
+            return self.dropThrough(s, io, try s.log.pastLimits(io, retention) orelse return 0);
+        }
+
+        /// Drop the oldest segments whose records are all at or before `seq`,
+        /// under the lock its caller holds with the cancel held back.
+        fn dropThrough(self: *Self, s: *State, io: Io, seq: Seq) DropError!u64 {
             if (self.config.access == .read) return error.ReadOnly;
             // By an inventory the files have left behind, every segment that
             // does hold records could go.

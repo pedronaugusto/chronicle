@@ -97,6 +97,13 @@ pub const StreamAt = implementation.StreamAt;
 /// finish — the normal shape of a crash during `append`.
 pub const OnTruncated = Log.OnTruncated;
 
+/// What `Journal.open` does with a log that starts after its first record and
+/// does not say that what was before was dropped on purpose.
+pub const OnMissing = Log.OnMissing;
+
+/// What `Journal.retain` keeps of a log.
+pub const Retention = Log.Retention;
+
 /// Whether a journal may be written to, and so whether it takes the lock.
 pub const Access = Log.Access;
 
@@ -380,7 +387,9 @@ pub fn Journal(comptime Event: type) type {
         /// * `UnsupportedFormat` — a segment file's first line is not one
         ///   this version writes. The framing carries its version there, so
         ///   a file from another one is refused by name and never read as if
-        ///   it were records.
+        ///   it were records. A segment that says the log begins at it, which
+        ///   a `compact`, a `retain` or a `dropSegmentsBefore` leaves, is this
+        ///   to chronicle 0.13 and before.
         /// * `NewerSchema` — a record was written at a version above
         ///   `Options.schema_version`. This process is the old one.
         /// * `OlderSchema` — a record was written at a version below
@@ -398,6 +407,12 @@ pub fn Journal(comptime Event: type) type {
         /// * `Locked` — another process holds this journal's write lock. It is
         ///   the answer a second writer gets, instead of two writers
         ///   interleaving half-records.
+        /// * `HistoryMissing` — the oldest segment does not start at record 1,
+        ///   and nothing in the log says that what was before it was dropped
+        ///   on purpose: files at its start are gone. A backup has them.
+        ///   `Options.on_missing = .accept` opens what is left, and is how a
+        ///   log whose start chronicle 0.13 or before dropped is opened the
+        ///   first time.
         /// * `ReadOnly` — `Options.access` is `.read` and something would have
         ///   had to be written.
         /// * `IndexIntervalTooLarge` — `Options.index_interval_bytes` cannot
@@ -586,7 +601,7 @@ pub fn Journal(comptime Event: type) type {
         /// so every `RefreshError` is possible.
         pub const CompactError = State.CompactError;
 
-        /// Errors from `dropSegmentsBefore`. `WriteFailed` when the files were
+        /// Errors from `dropSegmentsBefore` and `retain`. `WriteFailed` when the files were
         /// left part-way through another change: `reconcile` first.
         pub const DropError = State.DropError;
 
@@ -1320,7 +1335,9 @@ pub fn Journal(comptime Event: type) type {
         /// The oldest sequence number the log still holds — 1 until a `compact`
         /// or a `dropSegmentsBefore` drops a prefix, and one past `lastSeq` on
         /// a log with no records in it. Compare it against a cursor to see what
-        /// a reader has missed for good.
+        /// a reader has missed for good. A log that opened with this past 1 says
+        /// itself that what was before was dropped on purpose, unless it was
+        /// opened with `Options.on_missing = .accept`.
         /// Safe to call from any task or thread, except from inside a sink.
         pub fn oldestSeq(self: *Self, io: Io) Io.Cancelable!Seq {
             return State.oldestSeq(self.inner(), io);
@@ -1473,7 +1490,8 @@ pub fn Journal(comptime Event: type) type {
         ///
         /// This is what retention is for: every record at or below it has
         /// been handled by every reader that keeps a cursor, so
-        /// `dropSegmentsBefore(minCursor)` drops only what they are all past.
+        /// `dropSegmentsBefore(minCursor)` drops only what they are all past, and
+        /// so does a `retain` whose `keep_after` it is.
         /// A reader that keeps no cursor is not in the answer, because
         /// nothing beside the log says it exists.
         ///
@@ -1524,9 +1542,15 @@ pub fn Journal(comptime Event: type) type {
         /// and report how many went.
         ///
         /// This is the cheap half of retention: one `unlink` per segment, no
-        /// file rewritten, the newest segment never touched. Call it after a
+        /// record rewritten, the newest segment never removed. Call it after a
         /// `snapshot` that covers `seq`. Nothing calls it for you — history
         /// goes when you say so and not before.
+        ///
+        /// Before the first segment goes, the oldest one kept is made to say
+        /// that the log begins at it, durably and under every `Options.sync`:
+        /// what tells a log that was cut on purpose from one that lost files,
+        /// which an open refuses (`HistoryMissing`). chronicle 0.13 and before
+        /// refuse such a log, by name.
         ///
         /// The records that survive keep their sequence numbers. A cursor from
         /// before the cut yields what is left, and `Batch.complete()` is how a
@@ -1535,6 +1559,32 @@ pub fn Journal(comptime Event: type) type {
         /// Safe to call from any task or thread.
         pub fn dropSegmentsBefore(self: *Self, io: Io, seq: Seq) DropError!u64 {
             return State.dropSegmentsBefore(self.inner(), io, seq);
+        }
+
+        /// Drop the oldest whole segments while the log is past any limit
+        /// `retention` sets, and report how many went. `.{}` drops none.
+        ///
+        ///     // Thirty days, or a gigabyte, but nothing a reader has yet to read.
+        ///     _ = try journal.retain(io, .{
+        ///         .before = thirty_days_ago,
+        ///         .max_bytes = .fromRaw(1 << 30),
+        ///         .keep_after = try journal.minCursor(io),
+        ///     });
+        ///
+        /// It is `dropSegmentsBefore` with the number worked out under the
+        /// same lock, and leaves what that leaves. A segment goes whole or
+        /// stays, so what is kept may pass a limit by a segment less a record:
+        /// `Options.max_segment_bytes` and `max_segment_records` say how finely
+        /// it cuts. The newest segment always stays.
+        ///
+        /// chronicle reads no clock and runs nothing by itself: `before` is a
+        /// moment on the clock the records were stamped by, and the program
+        /// calls this when it likes. A segment's newest time comes from its
+        /// index, and one whose index is gone has it built again.
+        ///
+        /// Safe to call from any task or thread.
+        pub fn retain(self: *Self, io: Io, retention: Retention) DropError!u64 {
+            return State.retain(self.inner(), io, retention);
         }
 
         /// Drop every record after `seq`, so that `lastSeq` becomes `seq` and
@@ -1597,6 +1647,9 @@ pub fn Journal(comptime Event: type) type {
         /// inside a segment, the next writer's open or `reconcile` may finish it
         /// first. One that keeps nothing is finished by no open: a journal that
         /// is to be empty is compacted again.
+        ///
+        /// The oldest segment kept says from then on that the log begins at it,
+        /// as `dropSegmentsBefore` has it say.
         ///
         /// Owned batches remain valid; subscribed sinks are not called again. A
         /// sink that is stale does not hold a record back from this: where its

@@ -54,6 +54,12 @@ const Kind = enum {
     compact,
     /// Every record, then a compaction keeping none.
     empty,
+    /// Every record, then the segments through the sixth dropped.
+    drop,
+    /// The same, dropped by an open under `.never`.
+    drop_never,
+    /// Every record, then a compaction keeping none in an open under `.never`.
+    empty_never,
     /// Every record, then a truncation after the third.
     truncate,
     /// Two records published before they are durable, then a named reader's
@@ -91,6 +97,16 @@ const Kind = enum {
             .same_length => &.{ .{ .sync = .always, .through = 3 }, .{ .sync = .always, .cut = 1, .through = 2 } },
             else => null,
         };
+    }
+
+    /// Whether it ends in a compaction that keeps nothing.
+    fn empties(kind: Kind) bool {
+        return kind == .empty or kind == .empty_never;
+    }
+
+    /// Whether its records are durable before it drops them under `.never`.
+    fn endsUnderNever(kind: Kind) bool {
+        return kind == .drop_never or kind == .empty_never;
     }
 
     /// The states a crash point of the sweep may have. The truncation finds
@@ -170,11 +186,11 @@ pub const Operation = struct {
     /// like no other: an older one, of records since cut, may come back beside
     /// any of the segments. A temporary file is not read here at all, and nor
     /// is a stream index (`readsNoStreamIndex`), except by the compaction
-    /// `.empty` makes after the crash.
+    /// `Kind.empties` makes after the crash.
     pub fn class(s: *const Operation, path: []const u8, bytes: []const u8) !?u64 {
         const name = Io.Dir.path.basenamePosix(path);
         if (std.mem.startsWith(u8, name, Log.temp_prefix)) return 0;
-        if (std.mem.endsWith(u8, name, Log.stream_index_extension)) return if (s.kind == .empty) null else 0;
+        if (std.mem.endsWith(u8, name, Log.stream_index_extension)) return if (s.kind.empties()) null else 0;
         if (!std.mem.endsWith(u8, name, Log.index_extension)) return null;
         return if (try believed(bytes)) null else 0;
     }
@@ -212,6 +228,28 @@ pub const Operation = struct {
         s.acknowledged = 0;
         s.finished = false;
         s.unsynced = false;
+    }
+
+    /// The records under `.always`, then what drops them in an open under
+    /// `.never`: what it leaves is held to all that the other policies are.
+    fn runUnderNever(s: *Operation, io: Io) !void {
+        var opened = options();
+        opened.max_segment_records = Records.fromRaw(s.kind.segment());
+        {
+            const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
+            defer journal.deinit(io);
+            for (1..appended + 1) |seq| {
+                _ = try journal.append(io, .fromRaw(@intCast(seq)), event(seq), .{});
+                s.acknowledged = seq;
+            }
+        }
+        opened.sync = .never;
+        const journal = try Journal.open(s.arena.allocator(), io, "log", opened);
+        defer journal.deinit(io);
+        if (s.kind == .drop_never) {
+            _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(6));
+        } else try journal.compact(io, Seq.fromRaw(appended));
+        s.finished = true;
     }
 
     /// Each policy's open, and its records: whatever the ones before it left
@@ -264,6 +302,7 @@ pub const Operation = struct {
         _ = base;
         const io = s.h.?.io();
         if (s.kind.phases()) |phases| return s.runPhases(io, phases);
+        if (s.kind.endsUnderNever()) return s.runUnderNever(io);
         var opened = options();
         if (s.kind == .on_segment) opened.sync = .on_segment;
         opened.max_segment_records = Records.fromRaw(s.kind.segment());
@@ -316,7 +355,8 @@ pub const Operation = struct {
         }
         switch (s.kind) {
             .appends, .group, .atomic, .deferred, .deferred_group, .deferred_atomic, .on_segment => {},
-            .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back, .same_length => unreachable, // unreachable: returned above
+            .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back, .same_length, .drop_never, .empty_never => unreachable, // unreachable: returned above
+            .drop => _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(6)),
             .compact => try journal.compact(io, Seq.fromRaw(4)),
             .empty => try journal.compact(io, Seq.fromRaw(appended)),
             .truncate => try journal.truncateAfter(io, Seq.fromRaw(3)),
@@ -350,7 +390,7 @@ pub const Operation = struct {
     /// What `class` says of a stream index: whatever the crash left of one,
     /// nothing opened it.
     fn readsNoStreamIndex(s: *const Operation, h: *Seam) !void {
-        if (s.kind == .empty) return;
+        if (s.kind.empties()) return;
         for (h.fio.trace().records()) |record| {
             const path = record.event.subject.path orelse continue;
             if (record.event.call == .dirOpenFile and std.mem.endsWith(u8, path, Log.stream_index_extension)) return error.StreamIndexRead;
@@ -395,7 +435,8 @@ pub const Operation = struct {
                 const first_ok = switch (s.kind) {
                     .compact => if (s.finished) seq.eql(.fromRaw(5)) else seq.eql(.fromRaw(1)) or seq.eql(.fromRaw(5)),
                     // The oldest segments go first, each whole.
-                    .empty => !s.finished and (seq.eql(.fromRaw(1)) or seq.eql(.fromRaw(4)) or seq.eql(.fromRaw(7))),
+                    .empty, .empty_never => !s.finished and (seq.eql(.fromRaw(1)) or seq.eql(.fromRaw(4)) or seq.eql(.fromRaw(7))),
+                    .drop, .drop_never => seq.eql(.fromRaw(7)) or (!s.finished and (seq.eql(.fromRaw(1)) or seq.eql(.fromRaw(4)))),
                     else => seq.eql(.fromRaw(1)),
                 };
                 if (!first_ok) return error.HistoryLost;
@@ -408,12 +449,12 @@ pub const Operation = struct {
         if (!last.eql(.fromRaw(0))) {
             const e = expected orelse {
                 // The sequence goes on past records a compaction dropped.
-                if (s.kind == .empty and last.eql(.fromRaw(appended))) return compactAgain(hooked, gpa, last);
+                if (s.kind.empties() and last.eql(.fromRaw(appended))) return compactAgain(hooked, gpa, last);
                 return error.RecordsMissing;
             };
             if (!e.eql(try last.successor())) return error.RecordsMissing;
         }
-        if (s.kind == .empty) try compactAgain(hooked, gpa, last);
+        if (s.kind.empties()) try compactAgain(hooked, gpa, last);
     }
 
     /// Whatever a compaction that keeps nothing left when it was cut short,
@@ -819,6 +860,68 @@ test "every crash: records a rotation alone makes durable" {
 
 test "every crash: a compaction that keeps nothing" {
     try everyCrash(.empty);
+}
+
+test "every crash: a compaction that keeps nothing, under .never" {
+    try everyCrash(.empty_never);
+}
+
+test "every crash: segments dropped, which no open takes for lost" {
+    try everyCrash(.drop);
+}
+
+test "every crash: segments dropped under .never" {
+    try everyCrash(.drop_never);
+}
+
+/// A drop's mark that is in its file and no sync has covered, as a process
+/// killed before its sync leaves it: read by the next open as any other, and
+/// lost by a power cut.
+const UnsyncedMark = struct {
+    fn run(base: Io, sim: *shakedown.Sim) !void {
+        const gpa = sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        {
+            const journal = try Journal.open(gpa, io, "log", options());
+            defer journal.deinit(io);
+            for (1..8) |n| _ = try journal.append(io, .fromRaw(@intCast(n)), event(n), .{});
+        }
+        {
+            const file = try Io.Dir.cwd().openFile(io, "log/00000000000000000004.log", .{ .mode = .write_only });
+            defer file.close(io);
+            try file.writePositionalAll(io, "3", "{\"chronicle\":".len);
+        }
+        const journal = try Journal.open(gpa, io, "log", options());
+        defer journal.deinit(io);
+        try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(io, .fromRaw(3)));
+    }
+
+    fn check(base: Io, sim: *shakedown.Sim) !void {
+        const gpa = sim.allocator();
+        const h = try Seam.create(gpa, base, .{ .trace = .off });
+        defer h.destroy();
+        const io = h.io();
+        const journal = try Journal.open(gpa, io, "log", .{ .access = .read, .verify = .full });
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(4), try journal.oldestSeq(io));
+        try expect.equal(Seq.fromRaw(7), try journal.lastSeq(io));
+    }
+};
+
+test "a mark an earlier process never synced is synced before the drop that goes by it" {
+    const sim = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+    defer sim.deinit();
+    try finished(sim, UnsyncedMark.run, .{ sim.io(), sim });
+    try sim.fs().crash(.lose_all);
+    const disk = try sim.fs().snapshot();
+    defer disk.deinit();
+
+    const after = try shakedown.Sim.init(testing.allocator, .{ .fs = .{ .names = names }, .watchdog = null });
+    defer after.deinit();
+    after.fs().restore(disk);
+    try finished(after, UnsyncedMark.check, .{ after.io(), after });
 }
 
 // A compaction's sweep is the longest: about 3,500 crash states, half of

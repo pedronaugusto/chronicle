@@ -331,9 +331,19 @@ const Handwritten = struct {
     link: u32,
 
     fn init(base_seq: u64, root: u32) !Handwritten {
+        return initAs(1, base_seq, root);
+    }
+
+    /// A segment that says the log begins at it: what a compaction and a drop
+    /// leave oldest.
+    fn initStart(base_seq: u64, root: u32) !Handwritten {
+        return initAs(3, base_seq, root);
+    }
+
+    fn initAs(version: u32, base_seq: u64, root: u32) !Handwritten {
         var self: Handwritten = .{ .bytes = .empty, .link = root };
         errdefer self.bytes.deinit(testing.allocator);
-        try self.print("{{\"chronicle\":1,\"base\":{d},\"root\":{d}}}\n", .{ base_seq, root });
+        try self.print("{{\"chronicle\":{d},\"base\":{d},\"root\":{d}}}\n", .{ version, base_seq, root });
         return self;
     }
 
@@ -959,7 +969,7 @@ test "a corrupt or discontinuous line is refused" {
         .{ .seq = 4, .ev = removed },
     });
     try ws.root.deleteFile(io, try ws.segment(1));
-    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
+    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{ .on_missing = .accept }));
 
     // A segment whose records disagree with the name it is under: a cursor
     // into it would point at a record that is not there.
@@ -5031,7 +5041,7 @@ test "a compaction interrupted after its rename leaves a segment the next open r
     const whole = try ws.read(try ws.segment(1));
     const cut = std.mem.findPos(u8, whole, 0, "{\"seq\":3").?;
     const link = try backLinkOf(whole[cut..]);
-    var replacement: Handwritten = try .init(3, link);
+    var replacement: Handwritten = try .initStart(3, link);
     defer replacement.deinit();
     try replacement.raw(whole[cut..]);
     try ws.write(try ws.segment(3), replacement.written());
@@ -5064,7 +5074,7 @@ test "a compaction interrupted after its rename takes the older segments with it
     // rewrite replaced. The crash fuzz found this shape.
     const whole = try ws.read(try ws.segment(9));
     const cut = std.mem.findPos(u8, whole, 0, "{\"seq\":10").?;
-    var replacement: Handwritten = try .init(10, try backLinkOf(whole[cut..]));
+    var replacement: Handwritten = try .initStart(10, try backLinkOf(whole[cut..]));
     defer replacement.deinit();
     try replacement.raw(whole[cut..]);
     try ws.write(try ws.segment(10), replacement.written());
@@ -7204,6 +7214,8 @@ const framing_examples = [_][]const u8{
     "\n",
     "{\"chronicle\":1,\"base\":1,\"root\":0}\n",
     "{\"chronicle\":2,\"base\":1,\"root\":0}\n",
+    "{\"chronicle\":3,\"base\":1,\"root\":0}\n",
+    "{\"chronicle\":4,\"base\":1,\"root\":0}\n",
     "{\"chronicle\":1,\"base\":9,\"root\":0}\n",
     "{\"chronicle\":1,\"base\":1}\n",
     "{\"seq\":1,\"at\":1,\"v\":1,\"ev\":{}}\n",
@@ -7240,10 +7252,12 @@ fn checkFraming(io: std.Io, head: []const u8) anyerror!void {
     };
     defer journal.deinit(io);
     // If it opened, the first line was a header of a format this version
-    // reads (1, or 2 for a segment holding removed records' stubs), and the
-    // records behind it are the ones the log holds.
+    // reads (1, 2 for a segment holding removed records' stubs, or 3 for one
+    // the log may begin at), and the records behind it are the ones the log
+    // holds.
     try testing.expect(std.mem.startsWith(u8, whole, "{\"chronicle\":1,\"base\":1,") or
-        std.mem.startsWith(u8, whole, "{\"chronicle\":2,\"base\":1,"));
+        std.mem.startsWith(u8, whole, "{\"chronicle\":2,\"base\":1,") or
+        std.mem.startsWith(u8, whole, "{\"chronicle\":3,\"base\":1,"));
     _ = try journal.verify(io);
 }
 
@@ -7688,6 +7702,8 @@ fn expectNamedDamage(err: anyerror) !void {
         error.DiscontinuousSeq,
         error.BrokenChain,
         error.UnsupportedFormat,
+        // A changed digit in the line that says where the log begins.
+        error.HistoryMissing,
         => {},
         else => {
             std.debug.print("damage answered with {t}\n", .{err});
@@ -7908,7 +7924,8 @@ fn fuzzRecords(_: void, c: *shakedown.Case) anyerror!void {
     var planned: [12]Planned = undefined;
     var n: usize = 0;
     const base: u64 = gen.intRange(s, u8, 1, 3);
-    var written: Handwritten = try .init(base, gen.intRange(s, u32, 0, 1));
+    const root = gen.intRange(s, u32, 0, 1);
+    var written: Handwritten = if (base == 1) try .init(base, root) else try .initStart(base, root);
     defer written.deinit();
     var well_formed = true;
     var refused = false;

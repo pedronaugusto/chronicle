@@ -10,6 +10,7 @@ test {
     _ = @import("sinks_test.zig");
     _ = @import("follow_test.zig");
     _ = @import("streams_test.zig");
+    _ = @import("retention_test.zig");
     _ = @import("crc32c_test.zig");
     _ = @import("crash_test.zig");
     _ = @import("explore_test.zig");
