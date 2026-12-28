@@ -15,7 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `Journal(Event).retain(io, retention)` drops the oldest whole segments while the log is past a limit of `Retention`: `before` a moment, `max_bytes`, `max_records`. `keep_after` holds what a reader or a snapshot still needs. It returns how many went.
+- Appends that wait for one another share one sync: those that come while a sync is made are written together after it and made durable by the next, whichever tasks they are of. Each `append` and `appendAll` still returns only once its own records are durable, is judged as if those before it were written, and is refused alone. On disk they read as the records of a `.group` do, and every version that reads those reads them.
 - `Options.on_missing` (`OnMissing`): whether a log that starts after record 1 and does not say why is refused, the default, or taken as it is.
+
+### Changed
+
+- A sink may be called in the task of another append than the one whose record it is handed: the task that writes for those that wait feeds the sinks for them all.
 
 ## [0.13.1] - 2026-12-27
 

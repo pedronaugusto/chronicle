@@ -300,7 +300,8 @@ pub fn Journal(comptime Event: type) type {
         /// each one appended. The journal's lock is held, but for the older
         /// records of a `subscribe` or a `recover`, so it must never call the
         /// journal, and it must not retain the `Record` or anything inside it
-        /// past the call.
+        /// past the call. It runs in the task of whichever append writes, which
+        /// may be another than the one the record is of.
         ///
         /// It may fail, and the record stands: the sink is then stale, which
         /// `status` counts and `recover` puts right. A fold with no `resetFn`
@@ -816,10 +817,20 @@ pub fn Journal(comptime Event: type) type {
         /// damage, and what a power cut takes is a suffix, never a gap. Under
         /// `.on_segment` and `.never` it is `.now`.
         ///
-        /// A cancel is not a failure to reach the disk. One that arrives while
-        /// the call waits for the lock returns `error.Canceled` with nothing
-        /// written; once the record is being written it runs to its end, and
-        /// the cancel is the caller's next cancelation point's to report.
+        /// **Appends that wait for one another share a sync.** Those that come
+        /// while one is being made are written together after it, by the task
+        /// of the first of them, and made durable by one sync; each returns
+        /// once that has covered its own record. There is nothing to set. Each
+        /// is judged as if those before it were written: `expect` and the
+        /// stream's are held against them, and one that is refused is refused
+        /// alone. A write or a sync that fails has failed for all of them, and
+        /// latches the journal. A sink may so be called in the task of another
+        /// append than the one whose record it is handed.
+        ///
+        /// A cancel is not a failure to reach the disk. One that arrives before
+        /// the record is taken to be written returns `error.Canceled` with
+        /// nothing written; after that the call runs to its end, and the cancel
+        /// is the caller's next cancelation point's to report.
         ///
         /// Safe to call from any task or thread.
         pub fn append(self: *Self, io: Io, at: Time, event: Event, options: AppendOptions) AppendError!Appended {
@@ -828,6 +839,8 @@ pub fn Journal(comptime Event: type) type {
 
         /// Write every entry, in order, under one `fsync`, and return where
         /// the last one went. `entries` is borrowed for the call.
+        ///
+        /// It shares its sync with other appends as `append` does.
         ///
         /// The records go into the log one line each, and the whole batch is
         /// made durable once at the end instead of once per record, so a

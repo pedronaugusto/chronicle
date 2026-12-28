@@ -218,7 +218,7 @@ pub const OnMissing = enum {
 /// What "durable" costs is a platform's answer and not this package's:
 /// `flush` names the call, and README.md gives the rules per platform.
 pub const Sync = enum {
-    /// Flush before every `appendLine` returns, and once per `commit`.
+    /// Flush once per `commit`.
     always,
     /// Flush when a segment is sealed and when the log is closed. Between
     /// those, an appended record has reached the operating system only.
@@ -380,7 +380,7 @@ pub const Segment = struct {
     last_seq: Seq,
     /// Its length in bytes, records staged but not yet committed included.
     /// For the active segment it is what has reached the file after any
-    /// `appendLine` or `commit`.
+    /// `commit`.
     bytes: Bytes,
     /// What its records are stamped with, when that is known. It comes from
     /// the index header for a sealed segment and from the appends themselves
@@ -549,7 +549,7 @@ dir: OwnedDir,
 lock_file: ?OwnedFile,
 options: Options,
 /// Every segment, oldest first. The last one is the active segment: the only
-/// one `appendLine` writes to. Empty only for a `.read` open of a directory
+/// one `stageLine` writes to. Empty only for a `.read` open of a directory
 /// that has none yet.
 segments: std.ArrayList(Segment),
 /// The active segment, open for appending, and its index sidecar. Null under
@@ -3150,17 +3150,6 @@ fn assertValid(log: *const Self) void {
     }
 }
 
-/// Append one record's bytes and the newline that ends it, and make them
-/// durable.
-///
-/// Returns only once the bytes are in the file and — unless `Options.sync`
-/// says otherwise — on the disk. It is `stageLine` and `commit`, which is what
-/// a batch does once around many records rather than once around each.
-pub fn appendLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, proof: ?Seq, rotation: Rotation) Self.StageError!void {
-    try log.stageLine(io, bytes, at, checksum, proof, rotation);
-    try log.commit(io);
-}
-
 /// The checksum the next record has to carry as its back-link: the newest
 /// record's, or the active segment's chain root when it holds none.
 pub fn chainTip(log: *const Self) u32 {
@@ -3270,7 +3259,7 @@ pub const Admitted = struct { rotation: Rotation, unsynced: bool };
 /// for one record at a time would never prove any, and damage to them would
 /// pass for a power cut. A segment with no records whose first line no sync is
 /// known to have covered is synced before any record at all, deferred or not.
-/// Nothing staged may be waiting.
+/// Nothing may be staged and not written when `sync_first` is set.
 pub fn admit(log: *Self, io: Io, line_bytes: usize, unsynced: bool, sync_first: bool) Self.AppendError!Admitted {
     if (log.active == null) return error.ReadOnly;
     if (log.startsSegment(line_bytes)) return .{ .rotation = .rotate, .unsynced = log.options.sync == .never };
@@ -3309,8 +3298,8 @@ pub fn commitDeferred(log: *Self) Self.AppendError!void {
     try log.active.?.writer.interface.flush();
 }
 
-/// Where the log stood before records were staged: what `discardStaged`
-/// puts it back to.
+/// Where the log stood before records were staged, with whatever had been
+/// staged by then: what `discardStaged` puts it back to.
 pub const Mark = struct {
     segments: usize,
     segment: Segment,
@@ -3333,10 +3322,11 @@ pub fn mark(log: *const Self) Mark {
 }
 
 /// Take back every record staged since `at` was marked, none of them
-/// committed, so the log is exactly as it was.
+/// committed, so the log is exactly as it was: what had been staged by then
+/// still is.
 ///
-/// What the batch left in a buffer is dropped unwritten; the index's may hold
-/// entries of records before the batch, which stay. A record longer than the
+/// What the batch left in a buffer is dropped unwritten; the records and the
+/// index entries before it there stay. A record longer than the
 /// free buffer has already gone to the file, without the newline that ends it,
 /// so the file is cut back to the mark, or zeroed back to it where the space
 /// was reserved ahead. Nothing is scanned: the mark says where the records ended.
@@ -3345,13 +3335,17 @@ pub fn mark(log: *const Self) Mark {
 pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
     log.assertValid();
     const active = &log.active.?;
-    active.writer.interface.end = 0;
     if (log.segments.items.len != at.segments) {
+        // The rotation wrote what was staged before the mark.
+        active.writer.interface.end = 0;
         const cut = try log.cutAfter(io, at.segment.last_seq) orelse return;
         return log.truncateTo(io, cut);
     }
     const written: Bytes = .fromRaw(active.writer.pos);
-    if (values.below(at.segment.bytes, written)) {
+    if (!values.below(at.segment.bytes, written)) {
+        active.writer.interface.end = values.limit(values.minus(at.segment.bytes, written));
+    } else {
+        active.writer.interface.end = 0;
         if (values.below(at.segment.bytes, active.preallocated)) {
             var zeros: [8192]u8 = @splat(0);
             var offset = at.segment.bytes;
@@ -3370,8 +3364,8 @@ pub fn discardStaged(log: *Self, io: Io, at: Mark) Self.TruncateError!void {
             log.sync_failed = true;
             return err;
         };
+        active.writer.pos = at.segment.bytes.raw();
     }
-    active.writer.pos = at.segment.bytes.raw();
     if (values.below(at.index_length, .fromRaw(active.index_writer.pos))) {
         active.index_writer.interface.end = 0;
         try active.index_file.borrow().setLength(io, at.index_length.raw());

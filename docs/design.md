@@ -592,7 +592,7 @@ Because the state is only reachable through a guard, a helper that needs the loc
 says so in its signature and cannot be called without one. A method that only
 reads or changes state is a method of `State` (`feed`, `tailSince`, `clearTail`,
 `dropTailBefore`, `unstage`); one that also needs the allocator or the options
-takes the journal and the state (`fillTail`, `encode`, `publish`, `deliver`).
+takes the journal and the state (`fillTail`, `encode`, `writeGroup`, `deliver`).
 
 ### The wait
 
@@ -634,12 +634,14 @@ and no system call; the suite counts the `Io`'s futex calls through shakedown's
 
 A sync covers everything written before it, so appends waiting for one another have no
 reason to make one each. An append puts its request, which lies on its own stack, in a queue
-with a lock of its own, and then waits for the journal's. Whoever gets that lock takes all
-of the queue: it places, encodes and stages each request in turn, writes them, syncs once,
-publishes the records and says to each how its own went, then lets the lock go. A
-caller that gets the lock and finds its answer there returns it. So the appends that arrive
-during a sync share the next one, one that nobody waits beside costs an uncontended lock
-more, and there is no task, no delay and no option for it.
+with a lock of its own (`journal/Turns.zig`). The first to come leads: it waits for the
+journal's lock, takes all of the queue, places, encodes and stages each request in turn,
+writes them, syncs once, publishes the records and lets the lock go. Then it tells each how
+its own went, and the first of those that came meanwhile that it leads next. Those that wait
+do so for that word and not for the journal's lock, so an answered one leaves at once, and
+does not stand in the way of the next group. The appends that arrive during a sync therefore
+share the next one. One that nobody waits beside costs an uncontended lock taken three times
+and no call to the system, and there is no task, no delay and no option for it.
 
 - **A caller is told its record is durable when it is.** An answer is given after the sync
   that covers it, never before.

@@ -14,6 +14,7 @@ const strand = jsonl.strand;
 const json = strand.json;
 const envelope = @import("journal/envelope.zig");
 const Encoding = @import("journal/Encoding.zig");
+const Turns = @import("journal/Turns.zig");
 const values = @import("journal/values.zig");
 const owned_copy = @import("journal/copy.zig");
 const streams = @import("journal/streams.zig");
@@ -92,6 +93,9 @@ pub const document_format: u32 = 1;
 const unlocked_passes = 4;
 /// How many records are few enough to be handed on under the lock.
 const locked_records: Records = .fromRaw(1024);
+/// The most records whose place in `State.staged` is kept from one group of
+/// appends to the next.
+const kept_staged = 1024;
 
 /// The documents beside the log, as they are written: the format first, so a
 /// reader knows which shape the rest is before it reads it.
@@ -151,6 +155,9 @@ pub fn Journal(comptime Event: type) type {
         /// lock. Reached only through a guard, which is what a helper that
         /// needs the lock asks for in its signature.
         state: aegis.BlockingGuarded(State),
+        /// The appends that wait for one another, and which of them writes for
+        /// all. Apart from `state`, which the one that writes holds.
+        turns: Turns = .{},
         /// Signaled under the lock by every append and every nudge, and
         /// waited on by `waitPast`. aegis's condition rather than a futex word
         /// of this package's: it takes a cancel that lands in the same
@@ -250,6 +257,9 @@ pub fn Journal(comptime Event: type) type {
             /// copies it. Reused, so once it has held a record that long such an
             /// append allocates nothing.
             line: std.ArrayList(u8),
+            /// The records of the group being written that the tail takes once
+            /// it is. Empty whenever the lock is free.
+            staged: std.ArrayList(Built) = .empty,
             /// The sinks, and how far each of them has got.
             subscriptions: Subscriptions,
             /// Bumped by `nudge`: a wake with no record behind it.
@@ -267,18 +277,16 @@ pub fn Journal(comptime Event: type) type {
             /// The active segment's field indexes.
             indexes: Indexes,
 
-            /// Take back the lines of a batch that was staged and never
-            /// committed, so that a batch which could not be formed leaves the
-            /// log exactly as it was. Nothing staged was published, so the tail
-            /// and the sinks never saw it.
+            /// Take back the lines staged since `from`, when the newest record
+            /// was `newest`, so that a batch which could not be formed leaves the
+            /// log exactly as it was, with what was staged before it. Nothing
+            /// staged was published, so the tail and the sinks never saw it.
             ///
             /// What is on the disk has to end at a record boundary whatever
             /// happened. Nothing here was ever acknowledged, so nothing is lost
             /// by it.
-            fn unstage(s: *State, io: Io, from: Log.Mark) void {
-                // The records taken back may have been noted in the book and the field indexes.
-                s.streams.stale = true;
-                s.indexes.stale = true;
+            fn unstage(s: *State, io: Io, from: Log.Mark, newest: Seq) void {
+                s.forgetStaged(newest, from.segments);
                 s.log.discardStaged(io, from) catch {
                     // The log could not be put back. What this process staged
                     // may reach the disk as records it never acknowledged, so it
@@ -286,6 +294,23 @@ pub fn Journal(comptime Event: type) type {
                     // what is there.
                     s.log.write_failed = true;
                 };
+            }
+
+            /// The records after `newest` were staged and are not published: the
+            /// book and the field indexes forget them. There were `segments`
+            /// segments before the first of them.
+            fn forgetStaged(s: *State, newest: Seq, segments: usize) void {
+                s.indexes.stale = true;
+                // The segment they began in was sealed with some of them.
+                if (s.log.segments.items.len != segments) {
+                    s.streams.stale = true;
+                } else s.streams.forgetAfter(newest);
+            }
+
+            /// Let go of the staged records after the first `kept`.
+            fn releaseStaged(s: *State, kept: usize) void {
+                for (s.staged.items[kept..]) |*item| item.release();
+                s.staged.shrinkRetainingCapacity(kept);
             }
 
             /// The records in the files are about to be cut, rewritten or read
@@ -972,6 +997,7 @@ pub fn Journal(comptime Event: type) type {
             s.clearTail();
             s.tail.deinit(self.gpa);
             s.line.deinit(self.gpa);
+            s.staged.deinit(self.gpa);
             s.subscriptions.deinit(self.gpa);
         }
 
@@ -980,183 +1006,292 @@ pub fn Journal(comptime Event: type) type {
         //====================================================================
 
         pub fn append(self: *Self, io: Io, at: Time, event: Event, options: AppendOptions) AppendError!Appended {
-            var guard = try self.state.acquire(io);
-            defer guard.deinit(io);
-            const s = guard.value();
-            // A change to the files, once begun, runs to its end: a cancel
-            // is taken at the lock, before anything is written, and after it
-            // at the caller's next cancelation point, never between the
-            // bytes of a record and its flush.
-            const protection = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(protection);
-            // A journal opened for reading is refused before anything else: it
-            // is not a journal that has failed, and it must not be latched as
-            // one.
-            if (self.config.access == .read) return error.ReadOnly;
-            if (s.log.write_failed) return error.PersistenceFailed;
-            const run = try self.placeAppend(s, io, options.expect, options.stream, options.diagnostics, 1);
-            const place: ?StreamAt = if (run) |r| .{ .id = r.id, .version = r.last } else null;
-            const next = try values.successor(s.seq);
-            // Keyed before the write: a key no index can hold refuses the record.
-            var keys: declared.Keys = .{};
-            try declared.keysOf(&event, &keys);
-            var room: Room = .{};
-            room.add(s, &keys);
-            roomForKeys(s, &room);
-            // Built before the write: a record the journal could not hold is a
-            // record that must not reach the disk either.
-            const unsynced = s.log.unsyncedBefore();
-            var built = try self.encode(s, next, at, s.log.chainTip(), event, null, place, unsynced);
-            var held = false;
-            defer if (!held) built.release();
-            const admitted = admitted: {
-                errdefer s.log.write_failed = true;
-                break :admitted try s.log.admit(io, built.bytes.len, unsynced, options.durability == .now);
-            };
-            if (admitted.unsynced != unsynced) {
-                const again = try self.encode(s, next, at, s.log.chainTip(), event, null, place, admitted.unsynced);
-                built.release();
-                built = again;
-            }
-            const proof: ?Seq = if (admitted.unsynced) null else next;
-
-            // Reserve before writing: after the bytes are durable nothing may
-            // fail, or the disk would hold a record memory does not.
-            if (self.keepsRecords(s)) try s.tail.entries.ensureUnusedCapacity(self.gpa, 1);
-
-            {
-                errdefer s.log.write_failed = true;
-                switch (options.durability) {
-                    .now => try s.log.appendLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation),
-                    .deferred => {
-                        try s.log.stageLine(io, built.bytes, built.at, built.checksum, proof, admitted.rotation);
-                        try s.log.commitDeferred();
-                    },
-                }
-            }
-            self.noteStaged(s, io, place, next, built.bytes.len);
-            self.noteKeys(s, io, &keys, next, built.bytes.len);
-
-            held = self.publish(s, built);
-            s.feed(io);
-            self.wake(io);
-            // Last, so that a sink reading this record was reading memory that
-            // still existed.
-            self.trimTail(s);
-            return .{ .seq = next, .version = if (place) |in| in.version else null };
+            const entries = [1]Entry{.{ .at = at, .event = event }};
+            return self.appendAll(io, &entries, .{
+                .expect = options.expect,
+                .stream = options.stream,
+                .durability = options.durability,
+                .diagnostics = options.diagnostics,
+            });
         }
 
         pub fn appendAll(self: *Self, io: Io, entries: []const Entry, options: AppendAllOptions) AppendError!Appended {
-            var guard = try self.state.acquire(io);
-            defer guard.deinit(io);
-            const s = guard.value();
-            // A change to the files, once begun, runs to its end: a cancel
-            // is taken at the lock, before anything is written, and after it
-            // at the caller's next cancelation point, never between the
-            // bytes of a record and its flush.
-            const protection = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(protection);
-            if (self.config.access == .read) return error.ReadOnly;
-            if (s.log.write_failed) return error.PersistenceFailed;
-            const run = try self.placeAppend(s, io, options.expect, options.stream, options.diagnostics, entries.len);
+            var request: Request = .{ .entries = entries, .options = options };
+            switch (try self.turns.wait(io, &request.place)) {
+                .answered => return request.outcome,
+                .leads => {},
+            }
+            const taken = taken: {
+                var guard = self.state.acquire(io) catch |err| switch (err) {
+                    error.Canceled => {
+                        self.turns.leave(io, &request.place);
+                        return error.Canceled;
+                    },
+                };
+                defer guard.deinit(io);
+                // A change to the files, once begun, runs to its end: a cancel
+                // is taken at the lock, before anything is written, and after it
+                // at the caller's next cancelation point, never between the
+                // bytes of a record and its flush.
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                const taken = self.turns.take(io);
+                self.writeGroup(guard.value(), io, taken);
+                break :taken taken;
+            };
+            self.turns.answer(io, taken, &request.place);
+            return request.outcome;
+        }
+
+        /// What one append asks, on its caller's stack until it is answered.
+        const Request = struct {
+            place: Turns.Place = .{},
+            entries: []const Entry,
+            options: AppendAllOptions,
+            /// The answer, once the request has been taken.
+            outcome: AppendError!Appended = undefined,
+            /// Whether the answer holds only if what was staged by then is
+            /// written.
+            provisional: bool = false,
+
+            fn of(node: *std.DoublyLinkedList.Node) *Request {
+                return @fieldParentPtr("place", Turns.Place.of(node));
+            }
+        };
+
+        /// What the requests written together have in common.
+        const Group = struct {
+            /// The newest record staged, which the next request is judged
+            /// against and numbered after.
+            newest: Seq,
+            /// `.now` when any of them asks for it: one sync is of them all.
+            durability: Durability = .deferred,
+            /// Set when records of a refused request could not be taken back,
+            /// and with them what was staged before.
+            lost: bool = false,
+        };
+
+        /// Write what every request of `taken` asks, make it durable once, and
+        /// publish it. Each is judged and staged in turn, as if those before
+        /// it had been written; one that is refused is taken back alone. When
+        /// the write or the sync fails, it has failed for every one with a
+        /// record in it, and none of them is published.
+        fn writeGroup(self: *Self, s: *State, io: Io, taken: std.DoublyLinkedList) void {
+            // A journal opened for reading is refused before anything else: it
+            // is not a journal that has failed, and it must not be latched as
+            // one.
+            if (self.config.access == .read) return refuseFrom(taken.first, error.ReadOnly);
+            if (s.log.write_failed) return refuseFrom(taken.first, error.PersistenceFailed);
+            const before = s.seq;
+            const segments_before = s.log.segments.items.len;
+            var group: Group = .{ .newest = before };
+            var each = taken.first;
+            while (each) |node| : (each = node.next) {
+                if (Request.of(node).options.durability == .now) group.durability = .now;
+            }
+            const failed = self.stageGroup(s, io, taken, &group) orelse failed: {
+                if (group.newest == before) return;
+                break :failed self.commitGroup(s, io, group.durability);
+            };
+            if (failed) |err| {
+                each = taken.first;
+                while (each) |node| : (each = node.next) {
+                    const request: *Request = .of(node);
+                    if (request.provisional) request.outcome = err;
+                }
+                s.releaseStaged(0);
+                s.forgetStaged(before, segments_before);
+                return;
+            }
+            // Nothing from here on fails: what the disk holds, memory does.
+            for (s.staged.items) |item| s.tail.appendAssumeCapacity(.{ .record = item.record.?, .arena = item.arena.? });
+            s.staged.clearRetainingCapacity();
+            // Not kept past the largest group there is every day.
+            if (s.staged.capacity > kept_staged) s.staged.clearAndFree(self.gpa);
+            s.seq = group.newest;
+            s.feed(io);
+            self.wake(io);
+            // Last, so that a sink reading these records was reading memory
+            // that still existed.
+            self.trimTail(s);
+        }
+
+        /// Answer the request at `from` and every one after it with `err`.
+        fn refuseFrom(from: ?*std.DoublyLinkedList.Node, err: AppendError) void {
+            var each = from;
+            while (each) |node| : (each = node.next) Request.of(node).outcome = err;
+        }
+
+        /// Stage each request of `taken` in turn and answer it, as things
+        /// stand if all that is staged gets written. What stopped the journal
+        /// when a write failed meanwhile, null when none did.
+        fn stageGroup(self: *Self, s: *State, io: Io, taken: std.DoublyLinkedList, group: *Group) ?AppendError {
+            const before = s.seq;
+            var each = taken.first;
+            while (each) |node| : (each = node.next) {
+                const request: *Request = .of(node);
+                request.outcome = self.stageRequest(s, io, request, group);
+                if (request.outcome) |_| {
+                    request.provisional = group.newest != before;
+                } else |err| {
+                    if (s.log.write_failed) {
+                        refuseFrom(node.next, error.PersistenceFailed);
+                        return if (group.lost) error.PersistenceFailed else err;
+                    }
+                    // Refused for what the records before it say, and those
+                    // are not written yet.
+                    request.provisional = group.newest != before and switch (err) {
+                        error.WrongExpectedSeq, error.WrongExpectedVersion, error.StreamVersionExhausted, error.SequenceExhausted => true,
+                        else => false,
+                    };
+                }
+            }
+            return null;
+        }
+
+        /// Write what is staged, and make it durable where the group asks for
+        /// it. The error the journal is latched for, null when there is none.
+        fn commitGroup(_: *const Self, s: *State, io: Io, durability: Durability) ?AppendError {
+            const done = switch (durability) {
+                .now => s.log.commit(io),
+                .deferred => s.log.commitDeferred(),
+            };
+            done catch |err| {
+                s.log.write_failed = true;
+                return err;
+            };
+            return null;
+        }
+
+        /// Judge one request against the records written and staged, and stage
+        /// its own. After an error nothing of it is staged, or the journal is
+        /// latched.
+        fn stageRequest(self: *Self, s: *State, io: Io, request: *const Request, group: *Group) AppendError!Appended {
+            const entries = request.entries;
+            const options = request.options;
+            const before = group.newest;
+            if (options.stream != null and s.streams.stale and before != s.seq) {
+                // The streams are about to be read from the files again: what
+                // is staged has to be in them.
+                errdefer s.log.write_failed = true;
+                try s.log.commitDeferred();
+            }
+            const run = try self.placeAppend(s, io, before, options, entries.len);
             const version: ?StreamVersion = if (run) |r| r.last else null;
-            if (entries.len == 0) return .{ .seq = s.seq, .version = version };
-            const last = try values.advance(s.seq, .fromRaw(entries.len));
+            if (entries.len == 0) return .{ .seq = before, .version = version };
+            const last = try values.advance(before, .fromRaw(entries.len));
 
             // Reserved before anything is written: after the bytes are
             // durable nothing may fail, or the disk would hold records
-            // memory does not.
-            if (self.keepsRecords(s)) try s.tail.entries.ensureUnusedCapacity(self.gpa, entries.len);
+            // memory does not. Only the records something will read are kept:
+            // a journal with no tail and no sink holds one line at a time,
+            // however long the batch is.
+            const kept_before = s.staged.items.len;
+            if (self.keepsRecords(s)) {
+                try s.staged.ensureUnusedCapacity(self.gpa, entries.len);
+                const kept = std.math.add(usize, kept_before, entries.len) catch return error.OutOfMemory;
+                try s.tail.entries.ensureUnusedCapacity(self.gpa, kept);
+            }
+            errdefer s.releaseStaged(kept_before);
 
-            // Only the records something will read are kept: a journal with
-            // no tail and no sink holds one line at a time, however long the
-            // batch is.
-            var built: std.ArrayList(Built) = .empty;
-            defer built.deinit(self.gpa);
-            var published = false;
-            defer if (!published) for (built.items) |*item| item.release();
-            if (self.keepsRecords(s)) try built.ensureTotalCapacityPrecise(self.gpa, entries.len);
-
-            const before = s.seq;
-            // An atomic batch names itself in every record it writes, so an
-            // open that finds the log ending inside one drops it whole; a
-            // batch of one record is whole or absent anyway, and says nothing.
-            const batch: ?envelope.Batch = if (options.commit == .atomic and entries.len > 1)
-                .{ .first = try values.successor(before), .last = last }
-            else
-                null;
             // Keyed before anything is staged: a key no index can hold refuses the batch.
+            var keys: declared.Keys = .{};
             var room: Room = .{};
-            for (entries) |entry| {
-                var keys: declared.Keys = .{};
+            for (entries) |*entry| {
+                keys = .{};
                 try declared.keysOf(&entry.event, &keys);
                 room.add(s, &keys);
             }
             roomForKeys(s, &room);
-            // Of the records before the batch; one of a group has the ones
-            // before it in the batch too, which its own sync has yet to cover.
-            var unsynced_before = s.log.unsyncedBefore();
-            var link = s.log.chainTip();
+
+            var staging: Staging = .{
+                .run = run,
+                .before = before,
+                // An atomic batch names itself in every record it writes, so an
+                // open that finds the log ending inside one drops it whole; a
+                // batch of one record is whole or absent anyway, and says nothing.
+                .batch = if (options.commit == .atomic and entries.len > 1)
+                    .{ .first = try values.successor(before), .last = last }
+                else
+                    null,
+                .unsynced = s.log.unsyncedBefore(),
+                .link = s.log.chainTip(),
+                .sync_first = before == s.seq and group.durability == .now,
+            };
             const staged_from = s.log.mark();
-            for (entries, 0..) |entry, i| {
-                const numbered = values.advance(before, .fromRaw(i + 1)) catch aegis.assert.never("the last of them, `last`, was numbered above");
-                const place: ?StreamAt = if (run) |r| .{ .id = r.id, .version = r.head.advance(.fromRaw(i + 1)) catch aegis.assert.never("the last of them, `r.last`, was placed above") } else null;
-                const unsynced = unsynced_before or (batch == null and i != 0);
-                var item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, unsynced) catch |err| {
-                    s.unstage(io, staged_from);
+            for (entries, 0..) |*entry, i| {
+                // The keys of a record alone are the ones just made.
+                if (entries.len > 1) {
+                    keys = .{};
+                    declared.keysOf(&entry.event, &keys) catch aegis.assert.never("each entry was keyed before the batch was staged");
+                }
+                self.stageEntry(s, io, &staging, i, entry, &keys) catch |err| {
+                    // Nothing of a request refused at its first record is staged.
+                    if (i != 0 and !s.log.write_failed) {
+                        s.unstage(io, staged_from, before);
+                        group.lost = s.log.write_failed;
+                    }
                     return err;
                 };
-                // A batch is never split across segments: only its first
-                // record may start a new one, and all of them say what it does.
-                const admitted: Log.Admitted = if (batch != null and i != 0) .{ .rotation = .stay, .unsynced = unsynced } else admitted: {
-                    errdefer {
-                        item.release();
-                        s.log.write_failed = true;
-                    }
-                    break :admitted try s.log.admit(io, item.bytes.len, unsynced, i == 0 and options.durability == .now);
-                };
-                if (admitted.unsynced != unsynced) {
-                    item.release();
-                    item = self.encode(s, numbered, entry.at, link, entry.event, batch, place, admitted.unsynced) catch |err| {
-                        s.unstage(io, staged_from);
-                        return err;
-                    };
-                }
-                if (i == 0) unsynced_before = admitted.unsynced;
-                link = item.checksum;
-                {
-                    errdefer s.log.write_failed = true;
-                    const proof: ?Seq = if (admitted.unsynced) null else if (batch) |b| b.first else numbered;
-                    s.log.stageLine(io, item.bytes, item.at, item.checksum, proof, admitted.rotation) catch |err| {
-                        item.release();
-                        return err;
-                    };
-                }
-                self.noteStaged(s, io, place, numbered, item.bytes.len);
-                var keys: declared.Keys = .{};
-                declared.keysOf(&entry.event, &keys) catch aegis.assert.never("each entry was keyed before the batch was staged");
-                self.noteKeys(s, io, &keys, numbered, item.bytes.len);
-                if (self.keepsRecords(s)) built.appendAssumeCapacity(item) else item.release();
             }
+            group.newest = last;
+            return .{ .seq = last, .version = version };
+        }
 
+        /// What the records of one request have in common while they are staged.
+        const Staging = struct {
+            run: ?Run,
+            /// The record before the first of them.
+            before: Seq,
+            batch: ?envelope.Batch,
+            /// Whether a record before the first of them, or the name of the
+            /// segment it goes into, is not known to be durable. One of a
+            /// `.group` has the ones before it in the batch too, which its own
+            /// sync has yet to cover.
+            unsynced: bool,
+            /// The checksum of the record staged last.
+            link: u32,
+            /// Whether the first may have what is before it synced: nothing
+            /// else is staged, and the group is to be durable.
+            sync_first: bool,
+        };
+
+        /// Stage record `i` of a request. A write that fails latches the
+        /// journal; a record that is refused was not staged.
+        fn stageEntry(self: *Self, s: *State, io: Io, staging: *Staging, i: usize, entry: *const Entry, keys: *const declared.Keys) AppendError!void {
+            const batch = staging.batch;
+            const numbered = values.advance(staging.before, .fromRaw(i + 1)) catch aegis.assert.never("the last of them was numbered before the first was staged");
+            const place: ?StreamAt = if (staging.run) |r| .{ .id = r.id, .version = r.head.advance(.fromRaw(i + 1)) catch aegis.assert.never("the last of them, `r.last`, was placed before the first was staged") } else null;
+            const unsynced = staging.unsynced or (batch == null and i != 0);
+            // Built before the write: a record the journal could not hold is a
+            // record that must not reach the disk either.
+            var item = try self.encode(s, numbered, entry.at, staging.link, entry.event, batch, place, unsynced);
+            var kept = false;
+            defer if (!kept) item.release();
+            // A batch is never split across segments: only its first
+            // record may start a new one, and all of them say what it does.
+            const admitted: Log.Admitted = if (batch != null and i != 0) .{ .rotation = .stay, .unsynced = unsynced } else admitted: {
+                errdefer s.log.write_failed = true;
+                break :admitted try s.log.admit(io, item.bytes.len, unsynced, i == 0 and staging.sync_first);
+            };
+            if (admitted.unsynced != unsynced) {
+                const again = try self.encode(s, numbered, entry.at, staging.link, entry.event, batch, place, admitted.unsynced);
+                item.release();
+                item = again;
+            }
+            if (i == 0) staging.unsynced = admitted.unsynced;
             {
                 errdefer s.log.write_failed = true;
-                switch (options.durability) {
-                    .now => try s.log.commit(io),
-                    .deferred => try s.log.commitDeferred(),
-                }
+                const proof: ?Seq = if (admitted.unsynced) null else if (batch) |b| b.first else numbered;
+                try s.log.stageLine(io, item.bytes, item.at, item.checksum, proof, admitted.rotation);
             }
-            published = true;
-
-            for (built.items) |*item| {
-                _ = self.publish(s, item.*);
+            staging.link = item.checksum;
+            self.noteStaged(s, io, place, numbered, item.bytes.len);
+            self.noteKeys(s, io, keys, numbered, item.bytes.len);
+            if (self.keepsRecords(s)) {
+                s.staged.appendAssumeCapacity(item);
+                kept = true;
             }
-            // A batch of records nothing keeps still moved the sequence.
-            s.seq = last;
-            s.feed(io);
-            self.wake(io);
-            self.trimTail(s);
-            return .{ .seq = last, .version = version };
         }
 
         pub fn reconcile(self: *Self, io: Io) ReconcileError!Seq {
@@ -3067,19 +3202,6 @@ pub fn Journal(comptime Event: type) type {
             };
         }
 
-        /// Take a record the disk now holds into the tail, from which `feed`
-        /// hands it to the sinks, and report whether the tail took ownership
-        /// of its arena.
-        ///
-        /// Nothing here may fail: the capacity was reserved before the write,
-        /// because the disk must never hold a record memory does not.
-        fn publish(self: *Self, s: *State, item: Built) bool {
-            s.seq = item.seq;
-            if (!self.keepsRecords(s)) return false;
-            s.tail.appendAssumeCapacity(.{ .record = item.record.?, .arena = item.arena.? });
-            return true;
-        }
-
         /// Read the newest records back into the tail, and check that they say
         /// what the segment names say.
         fn fillTail(self: *Self, s: *State, io: Io) RefreshError!void {
@@ -3390,20 +3512,20 @@ pub fn Journal(comptime Event: type) type {
         /// they take there: those after `head`, up to `last`.
         const Run = struct { id: []const u8, head: StreamVersion, last: StreamVersion };
 
-        /// Where in `stream` an append of `count` records goes, null for one
-        /// into none, once the journal's newest record is what `expect` says
-        /// and then the stream is what its own says. Called after everything
-        /// that says the journal cannot be appended to at all, and before
-        /// anything is written.
-        fn placeAppend(self: *Self, s: *State, io: Io, expect: ?Seq, stream: ?InStream, diagnostics: ?*AppendDiagnostics, count: usize) AppendError!?Run {
-            if (expect) |newest| if (s.seq != newest) {
-                if (diagnostics) |met| {
-                    const version = if (stream) |in| try self.streamHead(s, io, in.id.bytes) else no_version;
-                    met.* = .{ .newest = s.seq, .version = version };
+        /// Where in its stream an append of `count` records goes, null for one
+        /// into none, once `newest`, the newest record staged or written, is
+        /// what `options.expect` says and then the stream is what its own says.
+        /// Called after everything that says the journal cannot be appended to
+        /// at all, and before anything of the append is written.
+        fn placeAppend(self: *Self, s: *State, io: Io, newest: Seq, options: AppendAllOptions, count: usize) AppendError!?Run {
+            if (options.expect) |expected| if (newest != expected) {
+                if (options.diagnostics) |met| {
+                    const version = if (options.stream) |in| try self.streamHead(s, io, in.id.bytes) else no_version;
+                    met.* = .{ .newest = newest, .version = version };
                 }
                 return error.WrongExpectedSeq;
             };
-            const in = stream orelse return null;
+            const in = options.stream orelse return null;
             const head = try self.streamHead(s, io, in.id.bytes);
             const holds = switch (in.expect) {
                 .any => true,
@@ -3412,7 +3534,7 @@ pub fn Journal(comptime Event: type) type {
                 .exact => |version| head == version,
             };
             if (!holds) {
-                if (diagnostics) |met| met.* = .{ .newest = s.seq, .version = head };
+                if (options.diagnostics) |met| met.* = .{ .newest = newest, .version = head };
                 return error.WrongExpectedVersion;
             }
             const last = head.advance(.fromRaw(count)) catch return error.StreamVersionExhausted;

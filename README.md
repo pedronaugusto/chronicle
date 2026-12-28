@@ -121,7 +121,9 @@ best it can.
 
 `append` takes the time from the caller, a `chronicle.Time` (milliseconds since the
 Unix epoch). With the default `sync = .always`, it syncs the record before publishing it
-or returning its sequence number; `appendAll` shares a record sync across a batch. A `.group` batch cut by a crash leaves a prefix; an
+or returning its sequence number; `appendAll` shares a record sync across a batch,
+and appends from several tasks share one too: those that arrive while a sync is made are
+written together after it, and each returns once the sync that covers it has. A `.group` batch cut by a crash leaves a prefix; an
 `.atomic` batch names its first and last records in each of its records, stays in one
 segment, and is dropped whole by an open that finds the log ending inside it. Readers
 beside the writer read an atomic batch only once it is whole. With `.expect`, either

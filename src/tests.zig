@@ -6,6 +6,7 @@ test {
     std.testing.refAllDecls(chronicle);
     _ = @import("journal_test.zig");
     _ = @import("append_test.zig");
+    _ = @import("group_test.zig");
     _ = @import("snapshot_test.zig");
     _ = @import("sinks_test.zig");
     _ = @import("follow_test.zig");
@@ -14,6 +15,7 @@ test {
     _ = @import("crc32c_test.zig");
     _ = @import("crash_test.zig");
     _ = @import("explore_test.zig");
+    _ = @import("journal/Turns.zig");
     _ = @import("journal/copy.zig");
     _ = @import("journal/envelope.zig");
     _ = @import("journal/streams.zig");

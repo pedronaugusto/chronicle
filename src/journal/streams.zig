@@ -463,10 +463,12 @@ pub const Book = struct {
         book.filed = bytes;
     }
 
-    /// Forget the records placed after the first `len`: a batch that was
+    /// Forget the records placed that are newer than `newest`: they were
     /// staged and taken back.
-    pub fn rollback(book: *Book, len: usize) void {
-        if (len >= book.placed.items.len) return;
+    pub fn forgetAfter(book: *Book, newest: Seq) void {
+        var len = book.placed.items.len;
+        while (len > 0 and book.placed.items[len - 1].entry.seq.compare(newest) == .gt) len -= 1;
+        if (len == book.placed.items.len) return;
         book.placed.shrinkRetainingCapacity(len);
         book.last.clearRetainingCapacity();
         for (book.placed.items) |p| book.last.putAssumeCapacity(p.id, p.entry.version);

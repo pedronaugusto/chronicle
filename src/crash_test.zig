@@ -39,6 +39,9 @@ const Kind = enum {
     group,
     /// One record, three in one atomic batch, then the rest one at a time.
     atomic,
+    /// One record, three by tasks that wait for one another and share a sync,
+    /// then the rest one at a time.
+    together,
     /// Three records published before they are durable, then the rest one at
     /// a time.
     deferred,
@@ -121,7 +124,7 @@ const Kind = enum {
             .policies, .policies_unindexed, .cut_back => 2,
             // The append after the batch goes into the same segment, so its
             // sync is what makes the batch durable, and not a rotation's.
-            .deferred_group, .deferred_atomic => 5,
+            .together, .deferred_group, .deferred_atomic => 5,
             else => 3,
         };
     }
@@ -292,6 +295,27 @@ pub const Operation = struct {
         s.finished = true;
     }
 
+    /// Three records from `first` on, each by a task of its own, queued while
+    /// the journal's lock is held: the first writes for all.
+    fn appendTogether(s: *Operation, io: Io, journal: *Journal, first: u64) !void {
+        const Appender = struct {
+            fn run(inner: Io, operation: *Operation, to: *Journal, seq: u64) Journal.AppendError!void {
+                const told = try to.append(inner, .fromRaw(@intCast(seq)), long(seq), .{});
+                operation.acknowledged = @max(operation.acknowledged, told.seq.raw());
+            }
+        };
+        var tasks: [3]Io.Future(Journal.AppendError!void) = undefined;
+        {
+            var guard = journal.state.state.acquireUncancelable(io);
+            defer guard.deinit(io);
+            for (&tasks, first..) |*task, seq| {
+                task.* = try io.concurrent(Appender.run, .{ io, s, journal, seq });
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+        for (&tasks) |*task| try task.await(io);
+    }
+
     pub fn tearDown(s: *Operation) void {
         if (s.h) |h| h.destroy();
         s.h = null;
@@ -338,6 +362,12 @@ pub const Operation = struct {
                 // A deferred one is durable once the next append has returned.
                 if (!deferred) s.acknowledged = next - 1;
             },
+            .together => {
+                _ = try journal.append(io, .fromRaw(1), event(1), .{});
+                s.acknowledged = 1;
+                try s.appendTogether(io, journal, 2);
+                next = 5;
+            },
             .deferred => while (next < 4) : (next += 1) {
                 _ = try journal.append(io, .fromRaw(@intCast(next)), long(next), .{ .durability = .deferred });
             },
@@ -354,7 +384,7 @@ pub const Operation = struct {
             s.acknowledged = next;
         }
         switch (s.kind) {
-            .appends, .group, .atomic, .deferred, .deferred_group, .deferred_atomic, .on_segment => {},
+            .appends, .group, .atomic, .together, .deferred, .deferred_group, .deferred_atomic, .on_segment => {},
             .cursor, .renamed, .policies, .policies_unindexed, .one_each, .cut_back, .same_length, .drop_never, .empty_never => unreachable, // unreachable: returned above
             .drop => _ = try journal.dropSegmentsBefore(io, Seq.fromRaw(6)),
             .compact => try journal.compact(io, Seq.fromRaw(4)),
@@ -840,6 +870,10 @@ test "every crash: a group commit, then appends" {
 
 test "every crash: an atomic batch over several sectors, then appends" {
     try everyCrash(.atomic);
+}
+
+test "every crash: appends that share one sync, none told its record is durable before it is" {
+    try everyCrash(.together);
 }
 
 test "every crash: records published before they are durable, then appends" {
