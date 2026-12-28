@@ -1100,7 +1100,7 @@ pub fn Journal(comptime Event: type) type {
             while (each) |node| : (each = node.next) {
                 if (Request.of(node).options.durability == .now) group.durability = .now;
             }
-            const failed = self.stageGroup(s, io, taken, &group) orelse failed: {
+            const failed: ?AppendError = self.stageGroup(s, io, taken, &group) orelse failed: {
                 if (group.newest == before) return sayDurable(s, taken);
                 break :failed self.commitGroup(s, io, group.durability);
             };

@@ -2975,7 +2975,7 @@ pub const BackScan = struct {
 };
 
 /// A walk back with no segment chosen yet.
-pub fn scanBack(log: *const Self) ScanError!BackScan {
+pub fn scanBack(log: *Self) ScanError!BackScan {
     return .{
         .gpa = log.gpa,
         .dir = .of(log.dir.borrow().*),
