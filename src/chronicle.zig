@@ -818,10 +818,12 @@ pub fn Journal(comptime Event: type) type {
         ///
         ///     var syncing = try io.concurrent(Ledger.keepSynced, .{ ledger, io });
         ///
-        /// Appends go on while it waits. It returns at once where
+        /// Appends go on while it waits, and those that come while it syncs
+        /// are written together after it. It returns at once where
         /// `Options.sync` gives no `after`. A sync that fails ends it with the
-        /// error and latches the journal as an append's does; after
-        /// `reconcile`, call it again. Cancel it before `deinit`.
+        /// error and latches the journal as an append's does; where an append
+        /// has latched it, this ends with `error.Poisoned` once a record is
+        /// due. After `reconcile`, call it again. Cancel it before `deinit`.
         pub fn keepSynced(self: *Self, io: Io) SyncError!void {
             return State.keepSynced(self.inner(), io);
         }
@@ -1000,7 +1002,12 @@ pub fn Journal(comptime Event: type) type {
         /// damaged being rebuilt from its segment, and no record. The memory
         /// is an entry and an id a stream, through `gpa`; release the list
         /// with `Streams.deinit`. It remains valid after the journal closes.
-        /// Appends wait while the indexes are read.
+        ///
+        /// It is of the moment it begins. The indexes are read without the
+        /// journal's lock, so appends go on beside it, and wait only while one
+        /// is built. Records that a `compact`, a drop, a truncation or a
+        /// `refresh` moves meanwhile have it begin again, the fifth time under
+        /// the lock.
         ///
         /// Safe to call from any task or thread, except from inside a sink.
         pub fn streams(self: *Self, gpa: Allocator, io: Io) RefreshError!*Streams {

@@ -426,7 +426,12 @@ places left: the records that are gone leave it, and none appended since joins i
 records and the points, with the newest version of each and the first one a read may start
 at. A stream whose records were all truncated or dropped is in the list, its first version
 one past its newest: its versions go on from there, so it is still a stream of the journal.
-It reads each segment's index once, never the records, and holds an entry a stream.
+It reads each segment's index once, never the records, and holds an entry a stream. The
+book, the points and which segments are sealed are taken under the lock and the indexes read
+without it, so appends go on; the lock is taken again to build an index that is not there.
+A sealed segment's index says the same until the records are moved (`State.moves`), so a
+list whose reading saw none moved is of the moment it was begun. One that did begins again,
+and after four such passes reads under the lock.
 
 **Truncation.** `truncateStreamBefore` records the point in the `truncations` file
 (one `{"s":..,"tb":..}` line each, a stream's last line being its point)

@@ -92,9 +92,10 @@ pub fn indexName(base_seq: Seq) [Log.name_digits + index_extension.len:0]u8 {
 
 pub const document_format: u32 = 1;
 
-/// How many passes over the files a `subscribe` or a `recover` makes without
-/// the lock before it reads what is left under it: a writer that appends as
-/// fast as it reads would keep it behind for ever.
+/// How many passes over the files a `subscribe`, a `recover` or a listing of
+/// the streams makes without the lock before it reads what is left under it: a
+/// writer that appends, or moves its records, as fast as it reads would keep it
+/// behind for ever.
 const unlocked_passes = 4;
 /// How many records are few enough to be handed on under the lock.
 const locked_records: Records = .fromRaw(1024);
@@ -3458,6 +3459,12 @@ pub fn Journal(comptime Event: type) type {
                 try spans.map.put(spans.gpa, try spans.ids.dupe(u8, id), .{ .first = first, .newest = newest });
             }
 
+            /// What a sealed segment holds, by its index.
+            fn addIndex(spans: *Spans, index: streams.Index) Allocator.Error!void {
+                var it = index.iterator();
+                while (it.next()) |section| try spans.add(section.id, section.at(0).version, section.last().version);
+            }
+
             /// Stream `id` is read from version `point` on, whatever it holds,
             /// and stands no lower than just before it.
             fn raise(spans: *Spans, id: []const u8, point: StreamVersion) Allocator.Error!void {
@@ -3479,24 +3486,10 @@ pub fn Journal(comptime Event: type) type {
             const a = list.arena.allocator();
             var spans: Spans = .{ .gpa = gpa, .ids = a };
             defer spans.map.deinit(gpa);
-            {
-                var guard = try self.state.acquire(io);
-                defer guard.deinit(io);
-                const s = guard.value();
-                try self.freshStreams(s, io);
-                const segments = s.log.segments.items;
-                for (segments, 1..) |segment, n| {
-                    // The newest one's are in the book.
-                    if (n == segments.len) break;
-                    const index = try self.streamIndex(s, io, segment) orelse continue;
-                    defer index.deinit(self.gpa);
-                    var it = index.iterator();
-                    while (it.next()) |section| try spans.add(section.id, section.at(0).version, section.last().version);
-                }
-                for (s.streams.placed.items) |p| try spans.add(p.id, p.entry.version, p.entry.version);
-                // Last: a point is over whatever records are left below it.
-                var points = s.streams.truncations.iterator();
-                while (points.next()) |point| try spans.raise(point.key_ptr.*, point.value_ptr.*);
+            var passes: usize = 0;
+            while (!try self.spansOf(io, &spans, passes == unlocked_passes)) : (passes += 1) {
+                spans.map.clearRetainingCapacity();
+                _ = list.arena.reset(.retain_capacity);
             }
             const items = try a.alloc(HeldStream, spans.map.count());
             for (items, spans.map.keys(), spans.map.values()) |*item, id, span| {
@@ -3508,6 +3501,60 @@ pub fn Journal(comptime Event: type) type {
                 }
             }.before);
             list.items = items;
+        }
+
+        /// Find in `spans`, which is empty, the streams the journal holds now:
+        /// from the book and the points under the lock, and from the sealed
+        /// segments' indexes without it, so that appends go on, or under it
+        /// too where `locked`. The lock is taken again only for an index that
+        /// has to be built. False when the records were moved meanwhile: what
+        /// was read may be of other ones.
+        fn spansOf(self: *Self, io: Io, spans: *Spans, locked: bool) RefreshError!bool {
+            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            const Point = struct { id: []const u8, before: StreamVersion };
+            var points: std.ArrayList(Point) = .empty;
+            var sealed: []const Log.Segment = &.{};
+            var dir: Io.Dir = undefined;
+            var moves: u64 = 0;
+            {
+                var guard = try self.state.acquire(io);
+                defer guard.deinit(io);
+                const s = guard.value();
+                try self.freshStreams(s, io);
+                // The newest segment's are in the book.
+                for (s.streams.placed.items) |p| try spans.add(p.id, p.entry.version, p.entry.version);
+                var each = s.streams.truncations.iterator();
+                while (each.next()) |point| try points.append(a, .{ .id = try a.dupe(u8, point.key_ptr.*), .before = point.value_ptr.* });
+                const segments = s.log.segments.items;
+                sealed = try a.dupe(Log.Segment, segments[0..segments.len -| 1]);
+                dir = s.log.dir.borrow().*;
+                moves = s.moves;
+                if (locked) for (sealed) |segment| {
+                    const index = try self.streamIndex(s, io, segment) orelse continue;
+                    defer index.deinit(self.gpa);
+                    try spans.addIndex(index);
+                };
+            }
+            if (!locked) {
+                for (sealed) |segment| {
+                    const index = try self.streamIndexBeside(dir, io, segment) orelse built: {
+                        var guard = try self.state.acquire(io);
+                        defer guard.deinit(io);
+                        if (guard.value().moves != moves) return false;
+                        break :built try self.streamIndex(guard.value(), io, segment) orelse continue;
+                    };
+                    defer index.deinit(self.gpa);
+                    try spans.addIndex(index);
+                }
+                var guard = try self.state.acquire(io);
+                defer guard.deinit(io);
+                if (guard.value().moves != moves) return false;
+            }
+            // Last: a point is over whatever records are left below it.
+            for (points.items) |point| try spans.raise(point.id, point.before);
+            return true;
         }
 
         /// Make `stream`'s records below version `before` unreadable now:
@@ -4116,7 +4163,7 @@ pub fn Journal(comptime Event: type) type {
         /// beside it, when the journal writes). Null for a segment holding
         /// no stream's record.
         fn streamIndex(self: *Self, s: *State, io: Io, segment: Log.Segment) ReadError!?streams.Index {
-            if (try self.streamIndexBeside(s, io, segment)) |index| return self.keepStreamFilter(s, segment, index);
+            if (try self.streamIndexBeside(s.log.dir.borrow().*, io, segment)) |index| return self.keepStreamFilter(s, segment, index);
             const of: streams.Index.Of = .{ .base_seq = segment.base_seq, .bytes = segment.bytes };
             const name = Log.segmentName(Log.stream_index_extension, segment.base_seq);
 
@@ -4159,15 +4206,16 @@ pub fn Journal(comptime Event: type) type {
             return self.keepStreamFilter(s, segment, index);
         }
 
-        /// The stream index beside `segment`, owned by the caller, when there
-        /// is one that describes its bytes.
-        fn streamIndexBeside(self: *Self, s: *State, io: Io, segment: Log.Segment) (Allocator.Error || Io.Cancelable)!?streams.Index {
+        /// The stream index beside `segment` in `dir`, the journal's, owned by
+        /// the caller, when there is one that describes its bytes. Without the
+        /// lock too, by a caller that asks after whether the records moved.
+        fn streamIndexBeside(self: *Self, dir: Io.Dir, io: Io, segment: Log.Segment) (Allocator.Error || Io.Cancelable)!?streams.Index {
             const name = Log.segmentName(Log.stream_index_extension, segment.base_seq);
             // An index is never longer than its segment and a header: each
             // record it places took more bytes in the segment than its
             // entry does. A longer file is not its index.
             const limit = segment.bytes.add(.fromRaw(4096)) catch values.furthest;
-            const bytes = aegis.own.readFile(io, s.log.dir.borrow().*, &name, self.gpa, limit) catch |err| switch (err) {
+            const bytes = aegis.own.readFile(io, dir, &name, self.gpa, limit) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => return null,
@@ -4245,7 +4293,7 @@ pub fn Journal(comptime Event: type) type {
             if (!book.stale) return;
             const segments = s.log.segments.items;
             const active = segments[segments.len - 1];
-            if (s.log.isAsClosed()) if (try self.streamIndexBeside(s, io, active)) |index| {
+            if (s.log.isAsClosed()) if (try self.streamIndexBeside(s.log.dir.borrow().*, io, active)) |index| {
                 defer index.deinit(self.gpa);
                 return book.take(active.base_seq, active.bytes, index);
             };
