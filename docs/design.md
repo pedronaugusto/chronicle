@@ -739,7 +739,10 @@ and a cut before that is reported as records lost.
 of one stream. A segment is read from its end in blocks by strand's `Tail`, one block held
 at a time, so a reader that stops after ten records has read about ten records. Where the
 walk begins inside a segment the index finds the place, with at most one index interval read
-forwards. A whole walk reads the bytes `replay` reads, once each.
+forwards. A whole walk reads the bytes `replay` reads, once each. Each segment is looked up
+and opened under the lock when the walk comes to it, by the number of the record wanted, so
+a compaction beside it moves nothing under it: an open file stays what it was, and the next
+one is found where it is now. What has been dropped by then ends the walk.
 
 **It proves what `replay` proves.** Going forwards a record is checked against the one
 before it; going backwards the same link is held from the other end: the record's checksum

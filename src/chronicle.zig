@@ -510,6 +510,9 @@ pub fn Journal(comptime Event: type) type {
         /// The records of one stream, from `readStream`.
         pub const StreamRead = facade.StreamReadOwner(State);
 
+        /// The records of one stream, newest first, from `readStreamBack`.
+        pub const StreamReadBack = facade.StreamReadBackOwner(State);
+
         /// The key of the index `Event` declares as `name` (`chronicle.index`):
         /// what its key function gives, without the null. A name not declared
         /// does not compile.
@@ -917,6 +920,25 @@ pub fn Journal(comptime Event: type) type {
             return walk;
         }
 
+        /// The records of `stream` before version `before`, newest first;
+        /// null reads from its newest. The read takes the records the stream
+        /// holds now, and ends where `readStream` would begin: at the stream's
+        /// truncation point, or at the oldest record compaction and dropped
+        /// segments have left.
+        ///
+        /// It looks up one segment's records of the stream at a time, from the
+        /// newest back, so a read that stops after a few has looked in the
+        /// segments those were in. Each record is found and checked as
+        /// `readStream` does it.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn readStreamBack(self: *Self, io: Io, stream: Stream, before: ?StreamVersion) (Allocator.Error || Io.Cancelable)!*StreamReadBack {
+            const walk = try self.state.gpa.create(StreamReadBack);
+            errdefer self.state.gpa.destroy(walk);
+            try State.readStreamBack(self.inner(), io, stream, before, &walk.state);
+            return walk;
+        }
+
         /// Make `stream`'s records below version `before` unreadable, now
         /// and durably: what a request to delete a person's data needs, but
         /// for each record's checksum, which stays in the files.
@@ -1044,6 +1066,40 @@ pub fn Journal(comptime Event: type) type {
             const walk = try self.state.gpa.create(Replay);
             errdefer self.state.gpa.destroy(walk);
             try State.replay(self.inner(), io, cursor, &walk.state);
+            return walk;
+        }
+
+        /// A walk over every record before `before`, newest first, read from
+        /// the disk; null starts at the newest there is now. Release it with
+        /// `deinit`.
+        ///
+        /// It proves what `replay` proves: each record's checksum, its number,
+        /// its link to the one before it, across segments too, and that an
+        /// atomic batch is whole. The first is checked against the record after
+        /// it where there is one. What `replay` reports of a damaged record, it
+        /// reports of the same one. A `before` past the newest record is null,
+        /// and one at or below the oldest is a walk with nothing in it.
+        ///
+        /// A segment is read from its end, one read buffer at a time, so a walk
+        /// that stops after ten records has read about ten, and one to the
+        /// beginning reads what `replay` does. A `before` inside a segment
+        /// costs up to `Options.index_interval_bytes` more, read to find it, or
+        /// the segment up to there where its index is missing. That is done by
+        /// the first `next`, under the journal's lock, as each segment is
+        /// opened when the walk comes to it.
+        ///
+        /// A `compact` or a `dropSegmentsBefore` beside it does not disturb it:
+        /// it goes on where the records are now, and ends at the oldest the log
+        /// still holds. A `truncateAfter` that cuts the records it was to read
+        /// next ends it with `DiscontinuousSeq`. On a `.read` journal, a
+        /// writer that compacts in another process leaves it files that have
+        /// gone or changed, until `refresh`.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn replayBack(self: *Self, io: Io, before: ?Seq) ReplayError!*ReplayBack {
+            const walk = try self.state.gpa.create(ReplayBack);
+            errdefer self.state.gpa.destroy(walk);
+            try State.replayBack(self.inner(), io, before, &walk.state);
             return walk;
         }
 
@@ -1715,6 +1771,10 @@ pub fn Journal(comptime Event: type) type {
         /// What `replay` returns: an allocated walk over the log, its fields private.
         /// Keep its pointer and release it exactly once, before the journal.
         pub const Replay = facade.ReplayOwner(State, Position);
+        /// What `replayBack` returns: an allocated walk from the newest record
+        /// to the oldest, its fields private. Keep its pointer and release it
+        /// exactly once, before the journal.
+        pub const ReplayBack = facade.ReplayBackOwner(State);
         /// What `follow` returns: an allocated reader that goes on as the log
         /// grows, its fields private. Keep its pointer and release it exactly
         /// once, before the journal.

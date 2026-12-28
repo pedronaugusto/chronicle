@@ -1,4 +1,4 @@
-//! The owners of replay walks, followers and named readers.
+//! The owners of walks, reads of streams, followers and named readers.
 const std = @import("std");
 const Io = std.Io;
 const Seq = @import("values.zig").Seq;
@@ -50,6 +50,35 @@ pub fn ReplayOwner(comptime State: type, comptime PositionType: type) type {
         /// without one, so a walk from here reads the bad one again.
         pub fn position(walk: *const Self) Position {
             return State.Replay.position(walk.view());
+        }
+    };
+}
+
+pub fn ReplayBackOwner(comptime State: type) type {
+    return struct {
+        /// Private: the walk, where the journal made it. It stays here: what
+        /// reads its file holds an address inside it.
+        state: State.ReplayBack,
+
+        const Self = @This();
+
+        /// Release the walk and the record it last returned. Its journal
+        /// must still be alive.
+        pub fn deinit(walk: *Self, io: Io) void {
+            const gpa = walk.state.journal.gpa;
+            walk.state.deinit(io);
+            gpa.destroy(walk);
+        }
+
+        /// The record before the last one returned, or null when there is
+        /// none. It is valid until the next call to `next` or to `deinit`.
+        ///
+        /// A record that is damaged, missing or out of place is the error a
+        /// `replay` that comes to it from the front returns. After an error,
+        /// release the walk; `replayBack` from the last record it returned
+        /// meets the same one again.
+        pub fn next(walk: *Self, io: Io) State.ReplayError!?State.Record {
+            return State.ReplayBack.next(&walk.state, io);
         }
     };
 }
@@ -150,6 +179,30 @@ pub fn StreamReadOwner(comptime State: type) type {
         /// error, `next` reads the same record again.
         pub fn next(walk: *Self, io: Io) State.StreamReadError!?State.Record {
             return State.StreamRead.next(&walk.state, io);
+        }
+    };
+}
+
+pub fn StreamReadBackOwner(comptime State: type) type {
+    return struct {
+        /// Private: the read, where the journal made it.
+        state: State.StreamReadBack,
+
+        const Self = @This();
+
+        /// Release the read and the record it last returned. Its journal
+        /// must still be alive.
+        pub fn deinit(walk: *Self) void {
+            const gpa = walk.state.journal.gpa;
+            walk.state.deinit();
+            gpa.destroy(walk);
+        }
+
+        /// The stream's record before the last one returned, or null when
+        /// there is none left. It is valid until the next call to `next` or
+        /// to `deinit`. After an error, `next` reads the same record again.
+        pub fn next(walk: *Self, io: Io) State.RefreshError!?State.Record {
+            return State.StreamReadBack.next(&walk.state, io);
         }
     };
 }

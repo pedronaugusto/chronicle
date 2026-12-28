@@ -2791,6 +2791,168 @@ pub const Scan = struct {
     }
 };
 
+/// One segment at a time, read from a record's end to the segment's first
+/// line: what `Scan` reads, the other way. A block of the file and the line
+/// being put together are held at a time. What reads the file holds the
+/// address of what is here, so it stays where it is from `scanBackInto` on.
+pub const BackScan = struct {
+    gpa: Allocator,
+    /// The log's directory, which the log closes.
+    dir: aegis.own.Unowned(Io.Dir),
+    block_bytes: usize,
+    max_record_bytes: usize,
+    /// The segment being read. Null between two, when there is no file.
+    base: ?Seq = null,
+    file: OwnedFile = undefined,
+    reader: Io.File.Reader = undefined,
+    lines: Lines = undefined,
+
+    const Lines = strand.jsonl.Tail(strand.json.Raw);
+
+    /// A line: a record's, valid until the next call, or the segment's first,
+    /// which is the last there is.
+    pub const Read = union(enum) { record: Unparsed, front: Scan.Boundary };
+
+    pub fn deinit(scan: *BackScan, io: Io) void {
+        scan.close(io);
+        scan.* = undefined;
+    }
+
+    /// Let go of the segment.
+    pub fn close(scan: *BackScan, io: Io) void {
+        if (scan.base == null) return;
+        scan.lines.deinit();
+        scan.file.deinit(io);
+        scan.base = null;
+    }
+
+    /// Read segment `base` back from `end`, or from the end of its file.
+    fn open(scan: *BackScan, io: Io, base: Seq, end: ?Bytes) ScanError!void {
+        aegis.assert.invariant(scan.base == null, "the segment before is closed");
+        const file = try scan.dir.get().openFile(io, &segmentName(segment_extension, base), .{});
+        scan.file = .init(file);
+        errdefer scan.file.deinit(io);
+        const limit: Bytes = end orelse .fromRaw(try file.length(io));
+        // Read backwards, a last line with no newline is a line like another;
+        // here it is one that was not finished.
+        const final = limit.sub(.fromRaw(1)) catch return error.TruncatedRecord;
+        var last: [1]u8 = undefined;
+        if (try file.readPositionalAll(io, &last, final.raw()) != 1 or last[0] != '\n') return error.TruncatedRecord;
+        scan.reader = file.reader(io, &.{});
+        scan.lines = try .init(scan.gpa, &scan.reader, .{
+            .end = limit.raw(),
+            .max_line_bytes = .fromRaw(scan.max_record_bytes),
+            .skip_blank = false,
+            .reject_control_bytes = false,
+            .skip_bom = false,
+            .crlf = false,
+            .block_bytes = .fromRaw(scan.block_bytes),
+        });
+        scan.base = base;
+    }
+
+    /// The line before the last one returned.
+    pub fn prev(scan: *BackScan) ScanError!Read {
+        const base = scan.base orelse aegis.assert.never("a segment is open while lines are asked for");
+        const line = (scan.lines.prevRaw() catch |err| switch (err) {
+            error.ReadFailed => return scan.reader.err.?,
+            error.SeekFailed => return scan.reader.seek_err.?,
+            error.Truncated => return error.TruncatedRecord,
+            error.LineTooLong => return error.RecordTooLarge,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.MalformedLine, error.ControlByte, error.MissingSeparator => aegis.assert.never("a raw tail parses nothing, rejects no control byte and has no separator"),
+        }) orelse return error.UnsupportedFormat; // Its first line was refused already.
+        const text: Unparsed = .init(line.line);
+        if (line.offset != 0) return .{ .record = text };
+        const header = try text.parse({}, parseSegmentHeader);
+        if (!readable(header.version) or header.base_seq != base) return error.UnsupportedFormat;
+        return .{ .front = .{ .base_seq = header.base_seq, .root = header.root } };
+    }
+};
+
+/// A walk back with no segment chosen yet.
+pub fn scanBack(log: *const Self) ScanError!BackScan {
+    return .{
+        .gpa = log.gpa,
+        .dir = .of(log.dir.borrow().*),
+        .block_bytes = @max(try values.memory(log.options.read_buffer_size), 1),
+        .max_record_bytes = values.limit(log.options.max_record_bytes),
+    };
+}
+
+/// What is known where a walk back enters a segment.
+pub const BackStart = struct {
+    /// What the record after the one it starts at says is before it.
+    link: ?u32,
+    /// Whether the log begins with this segment.
+    oldest: bool,
+};
+
+/// Arm `scan` at the end of record `seq`, in whichever segment holds it now;
+/// null when none does any more. `linked` asks for the link of the record
+/// after it, one that is there. The index finds the place inside a segment,
+/// with at most an interval of records read past; a segment with no index that
+/// can be read is read from its start. It writes nothing.
+///
+/// Called with the journal's lock held: a segment is found and opened with
+/// nothing moved in between, and an open file stays what it was.
+pub fn scanBackInto(log: *Self, io: Io, scan: *BackScan, seq: Seq, linked: bool) ScanError!?BackStart {
+    const segments = log.segments.items;
+    var at = segments.len;
+    while (at > 0) {
+        at -= 1;
+        if (!values.below(seq, segments[at].base_seq)) break;
+    } else return null;
+    const segment = segments[at];
+    const newest = at + 1 == segments.len;
+    var start: BackStart = .{ .link = null, .oldest = at == 0 };
+    // The writer beside a reader may have written a sealed segment again,
+    // with less in it: it ends where its file does.
+    var end: ?Bytes = if (newest or log.options.access == .write) segment.bytes else null;
+    if (seq != segment.last_seq) {
+        const found = try log.endOf(io, segment, at, seq, linked);
+        end = found.end;
+        start.link = found.link;
+    } else if (linked and !newest) start.link = try log.rootOf(io, segments[at + 1]);
+    scan.close(io);
+    try scan.open(io, segment.base_seq, end);
+    return start;
+}
+
+/// Where record `seq` ends in `segment`, which holds a record after it, and
+/// with `linked` what that one says is before it. A line that is damaged is
+/// passed over: the walk back reads it, and says so.
+fn endOf(log: *Self, io: Io, segment: Segment, at: usize, seq: Seq, linked: bool) ScanError!struct { end: Bytes, link: ?u32 } {
+    const from = try log.indexedOffset(io, at, seq, false) orelse values.no_bytes;
+    var scan = try log.scanOver(&.{segment}, from, .known, null);
+    defer scan.deinit(io);
+    var end: ?Bytes = null;
+    while (try scan.next(io)) |line| {
+        // glint-ignore: Z026 -- the walk back from here reads this line and reports it
+        const record = provenRecord(line) catch continue;
+        if (values.below(record.seq, seq)) continue;
+        if (record.seq == seq) {
+            if (!linked) return .{ .end = scan.position, .link = null };
+            end = scan.position;
+            continue;
+        }
+        return .{ .end = end orelse scan.line_start, .link = (fieldsOf(line) orelse return error.CorruptRecord).backLink() };
+    }
+    return .{ .end = end orelse segment.bytes, .link = null };
+}
+
+/// The checksum `segment` says is before its first record.
+fn rootOf(log: *Self, io: Io, segment: Segment) ScanError!?u32 {
+    var scan = try log.scanOver(&.{segment}, values.no_bytes, .known, null);
+    defer scan.deinit(io);
+    // The header is read on the way to the first record, which is not asked for.
+    const first = scan.next(io);
+    if (scan.takeBoundary()) |boundary| return boundary.root;
+    _ = try first;
+    return null;
+}
+
 /// A `Scan` over `segments`, starting `position` bytes into the first of them.
 fn scanOver(log: *Self, segments: []const Segment, position: Bytes, extent: ScanOptions.Extent, window: ?Window) ScanError!Scan {
     // A follower may have stopped in the old active segment just as the

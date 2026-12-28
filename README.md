@@ -177,7 +177,8 @@ versions only while the stream holds what the caller expected (`.any`, `.no_stre
 and write nothing. A stream's id is 1 to 255
 bytes of printable ASCII without `"` or `\`, so it has one spelling in JSON. Each record
 carries its stream and `StreamVersion` (`s`, `sv`) inside its checksum, and a global
-`replay` sees them in `Record.stream`. `readStream` reads one stream oldest first. Beside
+`replay` sees them in `Record.stream`. `readStream` reads one stream oldest first, and
+`readStreamBack` newest first. Beside
 each sealed segment a stream index (`.sdx`) holds a bloom filter over its streams and each
 stream's records, so a read opens only the segments that may hold the stream; a missing or
 damaged index is rebuilt from its segment. `Options.stream_heads` bounds the stream heads
@@ -217,6 +218,21 @@ again through its `resetFn`. Where the history it needs was compacted away or cu
 `error.HistoryDropped` or `error.HistoryRewritten`, never a fold that is silently partial.
 `follow` returns a reader that goes on as the log grows, across compactions: `wait` waits
 for the next record, and `lost` names the first of those removed before it read them.
+`replayBack` walks the other way, from the newest record or from the one before a sequence
+number, and checks each record, its number and its links as `replay` does:
+
+<!-- BEGIN GENERATED zig build docs -- back -->
+```zig
+// The ten newest records, newest first, with nothing before them read.
+const back = try ledger.replayBack(io, null);
+defer back.deinit(io);
+for (0..10) |_| {
+    const record = try back.next(io) orelse break;
+    try output.print("{}: {t}\n", .{ record.seq.raw(), record.event });
+}
+```
+<!-- END GENERATED -->
+
 Replay records last until the next read, re-arm or replay release. `position`
 and `rearmAt` resume a replay after validating its prior record; changed history can
 yield `StalePosition`. `copySince` returns an independent owned batch from the memory

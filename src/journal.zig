@@ -1395,6 +1395,69 @@ pub fn Journal(comptime Event: type) type {
         /// handed on is checked against the one in front of it.
         const Continuity = continuity.State(Header, ReadError, Log.Scan.Boundary);
 
+        /// What a walk back keeps between records, for the same.
+        const ContinuityBack = continuity.Back(Header, ReadError, Log.Scan.Boundary);
+
+        /// A walk from a record back to the oldest.
+        pub const ReplayBack = struct {
+            journal: *Self,
+            /// As `Replay.decoder`.
+            decoder: Decoder,
+            /// The segment being read, chosen under the lock when the one
+            /// after it is done.
+            scan: Log.BackScan,
+            /// Holds the record `next` last returned, and nothing else.
+            arena: std.heap.ArenaAllocator,
+            run: ContinuityBack,
+            /// Whether the log began with the segment being read when it was
+            /// chosen.
+            oldest: bool = false,
+
+            pub fn deinit(walk: *ReplayBack, io: Io) void {
+                walk.scan.deinit(io);
+                walk.arena.deinit();
+                walk.* = undefined;
+            }
+
+            pub fn next(walk: *ReplayBack, io: Io) ReplayError!?Record {
+                while (true) {
+                    if (walk.scan.base == null and !try walk.chooseSegment(io)) return null;
+                    const line = switch (try walk.scan.prev()) {
+                        .record => |line| line,
+                        .front => |boundary| {
+                            try walk.run.endSegment(boundary, walk.oldest);
+                            walk.scan.close(io);
+                            continue;
+                        },
+                    };
+                    const header = try line.parse({}, parseHeader);
+                    try walk.run.accept(header);
+                    // A stub keeps its place in the sequence, and is no event.
+                    if (header.removed) continue;
+                    _ = walk.arena.reset(.retain_capacity);
+                    return try recordFrom(walk.decoder, walk.arena.allocator(), header, line.readForParse());
+                }
+            }
+
+            /// The segment that holds the next record back, opened at its
+            /// end. False when there is none: the log's first record has been
+            /// read, or what is before the last one read has been dropped.
+            fn chooseSegment(walk: *ReplayBack, io: Io) ReplayError!bool {
+                const wanted = walk.run.expected;
+                if (wanted == values.beginning) return false;
+                var guard = try walk.journal.state.acquire(io);
+                defer guard.deinit(io);
+                const s = guard.value();
+                // Cut since the walk began.
+                if (values.below(s.seq, wanted)) return error.DiscontinuousSeq;
+                const linked = !walk.run.walked and values.below(wanted, s.seq);
+                const start = try s.log.scanBackInto(io, &walk.scan, wanted, linked) orelse return false;
+                walk.oldest = start.oldest;
+                if (walk.run.link == null) walk.run.link = start.link;
+                return true;
+            }
+        };
+
         pub const Replay = struct {
             journal: *Self,
             /// Copied under the journal lock; reading records observes no
@@ -2127,6 +2190,22 @@ pub fn Journal(comptime Event: type) type {
             defer guard.deinit(io);
             const s = guard.value();
             return self.replayFrom(s, io, cursor, .{}, walk);
+        }
+
+        /// A walk from the record before `before` back, or from the newest
+        /// one, made in `walk`, which stays where it is until its `deinit`.
+        pub fn replayBack(self: *Self, io: Io, before: ?Seq, walk: *ReplayBack) ReplayError!void {
+            var guard = try self.state.acquire(io);
+            defer guard.deinit(io);
+            const s = guard.value();
+            const from = if (before) |seq| values.predecessor(seq) orelse values.beginning else s.seq;
+            walk.* = .{
+                .journal = self,
+                .decoder = self.captureDecoder(),
+                .scan = try s.log.scanBack(),
+                .arena = .init(self.gpa),
+                .run = .{ .expected = if (values.below(s.seq, from)) s.seq else from },
+            };
         }
 
         /// `replay`, saying whether the walk may build an index it finds
@@ -3302,26 +3381,41 @@ pub fn Journal(comptime Event: type) type {
             s.streams.heads.put(stream.bytes, .{ .version = head });
         }
 
+        /// A record of a stream, `seq` and `version` naming it, and the
+        /// segment and offset it was found at.
+        const StreamPlace = struct { segment: Seq, offset: Bytes, seq: Seq, version: StreamVersion };
+
+        /// A record's line, the journal's allocator's, and its envelope.
+        const HeldLine = struct { bytes: []u8, header: Header };
+
+        /// The line at `place`, or null when it is not that of the record of
+        /// stream `id` the place names.
+        fn lineAt(self: *Self, s: *State, io: Io, id: []const u8, place: StreamPlace) RefreshError!?HeldLine {
+            const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
+            // Part of a line, or a damaged one, has no header: which of
+            // the two is told by looking the record up again.
+            const parsed = parseHeader({}, bytes) catch null;
+            if (parsed) |header| if (header.in_stream) |in| {
+                if (header.seq == place.seq and in.version == place.version and
+                    std.mem.eql(u8, bytes[in.id.from..in.id.to], id)) return .{ .bytes = bytes, .header = header };
+            };
+            self.gpa.free(bytes);
+            return null;
+        }
+
         /// The records of one stream, oldest first, from a version on.
         pub const StreamRead = struct {
             journal: *Self,
             decoder: Decoder,
             /// Where each record to read is, chosen when the read began, and
             /// looked up again when the journal has moved them.
-            places: std.ArrayList(Place),
+            places: std.ArrayList(StreamPlace),
             next_place: usize,
             /// Holds the record `next` last returned, and nothing else.
             arena: std.heap.ArenaAllocator,
             /// The stream, copied.
             id: [streams.max_id_bytes]u8 = undefined,
             id_len: u8 = 0,
-
-            /// A record of the stream, `seq` and `version` naming it, and the
-            /// segment and offset it was found at.
-            const Place = struct { segment: Seq, offset: Bytes, seq: Seq, version: StreamVersion };
-
-            /// A record's line, the journal's allocator's, and its envelope.
-            const HeldLine = struct { bytes: []u8, header: Header };
 
             pub fn deinit(walk: *StreamRead) void {
                 walk.places.deinit(walk.journal.gpa);
@@ -3347,13 +3441,13 @@ pub fn Journal(comptime Event: type) type {
                             walk.next_place += 1;
                             continue;
                         }
-                        if (try walk.lineAt(s, io, place)) |found| break :line found;
+                        if (try self.lineAt(s, io, walk.streamId(), place)) |found| break :line found;
                         // The files have changed since the place was found.
                         try walk.findAgain(s, io);
                         if (walk.places.items.len == 0) return null;
                         // Found just now, under the same lock: a place whose
                         // line is not the record's is damage.
-                        break :line try walk.lineAt(s, io, walk.places.items[0]) orelse return error.CorruptRecord;
+                        break :line try self.lineAt(s, io, walk.streamId(), walk.places.items[0]) orelse return error.CorruptRecord;
                     };
                     defer self.gpa.free(line.bytes);
                     if (line.header.removed) {
@@ -3369,29 +3463,13 @@ pub fn Journal(comptime Event: type) type {
                 return null;
             }
 
-            /// The line at `place`, or null when it is not that of the record
-            /// the place names.
-            fn lineAt(walk: *StreamRead, s: *State, io: Io, place: Place) RefreshError!?HeldLine {
-                const gpa = walk.journal.gpa;
-                const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
-                // Part of a line, or a damaged one, has no header: which of
-                // the two is told by looking the record up again.
-                const parsed = parseHeader({}, bytes) catch null;
-                if (parsed) |header| if (header.in_stream) |in| {
-                    if (header.seq == place.seq and in.version == place.version and
-                        std.mem.eql(u8, bytes[in.id.from..in.id.to], walk.streamId())) return .{ .bytes = bytes, .header = header };
-                };
-                gpa.free(bytes);
-                return null;
-            }
-
             /// The places left to read, looked up again in the segments as
             /// they are: a record that is gone leaves the read, and one
             /// appended since it began does not join it.
             fn findAgain(walk: *StreamRead, s: *State, io: Io) RefreshError!void {
                 const self = walk.journal;
                 const left = walk.places.items[walk.next_place..];
-                var found: std.ArrayList(Place) = .empty;
+                var found: std.ArrayList(StreamPlace) = .empty;
                 errdefer found.deinit(self.gpa);
                 try self.placesOf(s, io, walk.streamId(), left[0].version, left[0].seq, &found);
                 var kept: usize = 0;
@@ -3450,27 +3528,155 @@ pub fn Journal(comptime Event: type) type {
         /// Where the records of stream `id` from version `start` on are,
         /// oldest first, added to `places`. A segment whose records are all
         /// before `from` is not looked in.
-        fn placesOf(self: *Self, s: *State, io: Io, id: []const u8, start: StreamVersion, from: Seq, places: *std.ArrayList(StreamRead.Place)) RefreshError!void {
+        fn placesOf(self: *Self, s: *State, io: Io, id: []const u8, start: StreamVersion, from: Seq, places: *std.ArrayList(StreamPlace)) RefreshError!void {
             try self.freshStreams(s, io);
             const segments = s.log.segments.items;
-            if (segments.len == 0) return;
+            for (0..segments.len) |at| {
+                if (values.below(segments[at].last_seq, from)) continue;
+                try self.placesIn(s, io, at, id, start, places);
+            }
+        }
+
+        /// `placesOf` for the segment at `at` alone, once the book is fresh.
+        fn placesIn(self: *Self, s: *State, io: Io, at: usize, id: []const u8, start: StreamVersion, places: *std.ArrayList(StreamPlace)) RefreshError!void {
+            const segments = s.log.segments.items;
+            if (at + 1 == segments.len) {
+                for (s.streams.placed.items) |p| {
+                    if (!std.mem.eql(u8, p.id, id) or p.entry.version.compare(start) == .lt) continue;
+                    try places.append(self.gpa, .{ .segment = s.streams.active_base, .offset = p.entry.offset, .seq = p.entry.seq, .version = p.entry.version });
+                }
+                return;
+            }
+            const segment = segments[at];
             const asked: field_index.read.Asked = .exactKey(id);
-            for (segments[0 .. segments.len - 1]) |segment| {
-                if (values.below(segment.last_seq, from)) continue;
-                if (!mayHoldStream(s, segment, &asked)) continue;
-                const index = try self.streamIndex(s, io, segment) orelse continue;
-                defer index.deinit(self.gpa);
-                const section = index.find(id) orelse continue;
-                for (0..section.len()) |i| {
-                    const entry = section.at(i);
-                    if (entry.version.compare(start) == .lt) continue;
-                    try places.append(self.gpa, .{ .segment = segment.base_seq, .offset = entry.offset, .seq = entry.seq, .version = entry.version });
+            if (!mayHoldStream(s, segment, &asked)) return;
+            const index = try self.streamIndex(s, io, segment) orelse return;
+            defer index.deinit(self.gpa);
+            const section = index.find(id) orelse return;
+            for (0..section.len()) |i| {
+                const entry = section.at(i);
+                if (entry.version.compare(start) == .lt) continue;
+                try places.append(self.gpa, .{ .segment = segment.base_seq, .offset = entry.offset, .seq = entry.seq, .version = entry.version });
+            }
+        }
+
+        /// The records of one stream, newest first, from a version back.
+        pub const StreamReadBack = struct {
+            journal: *Self,
+            decoder: Decoder,
+            /// Where the stream's records of one segment left to read are,
+            /// oldest first. Empty between two segments, and when the journal
+            /// has moved them.
+            places: std.ArrayList(StreamPlace) = .empty,
+            /// Only a record before both is left to read: the last one read,
+            /// or where the read began.
+            version: ?StreamVersion,
+            seq: Seq,
+            /// Holds the record `next` last returned, and nothing else.
+            arena: std.heap.ArenaAllocator,
+            /// The stream, copied.
+            id: [streams.max_id_bytes]u8 = undefined,
+            id_len: u8,
+
+            pub fn deinit(walk: *StreamReadBack) void {
+                walk.places.deinit(walk.journal.gpa);
+                walk.arena.deinit();
+                walk.* = undefined;
+            }
+
+            /// The record before the last one returned, or null at the
+            /// stream's truncation point, or where what is before has been
+            /// dropped. As in a read forwards, one the journal has moved is
+            /// found where it is now, and a call after one that failed reads
+            /// the same record.
+            pub fn next(walk: *StreamReadBack, io: Io) RefreshError!?Record {
+                const self = walk.journal;
+                while (true) {
+                    const line: HeldLine = line: {
+                        var guard = try self.state.acquire(io);
+                        defer guard.deinit(io);
+                        const s = guard.value();
+                        var looked = false;
+                        while (true) {
+                            if (walk.places.items.len == 0) {
+                                if (!try walk.lookBack(s, io)) return null;
+                                looked = true;
+                            }
+                            const place = walk.places.items[walk.places.items.len - 1];
+                            // Truncated since: so is every one before it.
+                            if (place.version.compare(s.streams.truncation(walk.streamId())) == .lt) return null;
+                            if (try self.lineAt(s, io, walk.streamId(), place)) |found| break :line found;
+                            // Found just now, under the same lock: a place
+                            // whose line is not the record's is damage.
+                            if (looked) return error.CorruptRecord;
+                            walk.places.clearRetainingCapacity();
+                        }
+                    };
+                    defer self.gpa.free(line.bytes);
+                    if (!line.header.removed) {
+                        _ = walk.arena.reset(.retain_capacity);
+                        const stored = try walk.arena.allocator().dupe(u8, line.bytes);
+                        const record = try recordFrom(walk.decoder, walk.arena.allocator(), line.header, stored);
+                        walk.passed();
+                        return record;
+                    }
+                    walk.passed();
                 }
             }
-            for (s.streams.placed.items) |p| {
-                if (!std.mem.eql(u8, p.id, id) or p.entry.version.compare(start) == .lt) continue;
-                try places.append(self.gpa, .{ .segment = s.streams.active_base, .offset = p.entry.offset, .seq = p.entry.seq, .version = p.entry.version });
+
+            fn passed(walk: *StreamReadBack) void {
+                const place = walk.places.pop() orelse aegis.assert.never("the record read is the last of the places left");
+                walk.version = place.version;
+                walk.seq = place.seq;
             }
+
+            /// The places of the newest segment with a record of the stream
+            /// left to read. False when there is none.
+            fn lookBack(walk: *StreamReadBack, s: *State, io: Io) RefreshError!bool {
+                const self = walk.journal;
+                try self.freshStreams(s, io);
+                const floor = s.streams.truncation(walk.streamId());
+                if (walk.version) |version| if (version.compare(floor) != .gt) return false;
+                var at = s.log.segments.items.len;
+                while (at > 0) {
+                    at -= 1;
+                    if (!values.below(s.log.segments.items[at].base_seq, walk.seq)) continue;
+                    errdefer walk.places.clearRetainingCapacity();
+                    try self.placesIn(s, io, at, walk.streamId(), floor, &walk.places);
+                    var left = walk.places.items.len;
+                    while (left > 0 and !walk.isLeft(walk.places.items[left - 1])) left -= 1;
+                    walk.places.shrinkRetainingCapacity(left);
+                    if (left != 0) return true;
+                }
+                return false;
+            }
+
+            fn isLeft(walk: *const StreamReadBack, place: StreamPlace) bool {
+                if (!values.below(place.seq, walk.seq)) return false;
+                const version = walk.version orelse return true;
+                return place.version.compare(version) == .lt;
+            }
+
+            fn streamId(walk: *const StreamReadBack) []const u8 {
+                return walk.id[0..walk.id_len];
+            }
+        };
+
+        /// Read `stream` from the version before `before` back, or from its
+        /// newest now, into `walk`, which is the caller's to `deinit`.
+        pub fn readStreamBack(self: *Self, io: Io, stream: Stream, before: ?StreamVersion, walk: *StreamReadBack) Io.Cancelable!void {
+            var guard = try self.state.acquire(io);
+            defer guard.deinit(io);
+            walk.* = .{
+                .journal = self,
+                .decoder = self.captureDecoder(),
+                .version = before,
+                // One appended from here on is not among them.
+                .seq = values.following(guard.value().seq),
+                .arena = .init(self.gpa),
+                .id_len = @intCast(stream.bytes.len),
+            };
+            @memcpy(walk.id[0..stream.bytes.len], stream.bytes);
         }
 
         /// The newest version of stream `id`: the active segment's, else the

@@ -56,6 +56,19 @@ fn trim(ledger: *Ledger, io: std.Io, a_month_ago: chronicle.Time) !u64 {
     return dropped;
 }
 
+/// What a program shows of its journal first: the newest records.
+fn newest(ledger: *Ledger, io: std.Io, output: *std.Io.Writer) !void {
+    // --- README:back ---
+    // The ten newest records, newest first, with nothing before them read.
+    const back = try ledger.replayBack(io, null);
+    defer back.deinit(io);
+    for (0..10) |_| {
+        const record = try back.next(io) orelse break;
+        try output.print("{}: {t}\n", .{ record.seq.raw(), record.event });
+    }
+    // --- README:back ---
+}
+
 pub fn main() !void {
     var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = safe_allocator.deinit();
@@ -130,6 +143,7 @@ pub fn main() !void {
     if (readers.items().len != 0) return error.UnexpectedReader;
     if (restored.totals.cents != balances.totals.cents) return error.FoldMismatch;
     if (last != chronicle.Seq.fromRaw(3)) return error.UnexpectedSequence;
+    try newest(reopened, io, output);
     // One segment, which is the newest, so nothing goes.
     if (try trim(reopened, io, .fromRaw(0)) != 0) return error.UnexpectedDrop;
     try output.flush();
