@@ -56,6 +56,17 @@ fn trim(ledger: *Ledger, io: std.Io, a_month_ago: chronicle.Time) !u64 {
     return dropped;
 }
 
+/// What a program that keeps a stream an account shows of them all.
+fn accounts(gpa: std.mem.Allocator, ledger: *Ledger, io: std.Io, output: *std.Io.Writer) !void {
+    // --- README:streams ---
+    const held = try ledger.streams(gpa, io);
+    defer held.deinit();
+    for (held.items()) |span| {
+        try output.print("{s}: {} to {}\n", .{ span.stream.bytes, span.first.raw(), span.newest.raw() });
+    }
+    // --- README:streams ---
+}
+
 /// A journal whose appends do not each wait for the disk.
 fn hurry(gpa: std.mem.Allocator, io: std.Io, path: []const u8, now: chronicle.Time) !void {
     // --- README:every ---
@@ -160,6 +171,7 @@ pub fn main() !void {
     if (restored.totals.cents != balances.totals.cents) return error.FoldMismatch;
     if (last != chronicle.Seq.fromRaw(3)) return error.UnexpectedSequence;
     try newest(reopened, io, output);
+    try accounts(gpa, reopened, io, output);
     try hurry(gpa, io, "chronicle-example/hurried", .fromRaw(0));
     // One segment, which is the newest, so nothing goes.
     if (try trim(reopened, io, .fromRaw(0)) != 0) return error.UnexpectedDrop;

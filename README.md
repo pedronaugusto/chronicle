@@ -201,6 +201,19 @@ stream's records, so a read opens only the segments that may hold the stream; a 
 damaged index is rebuilt from its segment. `Options.stream_heads` bounds the stream heads
 kept in memory.
 
+`streams` lists the streams a journal holds, from those indexes and with no record read. A
+stream whose records are all gone is in it, `first` one past `newest`:
+
+<!-- BEGIN GENERATED zig build docs -- streams -->
+```zig
+const held = try ledger.streams(gpa, io);
+defer held.deinit();
+for (held.items()) |span| {
+    try output.print("{s}: {} to {}\n", .{ span.stream.bytes, span.first.raw(), span.newest.raw() });
+}
+```
+<!-- END GENERATED -->
+
 `truncateStreamBefore` makes a stream's older records unreadable at once and durably; the
 stream keeps its version. The next `compact` rewrites the segments holding them, replacing
 each record with a stub: its place in the sequence and in its stream, a checksum of its

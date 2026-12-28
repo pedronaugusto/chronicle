@@ -686,6 +686,39 @@ pub fn Journal(comptime Event: type) type {
             }
         };
 
+        /// A stream the journal holds and the versions of it: what `streams`
+        /// lists.
+        pub const HeldStream = State.HeldStream;
+
+        /// An owned list of the streams a journal holds. Independent of the
+        /// journal and its lifetime. Keep its pointer and release the owner
+        /// exactly once with `deinit`, before the allocator passed to
+        /// `streams`. Every pointer alias and item borrow becomes invalid on
+        /// release.
+        pub const Streams = struct {
+            /// Private: the listing, where `streams` made it. It stays here:
+            /// its ids are its own arena's.
+            state: State.StreamList,
+
+            fn inner(list: *const Streams) *const State.StreamList {
+                return &list.state;
+            }
+
+            /// The streams at the time of the listing, in the order of their
+            /// ids' bytes. The slice and ids last until `deinit`.
+            pub fn items(list: *const Streams) []const HeldStream {
+                return list.inner().items;
+            }
+
+            /// Release the owner, the list and every id together. Call only
+            /// after every user of this list has finished.
+            pub fn deinit(list: *Streams) void {
+                const gpa = list.state.arena.child_allocator;
+                list.state.deinit();
+                gpa.destroy(list);
+            }
+        };
+
         /// Open the journal directory at `path`, creating it if it is not
         /// there, and read back the newest records.
         ///
@@ -949,6 +982,29 @@ pub fn Journal(comptime Event: type) type {
         /// Safe to call from any task or thread.
         pub fn streamVersion(self: *Self, io: Io, stream: Stream) RefreshError!StreamVersion {
             return State.streamVersion(self.inner(), io, stream);
+        }
+
+        /// Every stream the journal holds, with `first`, the oldest version
+        /// `readStream` may start at, and `newest`, the version of its newest
+        /// record.
+        ///
+        /// A stream whose records have all been truncated, compacted or
+        /// dropped is in the list, its `first` one past its `newest`: it keeps
+        /// its version, and the next append into it takes `first`. A
+        /// `.first` of 1 is a stream that has lost nothing.
+        ///
+        /// It reads each sealed segment's stream index once, one missing or
+        /// damaged being rebuilt from its segment, and no record. The memory
+        /// is an entry and an id a stream, through `gpa`; release the list
+        /// with `Streams.deinit`. It remains valid after the journal closes.
+        /// Appends wait while the indexes are read.
+        ///
+        /// Safe to call from any task or thread, except from inside a sink.
+        pub fn streams(self: *Self, gpa: Allocator, io: Io) RefreshError!*Streams {
+            const list = try gpa.create(Streams);
+            errdefer gpa.destroy(list);
+            try State.listStreams(self.inner(), gpa, io, &list.state);
+            return list;
         }
 
         /// The records of `stream` from version `from` on, oldest first:

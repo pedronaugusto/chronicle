@@ -8,6 +8,7 @@ test {
     _ = @import("append_test.zig");
     _ = @import("group_test.zig");
     _ = @import("every_test.zig");
+    _ = @import("list_test.zig");
     _ = @import("snapshot_test.zig");
     _ = @import("sinks_test.zig");
     _ = @import("follow_test.zig");

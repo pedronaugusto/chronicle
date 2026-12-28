@@ -3418,6 +3418,94 @@ pub fn Journal(comptime Event: type) type {
             return self.streamHead(guard.value(), io, stream.bytes);
         }
 
+        pub const HeldStream = struct {
+            /// Its id is owned by the `StreamList` it came in.
+            stream: Stream,
+            first: StreamVersion,
+            newest: StreamVersion,
+        };
+
+        /// Only the streams facade hands out access to this state.
+        pub const StreamList = struct {
+            items: []const HeldStream,
+            arena: std.heap.ArenaAllocator,
+
+            pub fn deinit(list: *StreamList) void {
+                list.arena.deinit();
+                list.* = undefined;
+            }
+        };
+
+        /// What `listStreams` has found of each stream so far, by id. The ids
+        /// are the list's.
+        const Spans = struct {
+            gpa: Allocator,
+            ids: Allocator,
+            map: std.array_hash_map.String(Kept) = .empty,
+
+            const Kept = struct { first: StreamVersion, newest: StreamVersion };
+
+            /// Stream `id` holds records from version `first` to `newest`.
+            fn add(spans: *Spans, id: []const u8, first: StreamVersion, newest: StreamVersion) Allocator.Error!void {
+                if (spans.map.getPtr(id)) |span| {
+                    span.* = .{ .first = values.lesser(span.first, first), .newest = values.greater(span.newest, newest) };
+                    return;
+                }
+                try spans.map.put(spans.gpa, try spans.ids.dupe(u8, id), .{ .first = first, .newest = newest });
+            }
+
+            /// Stream `id` is read from version `point` on, whatever it holds,
+            /// and stands no lower than just before it.
+            fn raise(spans: *Spans, id: []const u8, point: StreamVersion) Allocator.Error!void {
+                const below_point = point.predecessor() catch return;
+                if (spans.map.getPtr(id)) |span| {
+                    span.* = .{ .first = values.greater(span.first, point), .newest = values.greater(span.newest, below_point) };
+                    return;
+                }
+                if (below_point == no_version) return;
+                try spans.map.put(spans.gpa, try spans.ids.dupe(u8, id), .{ .first = point, .newest = below_point });
+            }
+        };
+
+        /// Lists into `list`, which stays where it is until its `deinit`: the
+        /// ids are its arena's.
+        pub fn listStreams(self: *Self, gpa: Allocator, io: Io, list: *StreamList) RefreshError!void {
+            list.* = .{ .items = &.{}, .arena = .init(gpa) };
+            errdefer list.deinit();
+            const a = list.arena.allocator();
+            var spans: Spans = .{ .gpa = gpa, .ids = a };
+            defer spans.map.deinit(gpa);
+            {
+                var guard = try self.state.acquire(io);
+                defer guard.deinit(io);
+                const s = guard.value();
+                try self.freshStreams(s, io);
+                const segments = s.log.segments.items;
+                for (segments, 1..) |segment, n| {
+                    // The newest one's are in the book.
+                    if (n == segments.len) break;
+                    const index = try self.streamIndex(s, io, segment) orelse continue;
+                    defer index.deinit(self.gpa);
+                    var it = index.iterator();
+                    while (it.next()) |section| try spans.add(section.id, section.at(0).version, section.last().version);
+                }
+                for (s.streams.placed.items) |p| try spans.add(p.id, p.entry.version, p.entry.version);
+                // Last: a point is over whatever records are left below it.
+                var points = s.streams.truncations.iterator();
+                while (points.next()) |point| try spans.raise(point.key_ptr.*, point.value_ptr.*);
+            }
+            const items = try a.alloc(HeldStream, spans.map.count());
+            for (items, spans.map.keys(), spans.map.values()) |*item, id, span| {
+                item.* = .{ .stream = Stream.of(id) catch return error.CorruptRecord, .first = span.first, .newest = span.newest };
+            }
+            std.sort.pdq(HeldStream, items, {}, struct {
+                fn before(_: void, x: HeldStream, y: HeldStream) bool {
+                    return std.mem.order(u8, x.stream.bytes, y.stream.bytes) == .lt;
+                }
+            }.before);
+            list.items = items;
+        }
+
         /// Make `stream`'s records below version `before` unreadable now:
         /// `readStream` starts at `before`, and one asked to start below it
         /// is `error.StreamCompacted`. The next `compact` removes their
