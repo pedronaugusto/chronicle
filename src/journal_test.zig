@@ -969,7 +969,7 @@ test "a corrupt or discontinuous line is refused" {
         .{ .seq = 4, .ev = removed },
     });
     try ws.root.deleteFile(io, try ws.segment(1));
-    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{ .on_missing = .accept }));
+    try expect.failure(error.DiscontinuousSeq, Journal.open(testing.allocator, io, ws.path, .{}));
 
     // A segment whose records disagree with the name it is under: a cursor
     // into it would point at a record that is not there.
@@ -6490,8 +6490,8 @@ test "a journal written before reads as written, and its records are written aga
 
         // Cut back to the second record and append the rest again: the
         // chain is the one already on the disk, so every byte after the cut
-        // — the records, and the headers the rotations write — is the same
-        // byte as before.
+        // is the same byte as before, but that the header a rotation writes
+        // says besides where the log began.
         try journal.truncateAfter(io, Seq.fromRaw(2));
         try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
         try testing.expect(!ws.exists(try ws.segment(4)));
@@ -6503,7 +6503,11 @@ test "a journal written before reads as written, and its records are written aga
         journal.deinit(io);
     }
     for (written_before.segments) |segment| {
-        try testing.expectEqualStrings(segment.bytes, try ws.read(try ws.segment(segment.base)));
+        const root_at = std.mem.find(u8, segment.bytes, "\"root\":").?;
+        const said = if (segment.base == 1) "" else "\"oldest\":1,";
+        const expected = try std.mem.concat(testing.allocator, u8, &.{ segment.bytes[0..root_at], said, segment.bytes[root_at..] });
+        defer testing.allocator.free(expected);
+        try testing.expectEqualStrings(expected, try ws.read(try ws.segment(segment.base)));
     }
 }
 
@@ -7217,6 +7221,8 @@ const framing_examples = [_][]const u8{
     "{\"chronicle\":3,\"base\":1,\"root\":0}\n",
     "{\"chronicle\":4,\"base\":1,\"root\":0}\n",
     "{\"chronicle\":1,\"base\":9,\"root\":0}\n",
+    "{\"chronicle\":1,\"base\":9,\"oldest\":1,\"root\":0}\n",
+    "{\"chronicle\":1,\"base\":1,\"oldest\":1,\"root\":0}\n",
     "{\"chronicle\":1,\"base\":1}\n",
     "{\"seq\":1,\"at\":1,\"v\":1,\"ev\":{}}\n",
     "chronicle\n",
@@ -7924,8 +7930,7 @@ fn fuzzRecords(_: void, c: *shakedown.Case) anyerror!void {
     var planned: [12]Planned = undefined;
     var n: usize = 0;
     const base: u64 = gen.intRange(s, u8, 1, 3);
-    const root = gen.intRange(s, u32, 0, 1);
-    var written: Handwritten = if (base == 1) try .init(base, root) else try .initStart(base, root);
+    var written: Handwritten = try .init(base, gen.intRange(s, u32, 0, 1));
     defer written.deinit();
     var well_formed = true;
     var refused = false;

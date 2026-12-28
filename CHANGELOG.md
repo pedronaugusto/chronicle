@@ -8,10 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- A segment the log may begin at is format 3: the oldest one a `compact`, a `retain` or a `dropSegmentsBefore` keeps says in its header that what was before it was dropped on purpose. chronicle 0.13 and older refuse such a journal with `UnsupportedFormat`. A journal nothing was ever dropped from is written as before, and they read it.
-- An existing journal whose start was dropped by chronicle 0.13 or older says nothing of it, and is refused with `HistoryMissing`, as one that lost its first files is. Open it once for writing with `.on_missing = .accept`: it then says where it begins, and every later open takes it. A journal that starts at record 1 opens as it did.
+- A segment the log may begin at is format 3: the oldest one a `compact`, a `retain` or a `dropSegmentsBefore` keeps says in its header that what was before it was dropped on purpose. chronicle 0.13 and older refuse such a journal with `UnsupportedFormat`. They read a journal nothing was dropped from.
+- A journal that lost the files it began with is refused with `HistoryMissing`: each segment a rotation begins says in its header where the log began then (`oldest`, which older versions read past), so a log that starts later, with no segment saying that it may, has lost what is in between. `.on_missing = .accept` opens what is left. An existing journal opens as it did, one whose start chronicle 0.13 or older dropped too: it cannot say why it starts where it does, and its `Status.history` is `.unknown` until something more is dropped from it or a writer opens it once with `.accept`. One that this version has written to, and 0.13 or older then dropped from, is refused until it is opened so.
 - `Sync` is a tagged union, for the limits of its new member `every`: `.always`, `.on_segment` and `.never` are written as before, and an exhaustive `switch` needs the member. (`Options.sync`, `Journal(Event).Options`.)
-- `Journal(Event).Status` has the field `durable`.
+- `Journal(Event).Status` has the fields `durable` and `history`.
 - `HistoryMissing` joins the errors of an open, and so every set that holds them: `Journal(Event).RefreshError`, `Journal(Event).OpenError`, `Journal(Event).LoadSnapshotError`, `Journal(Event).ReconcileError`, `Journal(Event).StreamReadError`, `Journal(Event).TruncateStreamError`, `Journal(Event).SeekError`, `Journal(Event).CompactError`, `Journal(Event).DropError`, `Journal(Event).TruncateError` and `Journal(Event).BackupError`.
 
 ### Added
@@ -21,7 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Options.sync = .{ .every = .{ .records, .bytes, .after } }` (`Every`, `Duration`): a sync as soon as so many records or bytes wait for one, or the oldest has waited so long. `Appended.durable` says whether a record was durable as its append returned, `Status.durable` which is the newest that is, `Journal(Event).sync(io)` makes all of them, and `Journal(Event).keepSynced(io)` holds the journal to `after` between appends in a task of the caller's (`Journal(Event).SyncError`).
 - `Journal(Event).replayBack(io, before)` walks the log from a record, or from the newest, back to the oldest, and `Journal(Event).readStreamBack(io, stream, before)` one stream. They prove what `replay` and `readStream` prove and report damage as they do, and read only as far back as they are asked for.
 - `Journal(Event).streams(gpa, io)` lists the streams a journal holds (`Journal(Event).Streams`), each with its newest version and the first one a read may start at (`Journal(Event).HeldStream`), from the stream indexes and without reading a record.
-- `Options.on_missing` (`OnMissing`): whether a log that starts after record 1 and does not say why is refused, the default, or taken as it is.
+- `Options.on_missing` (`OnMissing`): whether a log that lost the files it began with is refused, the default, or taken as it is. `Status.history` (`History`) says of the records before the oldest that there were none, that they were dropped on purpose, or that the log does not know.
 
 ### Changed
 

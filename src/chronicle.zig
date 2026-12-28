@@ -97,9 +97,12 @@ pub const StreamAt = implementation.StreamAt;
 /// finish — the normal shape of a crash during `append`.
 pub const OnTruncated = Log.OnTruncated;
 
-/// What `Journal.open` does with a log that starts after its first record and
-/// does not say that what was before was dropped on purpose.
+/// What `Journal.open` does with a log that has lost the files it began with.
 pub const OnMissing = Log.OnMissing;
+
+/// What a log says of the records before the oldest it holds
+/// (`Journal(Event).Status.history`).
+pub const History = Log.History;
 
 /// What `Journal.retain` keeps of a log.
 pub const Retention = Log.Retention;
@@ -415,12 +418,12 @@ pub fn Journal(comptime Event: type) type {
         /// * `Locked` — another process holds this journal's write lock. It is
         ///   the answer a second writer gets, instead of two writers
         ///   interleaving half-records.
-        /// * `HistoryMissing` — the oldest segment does not start at record 1,
-        ///   and nothing in the log says that what was before it was dropped
-        ///   on purpose: files at its start are gone. A backup has them.
-        ///   `Options.on_missing = .accept` opens what is left, and is how a
-        ///   log whose start chronicle 0.13 or before dropped is opened the
-        ///   first time.
+        /// * `HistoryMissing` — the log once began before its oldest segment,
+        ///   and nothing in it says that what was in between was dropped on
+        ///   purpose: files at its start are gone. A backup has them.
+        ///   `Options.on_missing = .accept` opens what is left. A log
+        ///   that chronicle 0.13 or before dropped the start of cannot say
+        ///   either, and opens: its `Status.history` is `.unknown`.
         /// * `ReadOnly` — `Options.access` is `.read` and something would have
         ///   had to be written.
         /// * `IndexIntervalTooLarge` — `Options.index_interval_bytes` cannot
@@ -1188,7 +1191,7 @@ pub fn Journal(comptime Event: type) type {
         /// the first `next`, under the journal's lock, as each segment is
         /// opened when the walk comes to it.
         ///
-        /// A `compact` or a `dropSegmentsBefore` beside it does not disturb it:
+        /// A `compact`, a `retain` or a `dropSegmentsBefore` beside it does not disturb it:
         /// it goes on where the records are now, and ends at the oldest the log
         /// still holds. A `truncateAfter` that cuts the records it was to read
         /// next ends it with `DiscontinuousSeq`. On a `.read` journal, a
@@ -1504,9 +1507,8 @@ pub fn Journal(comptime Event: type) type {
         /// The oldest sequence number the log still holds — 1 until a `compact`
         /// or a `dropSegmentsBefore` drops a prefix, and one past `lastSeq` on
         /// a log with no records in it. Compare it against a cursor to see what
-        /// a reader has missed for good. A log that opened with this past 1 says
-        /// itself that what was before was dropped on purpose, unless it was
-        /// opened with `Options.on_missing = .accept`.
+        /// a reader has missed for good. Past 1, `Status.history` tells whether the
+        /// log says that what was before was dropped on purpose.
         /// Safe to call from any task or thread, except from inside a sink.
         pub fn oldestSeq(self: *Self, io: Io) Io.Cancelable!Seq {
             return State.oldestSeq(self.inner(), io);
@@ -1719,7 +1721,8 @@ pub fn Journal(comptime Event: type) type {
         /// that the log begins at it, durably and under every `Options.sync`:
         /// what tells a log that was cut on purpose from one that lost files,
         /// which an open refuses (`HistoryMissing`). chronicle 0.13 and before
-        /// refuse such a log, by name.
+        /// refuse such a log, by name. `Status.history` is `.dropped` from
+        /// then on.
         ///
         /// The records that survive keep their sequence numbers. A cursor from
         /// before the cut yields what is left, and `Batch.complete()` is how a

@@ -108,21 +108,29 @@ pub const SegmentHeader = struct {
     /// a compaction carry the chain across, so the link is unbroken where the
     /// records are.
     root: u32,
+    /// The first record the log held when a rotation began this segment: what
+    /// was lost shows by it once the log starts later and no segment says that
+    /// it may (`checkStart`). Null in the first segment of all, in one that
+    /// says the log may begin at it, and in what chronicle 0.13 and before
+    /// wrote, which read past it.
+    oldest: ?Seq = null,
 
-    /// The line, without its newline. Long enough for twenty digits of `base`
-    /// and ten of `root`.
-    pub fn line(header: SegmentHeader, buffer: *[96]u8) []const u8 {
-        // Three unsigned integers of at most twenty digits and the members'
-        // fixed punctuation fit the buffer whatever their values.
+    /// The line, without its newline. A version of one digit, twenty for each
+    /// of `base` and `oldest`, ten for `root` and the members' punctuation are
+    /// 91 bytes.
+    pub fn line(header: SegmentHeader, buffer: *[longest_header.raw()]u8) []const u8 {
+        aegis.assert.invariant(readable(header.version), "a segment is written in a format this version reads");
         var end: usize = 0;
-        for ([_]struct { []const u8, u64 }{
+        for ([_]struct { []const u8, ?u64 }{
             .{ "{\"chronicle\":", header.version },
             .{ ",\"base\":", header.base_seq.raw() },
+            .{ ",\"oldest\":", if (header.oldest) |oldest| oldest.raw() else null },
             .{ ",\"root\":", header.root },
         }) |member| {
+            const number = member[1] orelse continue;
             @memcpy(buffer[end..][0..member[0].len], member[0]);
             end += member[0].len;
-            end += std.fmt.printInt(buffer[end..], member[1], 10, .lower, .{});
+            end += std.fmt.printInt(buffer[end..], number, 10, .lower, .{});
         }
         buffer[end] = '}';
         return buffer[0 .. end + 1];
@@ -132,6 +140,7 @@ pub const SegmentHeader = struct {
 const SegmentHead = struct {
     version: u32,
     root: u32,
+    oldest: ?Seq,
     header_bytes: Bytes,
     /// Where the version is in the file: one digit, for every version read.
     version_at: Bytes,
@@ -152,11 +161,11 @@ fn parseSegmentHeader(_: void, line: []const u8) error{UnsupportedFormat}!Segmen
 fn readHeaderLine(_: void, line: []const u8) error{UnsupportedFormat}!ReadHeader {
     var members: strand.json.Members = undefined;
     members.init(line, .{ .limits = .sized(line.len) });
-    var found: struct { chronicle: ?[]const u8 = null, base: ?[]const u8 = null, root: ?[]const u8 = null } = .{};
+    var found: struct { chronicle: ?[]const u8 = null, base: ?[]const u8 = null, root: ?[]const u8 = null, oldest: ?[]const u8 = null } = .{};
     var version_at: usize = 0;
     while (members.next() catch return error.UnsupportedFormat) |member| {
         if (member.is("chronicle")) version_at = member.value_start;
-        inline for (.{ "chronicle", "base", "root" }) |name| {
+        inline for (.{ "chronicle", "base", "root", "oldest" }) |name| {
             if (member.is(name)) {
                 if (@field(found, name) != null) return error.UnsupportedFormat;
                 @field(found, name) = member.value;
@@ -164,12 +173,22 @@ fn readHeaderLine(_: void, line: []const u8) error{UnsupportedFormat}!ReadHeader
         }
     }
     _ = members.finish() catch return error.UnsupportedFormat;
-    const base = envelopes.integerOf(i64, found.base orelse return error.UnsupportedFormat) orelse return error.UnsupportedFormat;
+    const base_seq = try seqOf(found.base orelse return error.UnsupportedFormat);
+    const oldest = if (found.oldest) |text| try seqOf(text) else null;
+    // A rotation begins a segment after a record of one before it.
+    if (oldest) |first| if (first == values.beginning or !values.below(first, base_seq)) return error.UnsupportedFormat;
     return .{ .version_at = version_at, .header = .{
         .version = envelopes.integerOf(u32, found.chronicle orelse return error.UnsupportedFormat) orelse return error.UnsupportedFormat,
-        .base_seq = .fromRaw(aegis.int.cast(u64, base) catch return error.UnsupportedFormat),
+        .base_seq = base_seq,
         .root = envelopes.integerOf(u32, found.root orelse return error.UnsupportedFormat) orelse return error.UnsupportedFormat,
+        .oldest = oldest,
     } };
+}
+
+/// The record number a header's member is.
+fn seqOf(text: []const u8) error{UnsupportedFormat}!Seq {
+    const number = envelopes.integerOf(i64, text) orelse return error.UnsupportedFormat;
+    return .fromRaw(aegis.int.cast(u64, number) catch return error.UnsupportedFormat);
 }
 
 /// What to do with a commit the previous writer did not finish, at the end of
@@ -194,18 +213,32 @@ pub const OnTruncated = enum {
     drop,
 };
 
-/// What to do with a log whose oldest segment does not start at record 1 and
-/// does not say that what was before it was dropped on purpose, as a
-/// `compact`, a `retain` or a `dropSegmentsBefore` has it say.
+/// What to do with a log that has lost the files it began with: its segments
+/// say that it once began before the oldest of them, and none says that what is
+/// gone was dropped on purpose, as a `compact`, a `retain` or a
+/// `dropSegmentsBefore` has it say.
 pub const OnMissing = enum {
-    /// Refuse it, `error.HistoryMissing`: files at the start of the log are
-    /// gone, and nothing here removed them.
+    /// Refuse it: `error.HistoryMissing`.
     fail,
     /// Take the log from where it does begin. A writer has the oldest segment
-    /// say that it begins there, so the next open need not be told. It is also
-    /// how a log that chronicle 0.13 or before dropped the start of is opened
-    /// the first time.
+    /// say that it begins there, so the next open need not be told. It has a
+    /// log whose history is `.unknown` say so too.
     accept,
+};
+
+/// What a log says of the records before the oldest it holds.
+pub const History = enum {
+    /// It begins at record 1: there were none.
+    whole,
+    /// They were dropped on purpose, by a `compact`, a `retain` or a
+    /// `dropSegmentsBefore`, or an open with `OnMissing.accept` took the log
+    /// without them.
+    dropped,
+    /// It begins after record 1 and does not say why. Chronicle 0.13 and
+    /// before left no word of what they dropped, so one of theirs is this
+    /// until something more is dropped from it, or a writer opens it once with
+    /// `OnMissing.accept`; so is a log a reader opened with that.
+    unknown,
 };
 
 /// How often the bytes an append wrote are made durable.
@@ -416,10 +449,10 @@ pub const Segment = struct {
     /// How many bytes the file's first line takes, newline included: where
     /// the records start.
     header_bytes: Bytes,
-    /// Whether its header said, when `load` read it, that the log may begin
-    /// here (`start_format`). Kept for sealed segments alone: of the newest
-    /// `checkStart` asks the file.
+    /// Whether its header says that the log may begin here (`start_format`).
     begins: bool = false,
+    /// `SegmentHeader.oldest`.
+    oldest: ?Seq = null,
     /// Its file as a reader's last `load` found it, before it read what the
     /// file holds (`keepProven`). Null where that does not tell the file from
     /// one put in its place since.
@@ -658,6 +691,9 @@ rotate_requested: bool = false,
 /// two agree again, and left standing by a failure in between. Until a
 /// `reload` gets to its end nothing may be appended, dropped or copied by it.
 rearranging: bool = false,
+/// Whether a segment says that what was before the log was dropped on purpose
+/// (`checkStart`, `markStart`).
+start_said: bool = false,
 /// The length the newest segment was found with, where its index says that a
 /// sync of those bytes returned and is of those records; null where it does
 /// not (`isAsClosed`).
@@ -940,10 +976,12 @@ fn load(log: *Self, io: Io) OpenError!void {
     std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
     defer known.deinit(log.gpa);
     const chain = log.chain;
+    const start_said = log.start_said;
     errdefer {
         log.closeActive(io);
         std.mem.swap(std.ArrayList(Segment), &known, &log.segments);
         log.chain = chain;
+        log.start_said = start_said;
     }
     // What an earlier load found and nobody settled is found again.
     log.pending.clearRetainingCapacity();
@@ -1105,6 +1143,7 @@ fn describeSealedSegments(log: *Self, io: Io, segments: []Segment) OpenError!voi
                 segment.bytes = file.bytes;
                 segment.header_bytes = file.header_bytes;
                 segment.begins = file.begins;
+                segment.oldest = file.oldest;
                 segment.last_seq = index.indexed.last_seq;
                 segment.times = index.indexed.times;
                 segment.index = .{ .good = index.indexed };
@@ -1119,6 +1158,7 @@ const CleanSegmentFile = struct {
     bytes: Bytes,
     header_bytes: Bytes,
     begins: bool,
+    oldest: ?Seq,
 };
 
 fn inspectCleanSegmentFile(dir: Io.Dir, io: Io, base_seq: Seq, proof: *?CleanSegmentFile) Io.Cancelable!void {
@@ -1139,7 +1179,7 @@ fn tryInspectCleanSegmentFile(dir: Io.Dir, io: Io, base_seq: Seq) Io.Cancelable!
     });
     if (length == values.no_bytes) return null;
 
-    var raw: [96]u8 = undefined;
+    var raw: [longest_header.raw()]u8 = undefined;
     const want = @min(raw.len, values.limit(length));
     const read = file.readPositionalAll(io, raw[0..want], 0) catch |e| {
         try cancelOf(e);
@@ -1149,7 +1189,7 @@ fn tryInspectCleanSegmentFile(dir: Io.Dir, io: Io, base_seq: Seq) Io.Cancelable!
     const newline = std.mem.findScalar(u8, raw[0..want], '\n') orelse return null;
     const head = parseSegmentHeader({}, raw[0..newline]) catch return null;
     if (!readable(head.version) or head.base_seq != base_seq) return null;
-    return .{ .bytes = length, .header_bytes = .fromRaw(newline + 1), .begins = head.version == start_format };
+    return .{ .bytes = length, .header_bytes = .fromRaw(newline + 1), .begins = head.version == start_format, .oldest = head.oldest };
 }
 
 fn inspectCleanIndex(dir: Io.Dir, io: Io, base_seq: Seq, proof: *?IndexProof) Io.Cancelable!void {
@@ -1251,38 +1291,63 @@ fn resolveOverlaps(log: *Self, io: Io) OpenError!void {
     }
 }
 
-/// Whether the log may begin where it does: at record 1, or at a segment whose
-/// header says that what was before it was dropped.
+/// Whether the log may begin where it does, and what it says of what was
+/// before (`history`).
 ///
-/// A drop has the oldest segment it keeps say so before the first unlink, and
-/// unlinks oldest first, so one cut short leaves segments that do not say so
-/// with the one that does after them. What is left of them is on its way out,
-/// and the log is whole from there; a writer has its oldest segment say so.
-/// Where no segment says it, the segments before the oldest were lost.
+/// A drop has the oldest segment it keeps say that the log may begin at it
+/// before the first unlink, and unlinks oldest first, so one cut short leaves
+/// segments that do not say so with the one that does after them. What is left
+/// of them is on its way out, and the log is whole from there; a writer has its
+/// oldest segment say so.
+///
+/// Where no segment says it, and one says that the log once began before the
+/// oldest there is, the segments in between were lost. Where none says that
+/// either, the log is one chronicle 0.13 or before left so, on purpose for all
+/// it can say: it is taken, and its history is unknown. The one exception is a
+/// lone segment without its first line, which says nothing and holds nothing.
 fn checkStart(log: *Self, io: Io) OpenError!void {
     const segments = log.segments.items;
-    if (segments[0].base_seq == values.first_record) return;
+    log.start_said = false;
+    const first = segments[0].base_seq;
+    if (first == values.first_record) return;
+    const read = try log.readStart(io, &segments[segments.len - 1]);
     for (segments, 0..) |segment, i| {
-        if (!(if (i + 1 < segments.len) segment.begins else try log.newestBegins(io, segment))) continue;
+        if (!segment.begins) continue;
         if (i != 0 and log.options.access == .write) try log.pending.insert(log.gpa, 0, .start);
+        log.start_said = true;
         return;
     }
-    if (log.options.on_missing == .fail) {
-        std.log.warn("the log starts at {s}, and nothing says that what was before it was dropped", .{&segmentName(segment_extension, segments[0].base_seq)});
-        return error.HistoryMissing;
+    const lost = !read or for (segments) |segment| {
+        if (segment.oldest) |oldest| if (values.below(oldest, first)) break true;
+    } else false;
+    if (log.options.on_missing == .accept) {
+        if (log.options.access == .write) try log.pending.insert(log.gpa, 0, .start);
+        return;
     }
-    if (log.options.access == .write) try log.pending.insert(log.gpa, 0, .start);
+    if (!lost) return;
+    std.log.warn("the log starts at {s}, and the segments before it are gone without a word", .{&segmentName(segment_extension, first)});
+    return error.HistoryMissing;
 }
 
-/// Whether the newest segment, which no `load` has read when this asks, says
-/// that the log may begin at it. One whose first line is not there says nothing.
-fn newestBegins(log: *Self, io: Io, newest: Segment) OpenError!bool {
+/// Read what the newest segment, which `load` has not described yet when this
+/// asks, says of where the log begins. False when its first line is not there.
+fn readStart(log: *Self, io: Io, newest: *Segment) OpenError!bool {
     const file = try log.dir.borrow().openFile(io, &segmentName(segment_extension, newest.base_seq), .{});
     defer file.close(io);
-    var segment = newest;
+    var segment = newest.*;
     segment.bytes = .fromRaw(try file.length(io));
     if (try unstartedFrom(io, file, segment.bytes) != null) return false;
-    return (try log.readSegmentHeaderFrom(io, file, segment)).version == start_format;
+    const head = try log.readSegmentHeaderFrom(io, file, segment);
+    newest.begins = head.version == start_format;
+    newest.oldest = head.oldest;
+    return true;
+}
+
+/// What the log says of the records before its oldest. A reader of a journal
+/// nobody has written yet has none to ask of.
+pub fn history(log: *const Self) History {
+    if (log.segments.items.len == 0 or log.segments.items[0].base_seq == values.first_record) return .whole;
+    return if (log.start_said) .dropped else .unknown;
 }
 
 /// Have segment `at` say that the log may begin at it, durably, under every
@@ -1306,6 +1371,8 @@ fn markStart(log: *Self, io: Io, at: usize) OpenError!void {
         try active.file.borrow().writePositionalAll(io, digit, head.version_at.raw());
         errdefer log.sync_failed = true;
         _ = try syncFile(io, log.options.blocking, active.file.borrow().*, .full);
+        segments[at].begins = true;
+        log.start_said = true;
         return;
     };
     const file = try log.dir.borrow().openFile(io, &segmentName(segment_extension, segment.base_seq), .{ .mode = .write_only });
@@ -1316,9 +1383,11 @@ fn markStart(log: *Self, io: Io, at: usize) OpenError!void {
     };
     _ = try syncFile(io, log.options.blocking, file, .full);
     segments[at].begins = true;
+    log.start_said = true;
 }
 
-/// The bytes a header line is written into, more than one can take. The line is
+/// The bytes a header line is written into, more than one can take
+/// (`SegmentHeader.line`). The line is
 /// synced before a record or reserved space follows it, so a file at least this
 /// long with no line in it did not come from a creation cut short.
 const longest_header: Bytes = .fromRaw(96);
@@ -1356,6 +1425,7 @@ fn describeSealed(log: *Self, io: Io, segment: *Segment) OpenError!void {
     const head = try log.readSegmentHeaderFrom(io, file, segment.*);
     segment.header_bytes = head.header_bytes;
     segment.begins = head.version == start_format;
+    segment.oldest = head.oldest;
     if (try log.readIndex(io, segment.*)) |indexed| {
         segment.last_seq = indexed.last_seq;
         segment.times = indexed.times;
@@ -3716,9 +3786,11 @@ fn rotate(log: *Self, io: Io) StageError!void {
     const base_seq = try values.successor(segment.last_seq);
     // The chain carries on across the rotation, so the new file's first
     // record links to the last record of the old one.
-    const started = try log.startSegment(io, base_seq, log.chain, log_format);
+    const header: SegmentHeader = .{ .version = log_format, .base_seq = base_seq, .root = log.chain, .oldest = log.segments.items[0].base_seq };
+    const started = try log.startSegment(io, header);
     log.active = started.active;
     var fresh: Segment = .named(base_seq);
+    fresh.oldest = header.oldest;
     fresh.header_bytes = started.header_bytes;
     fresh.bytes = started.header_bytes;
     log.segments.appendAssumeCapacity(fresh);
@@ -3738,7 +3810,8 @@ const Started = struct {
 ///
 /// One of `start_format` is synced under every policy: whoever makes one is
 /// about to remove what was before it.
-fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32, version: u32) AppendError!Started {
+fn startSegment(log: *Self, io: Io, header: SegmentHeader) AppendError!Started {
+    const base_seq = header.base_seq;
     // What a segment of this name that is gone left behind would describe
     // this one too, once it is as long.
     const removed = log.removeIndexes(io, base_seq) catch |err| {
@@ -3755,13 +3828,12 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32, version: u32) Appe
 
     var writer = file.writer(io, log.write_buf);
     var buffer: [longest_header.raw()]u8 = undefined;
-    const header: SegmentHeader = .{ .version = version, .base_seq = base_seq, .root = root };
     try writer.interface.writeAll(header.line(&buffer));
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
     log.name_unsynced = true;
     log.head_unsynced = true;
-    if (log.options.sync != .never or version == start_format) {
+    if (log.options.sync != .never or header.version == start_format) {
         _ = try syncFile(io, log.options.blocking, file, .full);
         log.head_unsynced = false;
         try log.syncDir(io);
@@ -3779,7 +3851,7 @@ fn startSegment(log: *Self, io: Io, base_seq: Seq, root: u32, version: u32) Appe
     var index_writer = index_file.writer(io, log.index_buf);
     try index_writer.interface.writeAll(&placeholderHeader(base_seq, log.options.index_interval_bytes));
 
-    log.chain = root;
+    log.chain = header.root;
     return .{
         .header_bytes = header_bytes,
         .active = .{
@@ -3854,9 +3926,14 @@ fn openActive(log: *Self, io: Io) OpenError!void {
             return;
         }
     }
-    // `checkStart` took a log that begins here.
-    const version = if (log.segments.items.len == 1 and segment.base_seq != values.first_record) start_format else log_format;
-    const started = try log.startSegment(io, segment.base_seq, freshRoot(io), version);
+    // It is the only segment: `resolveOverlaps` takes a newest one with no
+    // first line out from behind others. Past record 1 `checkStart` was told
+    // to accept a log that begins here.
+    const started = try log.startSegment(io, .{
+        .version = if (segment.base_seq == values.first_record) log_format else start_format,
+        .base_seq = segment.base_seq,
+        .root = freshRoot(io),
+    });
     segment.bytes = started.header_bytes;
     segment.header_bytes = started.header_bytes;
     segment.last_seq = behind(segment.base_seq);
@@ -4043,7 +4120,7 @@ fn segmentHeaderFromLine(segment: Segment, line: Line) OpenError!SegmentHead {
     const read = try line.unparsed().parse({}, readHeaderLine);
     const header = read.header;
     if (!readable(header.version) or header.base_seq != segment.base_seq) return error.UnsupportedFormat;
-    return .{ .version = header.version, .root = header.root, .header_bytes = .fromRaw(line.bytes.len + 1), .version_at = .fromRaw(read.version_at) };
+    return .{ .version = header.version, .root = header.root, .oldest = header.oldest, .header_bytes = .fromRaw(line.bytes.len + 1), .version_at = .fromRaw(read.version_at) };
 }
 
 /// The checksum of a segment's last record, which the next one links back to,
@@ -4365,8 +4442,9 @@ fn isAllBefore(log: *Self, io: Io, at: usize, moment: Time) CompactError!bool {
 pub fn truncateTo(log: *Self, io: Io, cut: Cut) Self.TruncateError!void {
     const holder = &log.segments.items[log.segmentIndex(cut.base_seq) orelse aegis.assert.never("a cut names a segment the log holds")];
     // A drop that stopped may have left the oldest segment silent, with the one
-    // that says where the log begins among those about to go.
-    if (cut.base_seq != log.segments.items[log.segments.items.len - 1].base_seq) try log.markStart(io, 0);
+    // that says where the log begins among those about to go. A log none says
+    // it of is left as silent as it was.
+    if (log.start_said and cut.base_seq != log.segments.items[log.segments.items.len - 1].base_seq) try log.markStart(io, 0);
     log.closeActive(io);
     while (log.segments.items[log.segments.items.len - 1].base_seq.compare(holder.base_seq) == .gt) try log.dropNewest(io);
 
@@ -4489,7 +4567,7 @@ pub fn compact(log: *Self, io: Io, keep_after_seq: Seq) Self.CompactError!void {
         try log.trimPreallocation(io);
         if (log.options.sync != .never) try log.syncRecords(io, .all, .full);
         log.closeActive(io);
-        const started = try log.startSegment(io, keep_from, chain, start_format);
+        const started = try log.startSegment(io, .{ .version = start_format, .base_seq = keep_from, .root = chain });
         var active = started.active;
         defer active.file.deinit(io);
         defer active.index_file.deinit(io);
@@ -4558,7 +4636,7 @@ pub fn redactSegment(
     defer pending.discard(io);
     const writer = pending.writer(io, log.write_buf);
     var buffer: [longest_header.raw()]u8 = undefined;
-    const header: SegmentHeader = .{ .version = @max(head.version, stub_format), .base_seq = base_seq, .root = head.root };
+    const header: SegmentHeader = .{ .version = @max(head.version, stub_format), .base_seq = base_seq, .root = head.root, .oldest = head.oldest };
     try writer.writeAll(header.line(&buffer));
     try writer.writeByte('\n');
 
@@ -4606,7 +4684,7 @@ fn rewriteSegment(log: *Self, io: Io, segment: Segment, keep_from: Seq) CompactE
             // to root where the first of them links back to. That number is
             // in the record itself.
             const root = (fieldsOf(line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
-            var buffer: [96]u8 = undefined;
+            var buffer: [longest_header.raw()]u8 = undefined;
             const header: SegmentHeader = .{
                 .version = start_format,
                 .base_seq = keep_from,

@@ -107,10 +107,10 @@ pub fn FollowerOwner(comptime State: type) type {
         /// a `.read` journal that is what `refresh` last found. Records whose
         /// durability is deferred are included.
         ///
-        /// A `compact` or a `dropSegmentsBefore` beside it does not end it.
-        /// It goes on from its cursor wherever the records are now, and over
-        /// those that were removed before it had read them, which `lost`
-        /// reports.
+        /// A `compact`, a `retain` or a `dropSegmentsBefore` beside it does
+        /// not end it. It goes on from its cursor wherever the records are
+        /// now, and over those that were removed before it had read them,
+        /// which `lost` reports.
         ///
         /// `error.HistoryRewritten` says that a `truncateAfter` cut a record
         /// the follower had returned, or the newest record of the journal
@@ -140,8 +140,8 @@ pub fn FollowerOwner(comptime State: type) type {
         /// The first of the records missing before what the last `next`
         /// returned; null when none is. Records are missing when they were
         /// removed before the follower had read them, by a `compact`, a
-        /// `dropSegmentsBefore` or the truncation of their stream, those gone
-        /// before it started included.
+        /// `retain`, a `dropSegmentsBefore` or the truncation of their stream,
+        /// those gone before it started included.
         ///
         /// Where everything after the cursor is gone and nothing newer
         /// exists, `next` returns null and `lost` says so already; it says it
@@ -257,8 +257,8 @@ pub fn TailerOwner(comptime State: type, comptime ReplayType: type) type {
         ///
         /// A `.read` journal cannot vouch for another process's records:
         /// beside a writer that does not sync each one before it is read
-        /// (`Durability.deferred`, `.on_segment`, `.never`), commit there
-        /// only what the writer has made durable.
+        /// (`Durability.deferred`, `.every`, `.on_segment`, `.never`), commit
+        /// there only what the writer has made durable.
         ///
         /// Safe to call from any task or thread.
         pub fn commit(tail: *Self, io: Io, seq: Seq) State.TailerError!void {

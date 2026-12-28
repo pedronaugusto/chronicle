@@ -72,6 +72,23 @@ const Place = struct {
         return (try p.read(try p.segment(base)))[digit_at];
     }
 
+    /// The first line of segment `base`.
+    fn header(p: *Place, base: u64) ![]const u8 {
+        const bytes = try p.read(try p.segment(base));
+        return bytes[0..std.mem.findScalar(u8, bytes, '\n').?];
+    }
+
+    /// Segment `base` as chronicle 0.13 wrote it: its first line says nothing
+    /// of where the log began, and its index is of a file that long.
+    fn asBefore(p: *Place, base: u64) !void {
+        const name = try p.segment(base);
+        const bytes = try p.read(name);
+        const said = ",\"oldest\":1";
+        const at = std.mem.find(u8, bytes, said).?;
+        try p.write(name, try std.mem.concat(p.arena.allocator(), u8, &.{ bytes[0..at], bytes[at + said.len ..] }));
+        try p.remove(try p.index(base));
+    }
+
     /// A journal of records 1 to `last`, three in a segment, closed.
     fn fill(p: *Place, last: u64) !void {
         const journal = try Journal.open(testing.allocator, testing.io, p.path, options());
@@ -92,8 +109,9 @@ fn append(io: Io, journal: *Journal, first: u64, last: u64) !void {
     }
 }
 
-/// That the log opens as it is under every access, and holds `first` to `last`.
-fn expectHolds(path: []const u8, first: u64, last: u64) !void {
+/// That the log opens as it is under every access, holds `first` to `last`, and
+/// says `history` of what was before.
+fn expectHolds(path: []const u8, first: u64, last: u64, history: chronicle.History) !void {
     const io = testing.io;
     for ([_]chronicle.Access{ .read, .write }) |access| {
         var opened = options();
@@ -103,6 +121,7 @@ fn expectHolds(path: []const u8, first: u64, last: u64) !void {
         defer journal.deinit(io);
         try expect.equal(Seq.fromRaw(first), try journal.oldestSeq(io));
         try expect.equal(Seq.fromRaw(last), try journal.lastSeq(io));
+        try expect.equal(history, (try journal.status(io)).history);
     }
 }
 
@@ -117,15 +136,17 @@ test "a drop has the oldest segment it keeps say that the log begins there, by o
     {
         const journal = try Journal.open(testing.allocator, io, place.path, options());
         defer journal.deinit(io);
+        try expect.equal(.whole, (try journal.status(io)).history);
         try expect.equal(@as(u64, 2), try journal.dropSegmentsBefore(io, .fromRaw(6)));
         try expect.equal(Seq.fromRaw(7), try journal.oldestSeq(io));
+        try expect.equal(.dropped, (try journal.status(io)).history);
         // A second drop with nothing to take writes nothing.
         try expect.equal(@as(u64, 0), try journal.dropSegmentsBefore(io, .fromRaw(6)));
     }
     before[digit_at] = '3';
     try testing.expectEqualStrings(before, try place.read(try place.segment(7)));
     try testing.expectEqualStrings(next, try place.read(try place.segment(10)));
-    try expectHolds(place.path, 7, 10);
+    try expectHolds(place.path, 7, 10, .dropped);
 }
 
 test "a compaction's oldest segment says that the log begins there, wherever its cut falls, under every policy" {
@@ -146,16 +167,110 @@ test "a compaction's oldest segment says that the log begins there, wherever its
                 try append(io, journal, 11, 11);
             }
             try expect.equal('3', try place.digit(keep_after + 1));
-            try expectHolds(place.path, keep_after + 1, 11);
+            try expectHolds(place.path, keep_after + 1, 11, .dropped);
         }
     }
 }
 
-test "a rotation says nothing of where the log begins" {
+test "a rotation has its segment say where the log began then, and not that it may begin there" {
+    const io = testing.io;
     var place = try Place.init();
     defer place.deinit();
-    try place.fill(7);
-    for ([_]u64{ 1, 4, 7 }) |base| try expect.equal('1', try place.digit(base));
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, options());
+        defer journal.deinit(io);
+        try append(io, journal, 1, 8);
+        try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(io, .fromRaw(3)));
+        try append(io, journal, 9, 10);
+    }
+    try testing.expect(std.mem.startsWith(u8, try place.header(4), "{\"chronicle\":3,\"base\":4,\"oldest\":1,\"root\":"));
+    try testing.expect(std.mem.startsWith(u8, try place.header(7), "{\"chronicle\":1,\"base\":7,\"oldest\":1,\"root\":"));
+    try testing.expect(std.mem.startsWith(u8, try place.header(10), "{\"chronicle\":1,\"base\":10,\"oldest\":4,\"root\":"));
+}
+
+test "a log that began later before it was written here opens, and says that it does not know why" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    try place.fill(10);
+    for ([_]u64{ 4, 7, 10 }) |base| try place.asBefore(base);
+    try place.remove(try place.segment(1));
+    const before = try place.read(try place.segment(4));
+    try expectHolds(place.path, 4, 10, .unknown);
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, options());
+        defer journal.deinit(io);
+        // A cut that takes nothing from the start says nothing of it.
+        try journal.truncateAfter(io, .fromRaw(9));
+        try append(io, journal, 10, 13);
+        try expect.equal(.unknown, (try journal.status(io)).history);
+    }
+    try testing.expectEqualStrings(before, try place.read(try place.segment(4)));
+    try expectHolds(place.path, 4, 13, .unknown);
+
+    // What is lost from now on is known to be: a segment begun here says that
+    // the log began at 4.
+    try place.remove(try place.segment(4));
+    try expect.failure(error.HistoryMissing, Journal.open(testing.allocator, io, place.path, options()));
+    try place.write(try place.segment(4), before);
+    try expectHolds(place.path, 4, 13, .unknown);
+
+    // What is dropped from now on is said, and so is a start that is accepted.
+    {
+        const journal = try Journal.open(testing.allocator, io, place.path, options());
+        defer journal.deinit(io);
+        try expect.equal(@as(u64, 1), try journal.dropSegmentsBefore(io, .fromRaw(6)));
+        try expect.equal(.dropped, (try journal.status(io)).history);
+    }
+    try expectHolds(place.path, 7, 13, .dropped);
+}
+
+test "a start that is not known is said once it is accepted" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    try place.fill(6);
+    try place.asBefore(4);
+    try place.remove(try place.segment(1));
+    var opened = options();
+    opened.on_missing = .accept;
+    for ([_]chronicle.Access{ .read, .write }) |access| {
+        opened.access = access;
+        const journal = try Journal.open(testing.allocator, io, place.path, opened);
+        defer journal.deinit(io);
+        try expect.equal(if (access == .read) .unknown else chronicle.History.dropped, (try journal.status(io)).history);
+    }
+    try expectHolds(place.path, 4, 6, .dropped);
+}
+
+test "a lone segment past record 1 without its first line is refused" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    try place.fill(6);
+    try place.remove(try place.segment(1));
+    try place.write(try place.segment(4), "{\"chron");
+    for ([_]chronicle.Access{ .read, .write }) |access| {
+        var opened = options();
+        opened.access = access;
+        try expect.failure(error.HistoryMissing, Journal.open(testing.allocator, io, place.path, opened));
+    }
+    try testing.expectEqualStrings("{\"chron", try place.read(try place.segment(4)));
+}
+
+test "a header whose oldest record is not before its segment is refused" {
+    const io = testing.io;
+    var place = try Place.init();
+    defer place.deinit();
+    try place.fill(6);
+    const written = try place.read(try place.segment(4));
+    const digit_of_oldest = std.mem.find(u8, written, "\"oldest\":1").? + "\"oldest\":".len;
+    for ("0459") |other| {
+        const changed = try place.arena.allocator().dupe(u8, written);
+        changed[digit_of_oldest] = other;
+        try place.write(try place.segment(4), changed);
+        try expect.failure(error.UnsupportedFormat, Journal.open(testing.allocator, io, place.path, options()));
+    }
 }
 
 test "a log whose first files are gone is refused, and nothing in it changes" {
@@ -198,6 +313,7 @@ test "a log whose first files are gone is refused, and nothing in it changes" {
             defer reader.deinit(io);
             try expect.equal(Seq.fromRaw(oldest), try reader.oldestSeq(io));
             try reader.refresh(io);
+            try expect.equal(.unknown, (try reader.status(io)).history);
         }
         try testing.expectEqualStrings(held, try place.read(try place.segment(oldest)));
         // A writer told once has the log say it from then on.
@@ -208,7 +324,7 @@ test "a log whose first files are gone is refused, and nothing in it changes" {
             try append(io, journal, 11, 11);
         }
         try expect.equal('3', try place.digit(oldest));
-        try expectHolds(place.path, oldest, 11);
+        try expectHolds(place.path, oldest, 11, .dropped);
     }
 }
 
@@ -254,7 +370,7 @@ test "a drop cut short between two unlinks is no loss, and a writer has the olde
         try journal.truncateAfter(io, .fromRaw(5));
     }
     try testing.expect(!place.exists(try place.segment(7)));
-    try expectHolds(place.path, 4, 5);
+    try expectHolds(place.path, 4, 5, .dropped);
 }
 
 test "the digit is found in a header spelled another way" {
@@ -275,7 +391,7 @@ test "the digit is found in a header spelled another way" {
     }
     spelled[std.mem.find(u8, spelled, ": 1 }").? + 2] = '3';
     try testing.expectEqualStrings(spelled, try place.read(try place.segment(4)));
-    try expectHolds(place.path, 4, 7);
+    try expectHolds(place.path, 4, 7, .dropped);
 }
 
 test "a segment of a format after this one's is refused by its header" {
@@ -423,7 +539,14 @@ test "retain out of memory drops nothing, and asked again it finishes" {
     while (true) : (fail_at += 1) {
         var place = try Place.init();
         defer place.deinit();
-        try place.fill(10);
+        {
+            // Synced or not is no matter here, and a sync is most of a run.
+            var filled = options();
+            filled.sync = .never;
+            const journal = try Journal.open(testing.allocator, io, place.path, filled);
+            defer journal.deinit(io);
+            try append(io, journal, 1, 10);
+        }
         var failing: testing.FailingAllocator = .init(testing.allocator, .{});
         const journal = try Journal.open(failing.allocator(), io, place.path, options());
         defer journal.deinit(io);
@@ -456,5 +579,5 @@ test "a backup of a log that was dropped from opens as the log does" {
         _ = try journal.retain(io, .{ .max_records = .fromRaw(4) });
         try expect.equal(Seq.fromRaw(10), try journal.backup(io, copy));
     }
-    try expectHolds(copy, 7, 10);
+    try expectHolds(copy, 7, 10, .dropped);
 }

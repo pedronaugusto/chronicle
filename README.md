@@ -301,7 +301,9 @@ one. All three are explicit calls: the journal drops nothing by itself.
 Before anything goes, the oldest segment kept is made to say that the log begins there
 (format 3 in its header, which chronicle 0.13 and older refuse by name). So a log that was
 cut on purpose opens, and `oldestSeq` says where it begins, while one whose first files are
-gone is `error.HistoryMissing`; `.on_missing = .accept` opens what is left of it.
+gone is `error.HistoryMissing`; `.on_missing = .accept` opens what is left of it. A log
+that 0.13 or older cut opens too, and `status().history` is `.unknown`: nothing in it tells
+the two apart.
 [examples/migrate.zig](examples/migrate.zig)
 exercises schema migration.
 

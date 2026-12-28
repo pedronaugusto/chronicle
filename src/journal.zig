@@ -47,6 +47,7 @@ pub const Raw = json.Raw;
 
 pub const OnTruncated = Log.OnTruncated;
 pub const OnMissing = Log.OnMissing;
+pub const History = Log.History;
 pub const Retention = Log.Retention;
 
 pub const Access = Log.Access;
@@ -523,8 +524,7 @@ pub fn Journal(comptime Event: type) type {
             /// finish (see `OnTruncated`). Ignored under
             /// `.read`, which repairs nothing.
             on_truncated: OnTruncated = .drop,
-            /// What to do with a log that starts after its first record and
-            /// does not say that what was before was dropped on purpose
+            /// What to do with a log that has lost the files it began with
             /// (see `OnMissing`).
             on_missing: OnMissing = .fail,
             /// How much of the log `open` reads back before it returns.
@@ -722,8 +722,8 @@ pub fn Journal(comptime Event: type) type {
             /// What `Options.sync` promises holds when the append returns.
             now,
             /// Published at once; durable with the next append `.now`,
-            /// rotation, snapshot or `finish`. Under `.on_segment` and
-            /// `.never` it is `now`.
+            /// rotation, snapshot, `sync` or `finish`. Under `.every`,
+            /// `.on_segment` and `.never` it is `now`.
             deferred,
         };
 
@@ -2436,6 +2436,9 @@ pub fn Journal(comptime Event: type) type {
             /// it. What is after it a power cut may take. Null for a `.read`
             /// journal, which cannot know.
             durable: ?Seq,
+            /// What the log says of the records before its oldest: that there
+            /// were none, that they were dropped on purpose, or nothing.
+            history: History,
             /// Sinks that are behind the newest record or void because a call
             /// failed or a record they had was cut.
             stale_sinks: usize,
@@ -2450,6 +2453,7 @@ pub fn Journal(comptime Event: type) type {
                 .dropped_bytes = s.log.dropped_bytes,
                 .flushed = s.log.flushed,
                 .durable = if (self.config.access == .read) null else values.lesser(s.log.durable, s.seq),
+                .history = s.log.history(),
                 .stale_sinks = s.subscriptions.staleCount(s.seq),
             };
         }

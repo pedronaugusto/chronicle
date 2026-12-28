@@ -325,6 +325,10 @@ before it, which `base`'s own `p` repeats. chronicle 0.13 and before read 1 and 
 refuse a 3 by name, `UnsupportedFormat`. A mark in the header, and not a file beside the
 segments, is copied, backed up and lost with the segment it speaks of.
 
+A segment that a rotation begins has one more member, `oldest`: the first record the log
+held then. chronicle 0.13 and before never wrote it and read past it. It is what tells a
+log that lost its first files from one they dropped them from without a word.
+
 **When it is written.** `dropSegmentsBefore`, `retain` and `compact` mark the oldest segment
 they keep before they unlink the first they drop (`Log.markStart`), and sync the mark under
 every policy, `.never` too: an unlink that reached the disk without it would be a loss. The
@@ -333,20 +337,32 @@ one or the new, the file is as long as it was, and no index of it changes. A seg
 `compact` writes is marked as it is written. A mark says that a log *may* begin at the
 segment, so one that a drop never got to remove anything before is harmless, and is left.
 
-**What an open checks.** The oldest segment starts at record 1, or is marked. Neither, and
-the segments before it are missing: `HistoryMissing`, from a writer and a reader. One
-exception: a drop unlinks oldest first, so one cut short leaves unmarked segments with the
-marked one after them. Their history was on its way out, so the open takes them, and a
-writer's marks the oldest before it does anything else. An open removes nothing because of
-a mark. `truncateAfter` marks the oldest segment before it cuts, as the mark that
-speaks for it may be in what it removes.
+**What an open checks** (`Log.checkStart`), and `Status.history` says:
+
+| the oldest segment | | |
+| --- | --- | --- |
+| starts at record 1 | `.whole` | |
+| starts later, and one is marked | `.dropped` | |
+| starts later, none is marked, and one's `oldest` is before it | lost | `HistoryMissing`, from a writer and a reader |
+| starts later, and none says anything | `.unknown` | 0.13 or before left it so |
+
+The mark counts wherever it is: a drop unlinks oldest first, so one cut short leaves
+unmarked segments with the marked one after them. Their history was on its way out, so the
+open takes them, and a writer's marks the oldest before it does anything else. An open
+removes nothing because of a mark. `truncateAfter` marks the oldest segment of such a log
+before it cuts, as the mark that speaks for it may be in what it removes.
+
+A log of the last kind is not refused: every one that 0.13 or before dropped from is of it,
+and nothing was lost since. It is not marked either, by any open or cut, since a mark would
+say what nobody knows. The segments begun in it from then on carry the `oldest` it had, so
+what it loses later is known to be lost, and a drop marks it as it does any other.
 
 **The way past a refusal** is the caller's word: `Options.on_missing = .accept` opens the
-log from where it does begin, and a writer's open marks it, so it is asked once. A log
-dropped or compacted by 0.13 or before is such a log: nothing in it says what was before.
+log from where it does begin, and a writer's open marks it, so it is asked once.
 
-Not covered, since no file is left to say it: newest segments that are gone, whose records
-the log then never had, and every segment gone, which is a new journal.
+Not covered: newest segments that are gone, whose records the log then never had, and every
+segment gone, which is a new journal, since no file is left to say it; and files lost from
+before a mark that a drop wrote and never got to unlink for, since it speaks for them too.
 
 **Retention** is one call, `retain`, that takes the limits and drops the whole oldest
 segments that pass any of them: older than a moment, more bytes than so many, more records
