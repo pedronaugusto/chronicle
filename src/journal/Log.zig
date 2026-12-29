@@ -3032,8 +3032,11 @@ fn endOf(log: *Self, io: Io, segment: Segment, at: usize, seq: Seq, linked: bool
     defer scan.deinit(io);
     var end: ?Bytes = null;
     while (try scan.next(io)) |line| {
-        // glint-ignore: Z026 -- the walk back from here reads this line and reports it
-        const record = provenRecord(line) catch continue;
+        const record = (provenRecord(line) catch |err| switch (err) {
+            // No number to go by. The walk back reads the line and reports it,
+            // or it is after `seq` and not asked for.
+            error.CorruptRecord, error.ChecksumMismatch => null,
+        }) orelse continue;
         if (values.below(record.seq, seq)) continue;
         if (record.seq == seq) {
             if (!linked) return .{ .end = scan.position, .link = null };

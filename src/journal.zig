@@ -1028,7 +1028,7 @@ pub fn Journal(comptime Event: type) type {
         pub fn appendAll(self: *Self, io: Io, entries: []const Entry, options: AppendAllOptions) AppendError!Appended {
             var request: Request = .{ .entries = entries, .options = options };
             switch (try self.turns.wait(io, &request.place)) {
-                .answered => return request.outcome,
+                .answered => return request.answer(),
                 .leads => {},
             }
             const taken = taken: {
@@ -1050,7 +1050,7 @@ pub fn Journal(comptime Event: type) type {
                 break :taken taken;
             };
             self.turns.answer(io, taken, &request.place);
-            return request.outcome;
+            return request.answer();
         }
 
         /// What one append asks, on its caller's stack until it is answered.
@@ -1058,14 +1058,26 @@ pub fn Journal(comptime Event: type) type {
             place: Turns.Place = .{},
             entries: []const Entry,
             options: AppendAllOptions,
-            /// The answer, once the request has been taken.
+            /// The answer, once the request has been taken. `answer` says the
+            /// rest of it.
             outcome: AppendError!Appended = undefined,
+            /// The newest record known to be durable as the request was
+            /// answered.
+            durable: Seq = values.beginning,
             /// Whether the answer holds only if what was staged by then is
             /// written.
             provisional: bool = false,
 
             fn of(node: *std.DoublyLinkedList.Node) *Request {
                 return @fieldParentPtr("place", Turns.Place.of(node));
+            }
+
+            /// What the append returns: a refusal as it is, and of what was
+            /// written whether it is durable.
+            fn answer(request: *const Request) AppendError!Appended {
+                var appended = try request.outcome;
+                appended.durable = !values.below(request.durable, appended.seq);
+                return appended;
             }
         };
 
@@ -1128,15 +1140,10 @@ pub fn Journal(comptime Event: type) type {
             self.trimTail(s);
         }
 
-        /// Say of each record told of in `taken` whether it is durable.
+        /// Tell each request of `taken` how far the log is durable.
         fn sayDurable(s: *const State, taken: std.DoublyLinkedList) void {
             var each = taken.first;
-            while (each) |node| : (each = node.next) {
-                const request: *Request = .of(node);
-                // glint-ignore: Z026 -- a refused request has no record to say it of, and its error is its answer
-                const appended = if (request.outcome) |*appended| appended else |_| continue;
-                appended.durable = s.log.isDurable(appended.seq);
-            }
+            while (each) |node| : (each = node.next) Request.of(node).durable = s.log.durable;
         }
 
         /// Answer the request at `from` and every one after it with `err`.
@@ -1393,7 +1400,7 @@ pub fn Journal(comptime Event: type) type {
                 guard.wait(&self.changed, io, deadline) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
                     error.Timeout => return error.Timeout,
-                    error.WaiterLimit => unreachable, // unreachable: `changed` has no limit
+                    error.WaiterLimit => aegis.assert.never("`changed` has no limit"),
                 };
             }
             return guard.value().seq;
@@ -2530,7 +2537,7 @@ pub fn Journal(comptime Event: type) type {
                 while (guard.value().subscriptions.anyHeld(sinks)) {
                     guard.wait(&self.recovered, io, .none) catch |err| switch (err) {
                         error.Canceled => return error.Canceled,
-                        error.Timeout, error.WaiterLimit => unreachable, // unreachable: `.none` has no deadline, and `recovered` has no limit
+                        error.Timeout, error.WaiterLimit => aegis.assert.never("`.none` has no deadline, and `recovered` has no limit"),
                     };
                 }
                 const s = guard.value();
@@ -2689,9 +2696,8 @@ pub fn Journal(comptime Event: type) type {
             var guard = self.state.acquireUncancelable(io);
             defer guard.deinit(io);
             while (guard.value().subscriptions.isHeld(sink)) {
-                // glint-ignore: Z026 -- `.none` has no deadline, and `recovered` has no limit: neither error can come
                 guard.waitUncancelable(&self.recovered, io, .none) catch |err| switch (err) {
-                    error.Timeout, error.WaiterLimit => unreachable, // unreachable: `.none` has no deadline, and `recovered` has no limit
+                    error.Timeout, error.WaiterLimit => aegis.assert.never("`.none` has no deadline, and `recovered` has no limit"),
                 };
             }
             guard.value().subscriptions.remove(sink);
@@ -2954,9 +2960,7 @@ pub fn Journal(comptime Event: type) type {
             defer document.deinit();
             json.write(&document.writer, SnapshotDocument{ .fmt = document_format, .seq = s.seq.raw(), .state = b64 }, .{ .limits = .sized(largest) }) catch |err| switch (err) {
                 error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-                // Base64 is text, and the document was measured against
-                // `largest` above.
-                else => unreachable,
+                else => aegis.assert.never("base64 is text, and the document was measured against `largest`"),
             };
 
             try self.makeDurable(s, io, s.seq);
@@ -3019,7 +3023,7 @@ pub fn Journal(comptime Event: type) type {
                         guard.wait(&self.changed, io, .none) catch |err| switch (err) {
                             error.Canceled => return error.Canceled,
                             error.Timeout => aegis.assert.never("a wait with no timeout does not time out"),
-                            error.WaiterLimit => unreachable, // unreachable: `changed` has no limit
+                            error.WaiterLimit => aegis.assert.never("`changed` has no limit"),
                         };
                     }
                 };
