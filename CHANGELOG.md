@@ -27,6 +27,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A sink may be called in the task of another append than the one whose record it is handed: the task that writes for those that wait feeds the sinks for them all.
 
+### Fixed
+
+- A `compact` whose cut falls inside a segment removes the index files under the name of the segment it writes before the segment has that name: what a read by key, a stream read or a seek takes for that segment's index was made from its records. With one that cannot be removed it fails and changes nothing.
+
 ## [0.13.1] - 2026-12-27
 
 ### Changed

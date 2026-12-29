@@ -358,6 +358,60 @@ test "an index whose checksum holds but whose postings name records without the 
     }
 }
 
+test "the segment a compaction writes is read by its own records, whatever index file has its name" {
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    const gpa = testing.allocator;
+    var place = try Place.init();
+    defer place.deinit();
+    const journal = try Journal.open(gpa, io, place.path, options);
+    defer journal.deinit(io);
+    // Segment 1 holds records 1 to 3; segment 4 is the active one.
+    for (0..4) |_| _ = try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 1 } }, .{});
+
+    // How long the segment of records 2 and 3 will be, from a copy compacted alike.
+    var twin = try Place.init();
+    defer twin.deinit();
+    _ = try journal.backup(io, twin.path);
+    {
+        const copy = try Journal.open(gpa, io, twin.path, options);
+        defer copy.deinit(io);
+        try copy.compact(io, .fromRaw(1));
+    }
+    var twin_dir = try Io.Dir.cwd().openDir(io, twin.path, .{});
+    defer twin_dir.close(io);
+    const segment = try twin_dir.readFileAlloc(io, &chronicle.segmentName(.fromRaw(2)), gpa, .unlimited);
+    const segment_bytes = segment.len;
+    gpa.free(segment);
+
+    // An index of as long a segment of the same first record, which held account 2 alone.
+    var key: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key, 2, .little);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try format.encode(gpa, .{ .base_seq = .fromRaw(2), .segment_bytes = .fromRaw(segment_bytes), .name = "account", .version = 1, .kind = .exact }, &.{.exact(&key, .fromRaw(2), .fromRaw(1), 0)}, &out);
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    const left: []const u8 = "00000000000000000002.account.cdx";
+    try dir.writeFile(io, .{ .sub_path = left, .data = out.items });
+
+    var got: std.ArrayList(u64) = .empty;
+    defer got.deinit(gpa);
+    // While it cannot be removed the journal stays as it is, and goes on.
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 1, .path = .{ .suffix = left } } }, .fault = .{ .fail = error.AccessDenied } }});
+    try expect.failure(error.AccessDenied, journal.compact(io, .fromRaw(1)));
+    try fio.setPlan(&.{});
+    try expect.equal(chronicle.Seq.fromRaw(5), (try journal.append(io, .fromRaw(0), .{ .closed = .{ .account = 1 } }, .{})).seq);
+    for ([_]bool{ false, true }) |compacted| {
+        if (compacted) try journal.compact(io, .fromRaw(1));
+        const walk = try journal.readIndexed(io, "account", 1, .after(.fromRaw(0)));
+        defer walk.deinit(io);
+        try readSeqs(walk, io, .{ .account = 1 }, 10, &got);
+        try expect.equalSlices(u64, if (compacted) &.{ 2, 3, 4, 5 } else &.{ 1, 2, 3, 4, 5 }, got.items);
+    }
+}
+
 test "a read by key that meets a damaged record in a segment since compacted reads what the compaction kept" {
     const io = testing.io;
     const gpa = testing.allocator;

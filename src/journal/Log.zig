@@ -4700,6 +4700,11 @@ fn rewriteSegment(log: *Self, io: Io, segment: Segment, keep_from: Seq) CompactE
         try writer.writeByte('\n');
     }
 
+    // What a segment of this name that is gone left behind would describe this
+    // one too, were it as long. With one that cannot be removed nothing is
+    // changed.
+    if (try log.removeIndexes(io, keep_from)) try log.syncDir(io);
+
     // Let go of the active segment before anything is renamed: Windows refuses
     // to replace a file this process still has open. Its reservation must be
     // trimmed first, because after the rename this formerly active segment is
