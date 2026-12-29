@@ -172,13 +172,16 @@ pub const Summaries = struct {
         return s.held.get(of);
     }
 
-    /// `index`'s summary kept for `of`, its filter copied. One that would not
-    /// fit under the limit with every other dropped is not kept.
+    /// `index`'s summary kept for `of`, its filter copied, in the place of
+    /// what was held for it, a stale mark too. One that would not fit under the
+    /// limit with every other dropped is not kept: nothing is then held for it.
     pub fn put(s: *Summaries, gpa: Allocator, of: Of, index: format.Index) Allocator.Error!void {
+        // First: the mark was of the file before this one, whether or not
+        // this one's summary fits.
+        s.drop(gpa, of);
         const summary: Summary = .of(index);
         const cost = slot_bytes + summary.bytes();
         if (cost > values.limit(s.limit)) return;
-        s.drop(gpa, of);
         s.makeRoom(gpa, cost);
         const owned: Summary = switch (summary) {
             .filter => |f| .{ .filter = try gpa.dupe(u8, f) },
@@ -298,6 +301,23 @@ test "summaries are kept under their limit, another dropped for one that does no
     defer tiny.deinit(gpa);
     try tiny.put(gpa, .{ .base_seq = 1, .segment_bytes = 1, .index = 0 }, index);
     try expect.equal(0, tiny.count());
+}
+
+test "an index whose summary does not fit leaves nothing held for its segment, no stale mark either" {
+    const gpa = testing.allocator;
+    const file = try encoded(&.{.exact("a", .fromRaw(1), .fromRaw(10), 0)}, .exact);
+    defer gpa.free(file);
+    const index = try format.Index.parse(.init(file), .{ .base_seq = .fromRaw(1), .segment_bytes = .fromRaw(4096), .name = "k", .version = 1, .kind = .exact });
+    // Room for a mark and for no filter.
+    var s: Summaries = .init(.fromRaw(Summaries.slot_bytes));
+    defer s.deinit(gpa);
+    const of: Summaries.Of = .{ .base_seq = 1, .segment_bytes = 1, .index = 0 };
+    try s.markStale(gpa, of);
+    try testing.expect(s.get(of).? == .stale);
+    try s.put(gpa, of, index);
+    try testing.expect(s.get(of) == null);
+    try expect.equal(0, s.count());
+    try expect.equal(0, s.charged);
 }
 
 test "segments asked for in the same order again and again find most of their summaries held, with room for most of them" {

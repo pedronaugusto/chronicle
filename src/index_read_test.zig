@@ -513,6 +513,69 @@ test "a read by key that could not read a record goes on from it, in a segment r
     try expect.equalSlices(u64, &.{ 3, 4 }, got.items);
 }
 
+test "an index built again for one not believed is current, with no room for its filter among the summaries" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var place = try Place.init();
+    defer place.deinit();
+    const records = 200;
+    var narrow = options;
+    narrow.max_segment_records = .fromRaw(records);
+    // Two of what is held without a filter, a stale mark and an ordered
+    // index's keys, and less than the filter of so many accounts or notes.
+    const Summaries = @import("journal/index.zig").read.Summaries;
+    narrow.summary_memory = .fromRaw(2 * (@sizeOf(Summaries.Of) + @sizeOf(Summaries.Found) + 24));
+    {
+        const journal = try Journal.open(gpa, io, place.path, narrow);
+        defer journal.deinit(io);
+        // Segment 1 sealed, its records each of an account and a note of their own.
+        for (0..records + 1) |i| {
+            var buffer: [8]u8 = undefined;
+            const note = try std.mem.print(&buffer, "n{d}", .{i});
+            _ = try journal.append(io, .fromRaw(0), .{ .paid = .{ .account = i, .amount = 1, .note = note } }, .{});
+        }
+    }
+    var dir = try Io.Dir.cwd().openDir(io, place.path, .{});
+    defer dir.close(io);
+    var starts: [1]u64 = undefined;
+    try expect.equal(1, try lineStarts(io, dir, 1, &starts));
+    const segment = try dir.readFileAlloc(io, &chronicle.segmentName(.fromRaw(1)), gpa, .unlimited);
+    const segment_bytes = segment.len;
+    gpa.free(segment);
+    // Account 1 is seq 2, and the file says that it is seq 1.
+    var key: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key, 1, .little);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try format.encode(gpa, .{ .base_seq = .fromRaw(1), .segment_bytes = .fromRaw(segment_bytes), .name = "account", .version = 1, .kind = .exact }, &.{.exact(&key, .fromRaw(1), .fromRaw(starts[0]), 0)}, &out);
+    try dir.writeFile(io, .{ .sub_path = "00000000000000000001.account.cdx", .data = out.items });
+
+    const journal = try Journal.open(gpa, io, place.path, narrow);
+    defer journal.deinit(io);
+    var got: std.ArrayList(u64) = .empty;
+    defer got.deinit(gpa);
+    const q: Query = .{ .account = 1 };
+    {
+        const walk = try q.read(journal, io, .after(.fromRaw(0)));
+        defer walk.deinit(io);
+        try readSeqs(walk, io, q, 10, &got);
+        try expect.equalSlices(u64, &.{2}, got.items);
+    }
+    var status = try journal.indexStatus(io);
+    try testing.expect(status.indexes[0].indexed == 0 and status.indexes[0].missing == 1);
+    try expect.equal(Journal.BuildProgress{ .segment = .fromRaw(1), .left = 0 }, (try journal.buildIndexes(io)).?);
+    try testing.expect(try journal.buildIndexes(io) == null);
+    status = try journal.indexStatus(io);
+    for (status.indexes) |each| try testing.expect(each.indexed == 1 and each.missing == 0);
+    try expect.equal(1, status.indexes[0].rebuilt);
+    {
+        const walk = try q.read(journal, io, .after(.fromRaw(0)));
+        defer walk.deinit(io);
+        try readSeqs(walk, io, q, 10, &got);
+        try expect.equalSlices(u64, &.{2}, got.items);
+    }
+}
+
 test "indexes declared on a journal that holds records: reads are right before they are built, and buildIndexes builds them a segment a call" {
     const io = testing.io;
     const gpa = testing.allocator;
