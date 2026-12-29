@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 ### Breaking
 
 - A segment the log may begin at is format 3: the oldest one a `compact`, a `retain` or a `dropSegmentsBefore` keeps says in its header that what was before it was dropped on purpose. chronicle 0.13 and older refuse such a journal with `UnsupportedFormat`. They read a journal nothing was dropped from.
@@ -26,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - A sink may be called in the task of another append than the one whose record it is handed: the task that writes for those that wait feeds the sinks for them all.
+- Pins aegis 0.7.0, airlock 0.11.0, warp 0.8.0, strand 0.19.0 and reactor 0.13.0.
 
 ### Fixed
 
@@ -998,7 +1001,8 @@ back.
 - Fuzz tests over arbitrary journal and snapshot file contents, because the
   file shapes this package exists to survive are the ones nobody chose.
 
-[Unreleased]: https://github.com/pedronaugusto/chronicle/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/chronicle/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/pedronaugusto/chronicle/compare/v0.13.1...v0.14.0
 [0.11.0]: https://github.com/pedronaugusto/chronicle/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/pedronaugusto/chronicle/compare/v0.9.6...v0.10.0
 [0.9.6]: https://github.com/pedronaugusto/chronicle/compare/v0.9.5...v0.9.6
