@@ -3382,7 +3382,10 @@ pub fn Journal(comptime Event: type) type {
             }
             var rebuilt: Tail = .{};
             errdefer rebuilt.deinit(self.gpa);
-            const from = values.back(s.seq, self.config.tail_records) orelse s.log.baseSeq();
+            // The walk begins after this record: none of the tail's is before
+            // it, nor is it before the log.
+            const base = s.log.baseSeq();
+            const from = values.greater(values.back(s.seq, self.config.tail_records) orelse base, base);
 
             var scan = try s.log.scanFrom(io, from, .{ .may_write = true, .extent = .known });
             defer scan.deinit(io);
@@ -3406,7 +3409,10 @@ pub fn Journal(comptime Event: type) type {
             // ceiling may evict even the newest record while it is read.
             if (run.expected) |next| {
                 if (next != values.following(s.seq)) return error.DiscontinuousSeq;
-            } else if (s.log.baseSeq() != s.seq) {
+            } else if (from != s.seq or !s.log.newestIsEmpty()) {
+                // A walk from the newest record reads that one, or nothing
+                // where the segment after it has no record yet. Any other
+                // that reads nothing missed what the names say is there.
                 return error.DiscontinuousSeq;
             }
             forgetStreams(s);

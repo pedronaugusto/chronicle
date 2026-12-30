@@ -3408,6 +3408,13 @@ pub fn lastSeq(log: *const Self) Seq {
     return log.segments.items[log.segments.items.len - 1].last_seq;
 }
 
+/// Whether the newest segment holds no record: a rotation began it and none
+/// has followed, or the log holds none at all.
+pub fn newestIsEmpty(log: *const Self) bool {
+    if (log.segments.items.len == 0) return true;
+    return log.segments.items[log.segments.items.len - 1].count() == values.no_records;
+}
+
 /// One below the oldest sequence number the log still holds.
 pub fn baseSeq(log: *const Self) Seq {
     if (log.segments.items.len == 0) return values.beginning;

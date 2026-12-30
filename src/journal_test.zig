@@ -9227,6 +9227,75 @@ test "an event holding any JSON is appended byte for byte, read back at once or 
     };
 }
 
+test "a journal is compacted, opened and refreshed with a newest segment that holds no record, whatever its tail keeps" {
+    const io = testing.io;
+    const person = try chronicle.Stream.of("person");
+    for ([_]Records{ .fromRaw(0), .fromRaw(1), .fromRaw(1024) }) |tail| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try Journal.open(testing.allocator, io, ws.path, .{ .tail_records = tail });
+            defer journal.deinit(io);
+            for (1..3) |seq| _ = try journal.append(io, .fromRaw(@intCast(seq)), created(@intCast(seq), "n"), .{ .stream = .{ .id = person } });
+            try journal.truncateStreamBefore(io, person, .fromRaw(2));
+            // Record 1 becomes a stub, in a segment sealed for it: the one
+            // after it is empty until the next append.
+            try journal.compact(io, chronicle.beginning);
+            try expect.equal(@as(usize, 2), try journal.segmentCount(io));
+            try testing.expect(std.mem.find(u8, try ws.read(try ws.segment(1)), "\"sc\":") != null);
+            // Nothing is left to do, and that is no error either.
+            try journal.compact(io, chronicle.beginning);
+            try journal.refresh(io);
+            try expect.equal(Seq.fromRaw(2), try journal.lastSeq(io));
+        }
+        {
+            const reader = try Journal.open(testing.allocator, io, ws.path, .{ .access = .read, .tail_records = tail });
+            defer reader.deinit(io);
+            try reader.refresh(io);
+            try expect.equal(Seq.fromRaw(2), try reader.lastSeq(io));
+        }
+        const journal = try Journal.open(testing.allocator, io, ws.path, .{ .tail_records = tail });
+        defer journal.deinit(io);
+        const next = try journal.append(io, .fromRaw(3), created(3, "n"), .{ .stream = .{ .id = person } });
+        try expect.equal(Seq.fromRaw(3), next.seq);
+        try expect.equal(chronicle.StreamVersion.fromRaw(3), next.version.?);
+        try expect.equal(@as(usize, 2), try journal.segmentCount(io));
+        // Records 2 and 3: the stub is no event.
+        try expect.equal(Records.fromRaw(2), try journal.verify(io));
+    }
+}
+
+test "a rotation that stopped before its record leaves a journal that opens, whatever its tail keeps" {
+    const io = testing.io;
+    const J = chronicle.Journal(Carrying);
+    for ([_]Records{ .fromRaw(0), .fromRaw(1), .fromRaw(1024) }) |tail| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        try ws.write(try ws.segment(1),
+            \\{"chronicle":1,"base":1,"root":3116291790}
+            \\{"seq":1,"at":1,"v":1,"p":3116291790,"ev":{"took":{"id":1,"body":{"a":1,"a":2,"\u0061":[3]}}},"c":1280071838}
+            \\{"seq":2,"at":2,"v":1,"p":1280071838,"ev":{"took":{"id":2,"body":null}},"c":525161787}
+            \\
+        );
+        // Its first line says what is before it, and no record follows.
+        try ws.write(try ws.segment(3),
+            \\{"chronicle":1,"base":3,"root":525161787}
+            \\
+        );
+        {
+            const reader = try J.open(testing.allocator, io, ws.path, .{ .access = .read, .tail_records = tail });
+            defer reader.deinit(io);
+            try reader.refresh(io);
+            try expect.equal(Seq.fromRaw(2), try reader.lastSeq(io));
+        }
+        const journal = try J.open(testing.allocator, io, ws.path, .{ .tail_records = tail });
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(3), (try journal.append(io, .fromRaw(3), .{ .took = .{ .id = 3, .body = .null } }, .{})).seq);
+        try expect.equal(@as(usize, 2), try journal.segmentCount(io));
+        try expect.equal(Records.fromRaw(3), try journal.verify(io));
+    }
+}
+
 test "an event that is any JSON itself, or holds it beside its tag, is written and read" {
     const io = testing.io;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

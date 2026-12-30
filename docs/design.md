@@ -487,6 +487,11 @@ segment that may hold one, and writes none where nothing changes. A
 segment with a stub in it is format 2 in its header, or format 3 where the log begins
 with it (below), so chronicle 0.10 refuses it rather than read a stub as a record.
 
+Sealing the active segment for its stubs leaves a newest segment with no record until the
+next append, as a rotation stopped before its record does. Its name says which record comes
+next, and the log ends before it: a tail that keeps nothing begins its walk there, reads
+nothing and is whole.
+
 ## Field indexes
 
 A field index of a sealed segment is a file of its own beside it,
