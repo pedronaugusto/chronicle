@@ -111,7 +111,9 @@ try reopened.subscribe(io, &.{&restored.sink}, from);
 chronicle depends on a pinned strand package for record encoding and decoding: an
 `Event` is any type `strand.json` writes and reads back, a tagged union of structs being
 the expected shape, and a type with a meaning of its own declares strand's
-`strandSerialize` and `strandDeserialize`. A journal
+`strandSerialize` and `strandDeserialize`. A `chronicle.Raw`, as the event or in a field of
+one, is any JSON kept as its bytes, whatever names it repeats, however deep it goes and
+however long its numbers are, up to `max_record_bytes` for the record. A journal
 takes an allocator that must outlive it and owns a directory, active segment files, a
 bounded in-memory tail and a mutex. Journal, replay, follower, tailer, copied batch and
 reader-list results are opaque pointer owners: release each exactly once. Release

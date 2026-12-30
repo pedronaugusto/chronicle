@@ -13,6 +13,7 @@
 //! This file is internal. `chronicle.zig` is the package.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");
 const jsonl = @import("jsonl.zig");
 const strand = jsonl.strand;
@@ -210,14 +211,21 @@ fn seqOf(value: []const u8) ?Seq {
 /// The members of `line` this file reads, through strand's member iterator,
 /// once: the line is checked to be one JSON object, and a member named twice
 /// is refused, as a parse of the record refuses one.
-pub fn read(_: void, line: []const u8) NotRecord!Fields {
+///
+/// What a member's value holds is checked to be JSON and no more: which of it a
+/// record may not hold depends on what its event is read as, and is said by the
+/// read that knows. A value nested past 1024 levels takes a bit a level on
+/// `gpa` while it is passed over, which is a sixteenth of the line's length at
+/// most, before the room a list grows by. Nothing else is allocated, and
+/// nothing is kept.
+pub fn read(gpa: Allocator, line: []const u8) (NotRecord || Allocator.Error)!Fields {
     var members: strand.json.Members = undefined;
-    members.init(line, .{ .limits = .sized(line.len) });
+    members.init(line, .{ .limits = .sized(line.len), .raw = .syntax, .gpa = gpa });
     var fields: Fields = .{};
     var last: ?strand.json.Member = null;
     var before_last: ?strand.json.Member = null;
     var checksum = false;
-    while (members.next() catch return error.NotRecord) |member| {
+    while (members.next() catch |err| return refusal(err)) |member| {
         before_last = last;
         last = member;
         const names = .{ "seq", "at", "v", "p", "bf", "bl", "s", "sv", "x", "sc", "u" };
@@ -239,7 +247,7 @@ pub fn read(_: void, line: []const u8) NotRecord!Fields {
             },
         }
     }
-    _ = members.finish() catch return error.NotRecord;
+    _ = members.finish() catch |err| return refusal(err);
     if (last) |member| if (member.is("c")) {
         if (integerOf(u32, member.value)) |c| {
             // A stub's own checksum is the member before its `c`, and covers
@@ -252,6 +260,15 @@ pub fn read(_: void, line: []const u8) NotRecord!Fields {
         }
     };
     return fields;
+}
+
+/// A line that could not be read for want of memory is not one that is no
+/// record: an open would take the second for damage.
+fn refusal(err: strand.json.MembersError) (NotRecord || Allocator.Error) {
+    return switch (err) {
+        error.OutOfMemory, error.AllocationLimit => error.OutOfMemory,
+        error.SyntaxError, error.UnexpectedType, error.InputLimit, error.DepthLimit, error.ItemLimit, error.LengthLimit, error.WorkLimit => error.NotRecord,
+    };
 }
 
 /// The batch a record of sequence number `seq` names, when it is one that
@@ -274,13 +291,13 @@ fn checkedBatch(seq: Seq, first: i64, last: i64) ?Batch {
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 
-fn headOf(line: []const u8) error{ NotRecord, Corrupt }!Head {
-    return (try read({}, line)).head();
+fn headOf(line: []const u8) (NotRecord || Allocator.Error || error{Corrupt})!Head {
+    return (try read(testing.allocator, line)).head();
 }
 
 test "a line in any spelling reads as the same envelope" {
     const written = "{\"seq\":7,\"at\":-3,\"v\":2,\"p\":11,\"ev\":{\"x\":1},\"c\":42}";
-    const fields = try read({}, written);
+    const fields = try read(testing.allocator, written);
     try expect.equal(@as(u32, 42), fields.trailer.?.c);
     try testing.expectEqualStrings("{\"seq\":7,\"at\":-3,\"v\":2,\"p\":11,\"ev\":{\"x\":1}", fields.trailer.?.covered);
     const head = try fields.head();
@@ -289,7 +306,7 @@ test "a line in any spelling reads as the same envelope" {
 
     // Reordered, spaced and escaped, the same envelope.
     const by_hand = "{ \"p\" : 11, \"ev\" : {\"x\":1}, \"v\":2, \"\\u0061t\":-3, \"seq\":7 , \"c\" : 42 }\t";
-    const other_fields = try read({}, by_hand);
+    const other_fields = try read(testing.allocator, by_hand);
     const other = try other_fields.head();
     try expect.equal(head.seq, other.seq);
     try expect.equal(head.at, other.at);
@@ -324,17 +341,32 @@ test "a line in any spelling reads as the same envelope" {
     }) |line| try expect.failure(error.NotRecord, headOf(line));
     // A record whose `p` is inside its event as well as its envelope is read
     // for its envelope's.
-    const shadowed = try read({}, "{\"ev\":{\"q\":1,\"p\":99},\"seq\":1,\"at\":1,\"v\":1,\"p\":5,\"c\":3}");
+    const shadowed = try read(testing.allocator, "{\"ev\":{\"q\":1,\"p\":99},\"seq\":1,\"at\":1,\"v\":1,\"p\":5,\"c\":3}");
     try expect.equal(@as(?u32, 5), shadowed.backLink());
     // A timestamp that is not an integer is no timestamp, not a bad line.
-    try expect.equal(Stamp{ .seq = Seq.fromRaw(3), .at = null }, (try read({}, "{\"at\":\"x\",\"seq\":3}")).stamp().?);
-    try expect.equal(@as(?Stamp, null), (try read({}, "{\"seq\":0,\"at\":1,\"v\":1}")).stamp());
+    try expect.equal(Stamp{ .seq = Seq.fromRaw(3), .at = null }, (try read(testing.allocator, "{\"at\":\"x\",\"seq\":3}")).stamp().?);
+    try expect.equal(@as(?Stamp, null), (try read(testing.allocator, "{\"seq\":0,\"at\":1,\"v\":1}")).stamp());
     // A checksum only as the last member, an integer that fits a `u32`.
-    try expect.equal(@as(?Trailer, null), (try read({}, "{\"c\":1,\"seq\":1}")).trailer);
-    try expect.equal(@as(?Trailer, null), (try read({}, "{\"seq\":1,\"c\":4294967296}")).trailer);
-    try expect.equal(@as(?Trailer, null), (try read({}, "{\"seq\":1,\"c\":-1}")).trailer);
+    try expect.equal(@as(?Trailer, null), (try read(testing.allocator, "{\"c\":1,\"seq\":1}")).trailer);
+    try expect.equal(@as(?Trailer, null), (try read(testing.allocator, "{\"seq\":1,\"c\":4294967296}")).trailer);
+    try expect.equal(@as(?Trailer, null), (try read(testing.allocator, "{\"seq\":1,\"c\":-1}")).trailer);
     // Alone, it covers nothing: there is nothing before the brace.
-    try testing.expectEqualStrings("", (try read({}, "{\"c\":0}")).trailer.?.covered);
+    try testing.expectEqualStrings("", (try read(testing.allocator, "{\"c\":0}")).trailer.?.covered);
+}
+
+test "a member's value is any JSON, and memory running out for a deep one is not a bad line" {
+    const levels = 1500;
+    const before = "{\"seq\":1,\"at\":1,\"v\":1,\"p\":1,\"ev\":";
+    const deep = before ++ &@as([levels]u8, @splat('[')) ++ &@as([levels]u8, @splat(']')) ++ ",\"c\":9}";
+    const fields = try read(testing.allocator, deep);
+    try expect.equal(@as(u32, 9), fields.trailer.?.c);
+    try expect.equal(Span{ .from = before.len, .to = before.len + 2 * levels }, fields.ev.?);
+    try expect.failure(error.OutOfMemory, read(testing.failing_allocator, deep));
+
+    // A name twice in a value is the value's own; one bracket short is no JSON.
+    const twice = try headOf(before ++ "{\"a\":1,\"a\":{\"seq\":2,\"seq\":3}}}");
+    try expect.equal(Seq.fromRaw(1), twice.seq);
+    try expect.failure(error.NotRecord, read(testing.allocator, before ++ &@as([levels]u8, @splat('[')) ++ &@as([levels - 1]u8, @splat(']')) ++ "}"));
 }
 
 test "a record of an atomic batch names a batch it can be in" {
@@ -352,13 +384,13 @@ test "a record of an atomic batch names a batch it can be in" {
         "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"bf\":5,\"bl\":9,\"ev\":{}}",
     }) |bad| {
         try expect.failure(error.Corrupt, headOf(bad));
-        try expect.equal(@as(?Batch, null), (try read({}, bad)).batchOf());
+        try expect.equal(@as(?Batch, null), (try read(testing.allocator, bad)).batchOf());
     }
 }
 
 test "a record says when a record before its commit was not durable" {
     const line = "{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{},\"u\":1,\"c\":9}";
-    const fields = try read({}, line);
+    const fields = try read(testing.allocator, line);
     try testing.expect((try fields.head()).unsynced_before);
     // Inside the checksum.
     try testing.expectEqualStrings("{\"seq\":4,\"at\":1,\"v\":1,\"p\":2,\"ev\":{},\"u\":1", fields.trailer.?.covered);

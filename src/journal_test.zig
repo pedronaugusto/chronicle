@@ -9083,6 +9083,358 @@ test "copySince preserves exact migrated Raw bytes" {
     try testing.expect(std.mem.find(u8, batch.records()[0].bytes, "\"ev\":{}") != null);
 }
 
+/// Events that carry JSON they do not read, alone and beside what they do.
+const Carrying = union(enum) {
+    took: struct { id: u32, body: chronicle.Raw, note: ?chronicle.Raw = null },
+    many: []const chronicle.Raw,
+    unknown: chronicle.Raw,
+
+    /// A type of its own, whose digits are held to strand's limit.
+    const Weighed = union(enum) { took: struct { weight: f64, body: chronicle.Raw } };
+    /// The same members beside the name of the arm, which may come after them.
+    const Named = union(enum) {
+        took: struct { id: u32, body: chronicle.Raw, note: ?chronicle.Raw = null },
+        gone: struct {},
+
+        pub const strand = .{ .tag = "kind" };
+    };
+};
+
+/// How deep `anyJson`'s deep value goes, in objects and arrays: past strand's
+/// limit for a value of a type, and past what is held of it without memory.
+const deep_levels = 3000;
+
+/// JSON that no value read into a type may be, each for one reason: a member
+/// given twice, spelled alike and not; nesting past 128; numbers past a kilobyte.
+fn anyJson(a: std.mem.Allocator) ![3][]const u8 {
+    var deep: std.Io.Writer.Allocating = .init(a);
+    try deep.writer.splatBytesAll("[{\"k\":", deep_levels / 2);
+    try deep.writer.writeAll("[]");
+    try deep.writer.splatBytesAll("}]", deep_levels / 2);
+    var long: std.Io.Writer.Allocating = .init(a);
+    try long.writer.writeAll("{\"whole\":-1");
+    try long.writer.splatByteAll('7', 4000);
+    try long.writer.writeAll(",\"part\":0.");
+    try long.writer.splatByteAll('3', 4000);
+    try long.writer.writeAll("e-12}");
+    return .{ "{\"a\":1,\"a\":{\"b\":2,\"b\":[3]},\"\\u0061\":null}", deep.written(), long.written() };
+}
+
+test "events holding any JSON, in a segment written by hand, are opened and read as they are" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = chronicle.Journal(Carrying);
+    for (try anyJson(a)) |body| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        // The last record holds one too: an open reads it before any other.
+        try ws.writeRecords(1, 1, &.{
+            .{ .seq = 1, .at = 1, .ev = try a.print("{{\"took\":{{\"id\":1,\"body\":{s}}}}}", .{body}) },
+            .{ .seq = 2, .at = 2, .ev = try a.print("{{\"many\":[1,{s},\"x\"]}}", .{body}) },
+            .{ .seq = 3, .at = 3, .ev = try a.print("{{\"took\":{{\"note\":{s},\"body\":{s},\"id\":3}}}}", .{ body, body }) },
+        });
+        const journal = try J.open(testing.allocator, io, ws.path, .{ .verify = .full });
+        defer journal.deinit(io);
+        try expect.equal(Records.fromRaw(3), try journal.verify(io));
+        try expect.equal(@as(?Seq, Seq.fromRaw(2)), try journal.seqAtOrAfter(io, .fromRaw(2)));
+
+        const walk = try journal.replay(io, chronicle.beginning);
+        defer walk.deinit(io);
+        try testing.expectEqualStrings(body, (try walk.next(io)).?.event.took.body.bytes);
+        const many = (try walk.next(io)).?.event.many;
+        try expect.equal(@as(usize, 3), many.len);
+        try testing.expectEqualStrings(body, many[1].bytes);
+        const third = (try walk.next(io)).?.event.took;
+        try testing.expectEqualStrings(body, third.body.bytes);
+        try testing.expectEqualStrings(body, third.note.?.bytes);
+        try testing.expect(try walk.next(io) == null);
+
+        const back = try journal.replayBack(io, null);
+        defer back.deinit(io);
+        try testing.expectEqualStrings(body, (try back.next(io)).?.event.took.note.?.bytes);
+
+        // The tail an open reads, and the records a caller copies.
+        const batch = try journal.copySince(testing.allocator, io, chronicle.beginning);
+        defer batch.deinit();
+        try testing.expectEqualStrings(body, batch.records()[0].event.took.body.bytes);
+    }
+}
+
+test "a record of an older journal that gives a member twice reads back" {
+    const io = testing.io;
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    // The bytes an older version leaves, the checksums worked out apart from
+    // this package.
+    try ws.write(try ws.segment(1),
+        \\{"chronicle":1,"base":1,"root":3116291790}
+        \\{"seq":1,"at":1,"v":1,"p":3116291790,"ev":{"took":{"id":1,"body":{"a":1,"a":2,"\u0061":[3]}}},"c":1280071838}
+        \\{"seq":2,"at":2,"v":1,"p":1280071838,"ev":{"took":{"id":2,"body":null}},"c":525161787}
+        \\
+    );
+    const journal = try chronicle.Journal(Carrying).open(testing.allocator, io, ws.path, .{});
+    defer journal.deinit(io);
+    try expect.equal(Records.fromRaw(2), try journal.verify(io));
+    const walk = try journal.replay(io, chronicle.beginning);
+    defer walk.deinit(io);
+    try testing.expectEqualStrings("{\"a\":1,\"a\":2,\"\\u0061\":[3]}", (try walk.next(io)).?.event.took.body.bytes);
+    try expect.equal(Seq.fromRaw(3), (try journal.append(io, .fromRaw(3), .{ .took = .{ .id = 3, .body = .null } }, .{})).seq);
+}
+
+test "an event holding any JSON is appended byte for byte, read back at once or not" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = chronicle.Journal(Carrying);
+    const stream = try chronicle.Stream.of("a");
+    for (try anyJson(a)) |body| for ([_]Records{ .fromRaw(0), .fromRaw(1024) }) |tail| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        const event: Carrying = .{ .took = .{ .id = 1, .body = .{ .bytes = body } } };
+        {
+            const journal = try J.open(testing.allocator, io, ws.path, .{ .tail_records = tail });
+            defer journal.deinit(io);
+            _ = try journal.append(io, .fromRaw(1), event, .{});
+            _ = try journal.append(io, .fromRaw(2), event, .{ .stream = .{ .id = stream } });
+            _ = try journal.appendAll(io, &.{
+                .{ .at = .fromRaw(3), .event = .{ .many = &.{ .{ .bytes = body }, .null } } },
+                .{ .at = .fromRaw(4), .event = event },
+            }, .{ .commit = .atomic, .stream = .{ .id = stream } });
+        }
+        // On the disk as it was given.
+        const segment = try ws.read(try ws.segment(1));
+        try expect.equal(@as(usize, 3), std.mem.count(u8, segment, try a.print(",\"body\":{s},\"note\":null}}}}", .{body})));
+        try expect.equal(@as(usize, 1), std.mem.count(u8, segment, try a.print(",\"ev\":{{\"many\":[{s},null]}}", .{body})));
+
+        const journal = try J.open(testing.allocator, io, ws.path, .{ .tail_records = tail });
+        defer journal.deinit(io);
+        try expect.equal(Records.fromRaw(4), try journal.verify(io));
+        const read = try journal.readStream(io, stream, .fromRaw(1));
+        defer read.deinit(io);
+        try testing.expectEqualStrings(body, (try read.next(io)).?.event.took.body.bytes);
+        // Compaction copies the lines it keeps, and a truncated stream's go.
+        try journal.truncateStreamBefore(io, stream, .fromRaw(3));
+        try journal.compact(io, Seq.fromRaw(1));
+        const left = try journal.replay(io, Seq.fromRaw(1));
+        defer left.deinit(io);
+        const last = (try left.next(io)).?;
+        try expect.equal(Seq.fromRaw(4), last.seq);
+        try testing.expectEqualStrings(body, last.event.took.body.bytes);
+        try testing.expect(try left.next(io) == null);
+    };
+}
+
+test "an event that is any JSON itself, or holds it beside its tag, is written and read" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (try anyJson(a)) |body| {
+        {
+            var ws = try Workspace.init("log");
+            defer ws.deinit();
+            const journal = try chronicle.Journal(chronicle.Raw).open(testing.allocator, io, ws.path, .{});
+            defer journal.deinit(io);
+            _ = try journal.append(io, .fromRaw(1), .{ .bytes = body }, .{});
+            const walk = try journal.replay(io, chronicle.beginning);
+            defer walk.deinit(io);
+            try testing.expectEqualStrings(body, (try walk.next(io)).?.event.bytes);
+        }
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        // The arm's name first, as it is written, and after what it names.
+        try ws.writeRecords(1, 1, &.{
+            .{ .seq = 1, .ev = try a.print("{{\"kind\":\"took\",\"id\":1,\"body\":{s},\"note\":{s}}}", .{ body, body }) },
+            .{ .seq = 2, .ev = try a.print("{{\"id\":1,\"body\":{s},\"note\":{s},\"kind\":\"took\"}}", .{ body, body }) },
+        });
+        const journal = try chronicle.Journal(Carrying.Named).open(testing.allocator, io, ws.path, .{});
+        defer journal.deinit(io);
+        const walk = try journal.replay(io, chronicle.beginning);
+        defer walk.deinit(io);
+        for (0..2) |_| {
+            const took = (try walk.next(io)).?.event.took;
+            try testing.expectEqualStrings(body, took.body.bytes);
+            try testing.expectEqualStrings(body, took.note.?.bytes);
+        }
+    }
+}
+
+test "an older event of any JSON reaches the migrate hook, and the unknown arm, as its bytes" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = chronicle.Journal(Carrying);
+    const migrate = struct {
+        fn f(_: std.mem.Allocator, _: u32, event: chronicle.Raw) J.MigrateError!Carrying {
+            return .{ .took = .{ .id = 9, .body = event } };
+        }
+    }.f;
+    for (try anyJson(a)) |body| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        try ws.writeRecords(1, 1, &.{.{ .seq = 1, .ev = body }});
+        {
+            const journal = try J.open(testing.allocator, io, ws.path, .{ .schema_version = 2, .migrate = migrate });
+            defer journal.deinit(io);
+            const walk = try journal.replay(io, chronicle.beginning);
+            defer walk.deinit(io);
+            try testing.expectEqualStrings(body, (try walk.next(io)).?.event.took.body.bytes);
+        }
+        const journal = try J.open(testing.allocator, io, ws.path, .{ .schema_version = 2 });
+        defer journal.deinit(io);
+        const walk = try journal.replay(io, chronicle.beginning);
+        defer walk.deinit(io);
+        try testing.expectEqualStrings(body, (try walk.next(io)).?.event.unknown.bytes);
+    }
+}
+
+test "what a record holds in a type stays strict beside JSON that is kept" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const twice = (try anyJson(a))[0];
+    const digits: []const u8 = &@as([2000]u8, @splat('3'));
+
+    inline for (.{ Carrying, Carrying, Carrying.Named, Carrying.Weighed, strand.json.Value }, [_][]const u8{
+        // A field given twice, before what is kept and after it.
+        try a.print("{{\"took\":{{\"id\":1,\"id\":1,\"body\":{s}}}}}", .{twice}),
+        try a.print("{{\"took\":{{\"id\":1,\"body\":{s},\"body\":1}}}}", .{twice}),
+        try a.print("{{\"id\":1,\"body\":{s},\"id\":1,\"kind\":\"took\"}}", .{twice}),
+        // A number too long for the limit a type is read under.
+        try a.print("{{\"took\":{{\"weight\":0.{s},\"body\":{s}}}}}", .{ digits, twice }),
+        // Any JSON, read into a value.
+        twice,
+    }) |Event_, ev| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        try ws.writeRecords(1, 1, &.{.{ .seq = 1, .ev = ev }});
+        try expect.failure(error.CorruptRecord, chronicle.Journal(Event_).open(testing.allocator, io, ws.path, .{}));
+    }
+
+    // The envelope's own members, too.
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    var written: Handwritten = try .init(1, 1);
+    defer written.deinit();
+    try written.checked(try a.print("{{\"seq\":1,\"at\":1,\"at\":1,\"v\":1,\"p\":1,\"ev\":{{\"took\":{{\"id\":1,\"body\":{s}}}}}", .{twice}));
+    try ws.write(try ws.segment(1), written.written());
+    try expect.failure(error.CorruptRecord, chronicle.Journal(Carrying).open(testing.allocator, io, ws.path, .{}));
+
+    // And what is written: a value that gives a name twice, and one whose
+    // number is past the limit a value is read under.
+    var values_at = try Workspace.init("log");
+    defer values_at.deinit();
+    const journal = try chronicle.Journal(strand.json.Value).open(testing.allocator, io, values_at.path, .{ .tail_records = .fromRaw(0) });
+    defer journal.deinit(io);
+    const one: strand.json.Value = .{ .number = "1" };
+    try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{ .object = &.{ .{ .key = "a", .value = one }, .{ .key = "a", .value = one } } }, .{}));
+    try expect.failure(error.RecordTooLarge, journal.append(io, .fromRaw(1), .{ .number = digits }, .{}));
+    try expect.equal(chronicle.beginning, try journal.lastSeq(io));
+}
+
+test "what is not JSON is refused where any JSON is kept, on writing and on reading" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = chronicle.Journal(Carrying);
+    const deep = (try anyJson(a))[1];
+    const wrong_close = try a.dupe(u8, deep);
+    wrong_close[wrong_close.len - 1] = '}';
+    for ([_][]const u8{
+        "",
+        "{\"a\":1",
+        "[1,]",
+        "[,1]",
+        "{\"a\":1,}",
+        "{\"a\" 1}",
+        "{1:1}",
+        "[1 2]",
+        "[1}",
+        "{\"a\":1]",
+        "01",
+        "1.",
+        "\"\x01\"",
+        "\"\xff\"",
+        "nul",
+        "1 2",
+        "[1]]",
+        deep[0 .. deep.len - 1],
+        wrong_close,
+    }) |bad| {
+        var ws = try Workspace.init("log");
+        defer ws.deinit();
+        {
+            const journal = try J.open(testing.allocator, io, ws.path, .{ .tail_records = .fromRaw(0) });
+            defer journal.deinit(io);
+            try expect.failure(error.NotRoundTrippable, journal.append(io, .fromRaw(1), .{ .took = .{ .id = 1, .body = .{ .bytes = bad } } }, .{}));
+            try expect.equal(chronicle.beginning, try journal.lastSeq(io));
+            try expect.equal(Records.fromRaw(0), try journal.verify(io));
+        }
+        var by_hand = try Workspace.init("log");
+        defer by_hand.deinit();
+        try by_hand.writeRecords(1, 1, &.{.{ .seq = 1, .ev = try a.print("{{\"took\":{{\"id\":1,\"body\":{s}}}}}", .{bad}) }});
+        try expect.failure(error.CorruptRecord, J.open(testing.allocator, io, by_hand.path, .{}));
+    }
+}
+
+test "a record as deep as its size allows is kept, and one past it is too large" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = chronicle.Journal(chronicle.Raw);
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    const max = 256 * 1024;
+    const journal = try J.open(testing.allocator, io, ws.path, .{ .max_record_bytes = .fromRaw(max) });
+    defer journal.deinit(io);
+    // Two bytes a level, but for the envelope's hundred or so.
+    const levels = (max - 128) / 2;
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.splatByteAll('[', levels);
+    try text.writer.splatByteAll(']', levels);
+    _ = try journal.append(io, .fromRaw(1), .{ .bytes = text.written() }, .{});
+    const walk = try journal.replay(io, chronicle.beginning);
+    defer walk.deinit(io);
+    try testing.expectEqualStrings(text.written(), (try walk.next(io)).?.event.bytes);
+
+    text.clearRetainingCapacity();
+    try text.writer.splatByteAll('[', max / 2);
+    try text.writer.splatByteAll(']', max / 2);
+    try expect.failure(error.RecordTooLarge, journal.append(io, .fromRaw(2), .{ .bytes = text.written() }, .{}));
+    try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+}
+
+test "a deep record that memory runs out for is not taken for damage" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = chronicle.Journal(Carrying);
+    var ws = try Workspace.init("log");
+    defer ws.deinit();
+    try ws.writeRecords(1, 1, &.{.{ .seq = 1, .ev = try a.print("{{\"took\":{{\"id\":1,\"body\":{s}}}}}", .{(try anyJson(a))[1]}) }});
+    const before = try ws.read(try ws.segment(1));
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        const journal = J.open(failing.allocator(), io, ws.path, .{}) catch |err| {
+            if (err != error.OutOfMemory) return err;
+            try testing.expectEqualStrings(before, try ws.read(try ws.segment(1)));
+            continue;
+        };
+        defer journal.deinit(io);
+        try expect.equal(Seq.fromRaw(1), try journal.lastSeq(io));
+        if (!failing.has_induced_failure) break;
+    }
+}
+
 test "an event of any width is appended and read back as it was given" {
     const io = testing.io;
     var ws = try Workspace.init("log");

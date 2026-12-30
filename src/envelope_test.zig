@@ -61,8 +61,11 @@ fn checkEnvelope(line: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const Any = json.Reading(.{ .duplicates = .by_type });
-    const fields = read({}, line);
-    const parsed = Any.parseLeaky(json.Value, a, line, .{}) catch {
+    // The envelope leaves what a member's value holds to who reads it, so the
+    // parser is let as deep as the line can go.
+    const whole: Any.ParseOptions = .{ .limits = .{ .depth = 1024 } };
+    const fields = read(testing.allocator, line);
+    const parsed = Any.parseLeaky(json.Value, a, line, whole) catch {
         try expect.failure(error.NotRecord, fields);
         return;
     };
@@ -77,10 +80,10 @@ fn checkEnvelope(line: []const u8) !void {
     }
     const found = try fields;
     for (members) |member| inline for (names[0..7]) |name| if (std.mem.eql(u8, member.key, name)) {
-        try expect.equalDeep(member.value, try Any.parseLeaky(json.Value, a, @field(found, name).?, .{}));
+        try expect.equalDeep(member.value, try Any.parseLeaky(json.Value, a, @field(found, name).?, whole));
     };
     for (members) |member| if (std.mem.eql(u8, member.key, "ev")) {
-        try expect.equalDeep(member.value, try Any.parseLeaky(json.Value, a, line[found.ev.?.from..found.ev.?.to], .{}));
+        try expect.equalDeep(member.value, try Any.parseLeaky(json.Value, a, line[found.ev.?.from..found.ev.?.to], whole));
     };
     const last = if (members.len == 0) null else members[members.len - 1];
     const closes = last != null and std.mem.eql(u8, last.?.key, "c") and last.?.value == .number and json.intOf(u32, last.?.value.number) != null;
@@ -103,7 +106,7 @@ fn checkEnvelope(line: []const u8) !void {
         head.seq, head.at, head.v, head.p, batch, line[head.ev.from..head.ev.to], if (head.unsynced_before) ",\"u\":1" else "",
     });
     const written = try a.print("{s},\"c\":{d}}}", .{ prefix, if (found.trailer) |t| t.c else 7 });
-    const again = try read({}, written);
+    const again = try read(testing.allocator, written);
     const other = try again.head();
     try expect.equal(head.seq, other.seq);
     try expect.equal(head.at, other.at);

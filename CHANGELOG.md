@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A record with a value nested past 1024 levels takes a bit a level on the journal's allocator while its envelope is read, an open's first look at the log included. Running out of it is `OutOfMemory`.
+
+### Fixed
+
+- A `Raw`, as the event or in a field of one, is appended and read back whenever it is JSON: with a member given twice, nested past 128 levels, or holding a number longer than 1 KiB. An append refused such an event with `NotRoundTrippable` or `RecordTooLarge`, and a journal that held one did not open, or stopped a replay at it with `CorruptRecord`. `Options.max_record_bytes` bounds it as it bounds every record. A field given twice, a `strand.json.Value` and everything else read into a type are refused as before, in the same record too.
+- A `Raw` longer than 16 MiB, in a journal whose records may not be so long, is refused with `RecordTooLarge`, where it was `NotRoundTrippable`.
+
 ## [0.14.0] - 2026-12-29
 
 ### Breaking

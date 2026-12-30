@@ -856,8 +856,12 @@ pub fn Journal(comptime Event: type) type {
         /// append never writes what a read refuses. Strict, because an event
         /// that writes a member it does not read back would not come back
         /// as the event that was appended.
+        ///
+        /// A `Raw` in it is any JSON: what it repeats, how deep it goes and how
+        /// long its numbers are is for whoever parses its bytes to judge. What is
+        /// read into a type is held to strand's limits, in the same record too.
         fn eventParse(line_bytes: usize) json.ParseOptions {
-            return .{ .limits = .sized(line_bytes) };
+            return .{ .limits = .sized(line_bytes), .raw = .syntax };
         }
 
         const unknown_arm: ?UnknownArm = blk: {
@@ -1460,7 +1464,7 @@ pub fn Journal(comptime Event: type) type {
                             continue;
                         },
                     };
-                    const header = try line.parse({}, parseHeader);
+                    const header = try line.parse(walk.journal.gpa, parseHeader);
                     try walk.run.accept(header);
                     // A stub keeps its place in the sequence, and is no event.
                     if (header.removed) continue;
@@ -1592,7 +1596,7 @@ pub fn Journal(comptime Event: type) type {
                     else => |e| return e,
                 }) orelse return error.StalePosition;
                 if (walk.scan.at != 0 or walk.scan.position != last.end) return error.StalePosition;
-                const header = line.parse({}, parseHeader) catch return error.StalePosition;
+                const header = line.parse(walk.journal.gpa, parseHeader) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.StalePosition;
                 if (header.seq != last.seq or header.c != last.checksum) return error.StalePosition;
                 walk.run.expected = values.following(last.seq);
                 walk.run.link = last.checksum;
@@ -1613,7 +1617,7 @@ pub fn Journal(comptime Event: type) type {
                         if (boundary.after_gap) walk.run.restart();
                         try walk.run.beginSegment(boundary);
                     }
-                    const header = try line.parse({}, parseHeader);
+                    const header = try line.parse(walk.journal.gpa, parseHeader);
                     if (walk.bound) |*bound| if (!bound.continues(header)) {
                         bound.parted = true;
                         break;
@@ -1811,7 +1815,7 @@ pub fn Journal(comptime Event: type) type {
                     else => |e| return e,
                 }) orelse return walk.distrust(io);
                 if (!walk.inSegment() or walk.scan.line_start != place.offset) return walk.distrust(io);
-                const header = line.parse({}, parseHeader) catch return walk.distrust(io);
+                const header = line.parse(walk.journal.gpa, parseHeader) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else walk.distrust(io);
                 // A stub carries no key in a field index.
                 if (header.seq != place.seq or header.removed) return walk.distrust(io);
                 _ = walk.arena.reset(.retain_capacity);
@@ -1851,7 +1855,7 @@ pub fn Journal(comptime Event: type) type {
                 }) |line| {
                     _ = walk.scan.takeBoundary();
                     if (!walk.inSegment()) break;
-                    const header = try line.parse({}, parseHeader);
+                    const header = try line.parse(walk.journal.gpa, parseHeader);
                     if (values.below(by.through, header.seq)) break;
                     if (!values.below(by.after, header.seq)) continue;
                     // Where the read stands moves past a stub, which holds
@@ -2121,7 +2125,7 @@ pub fn Journal(comptime Event: type) type {
             }) |line| {
                 _ = scan.takeBoundary();
                 if ((scan.walking() orelse break) != segment.base_seq) break;
-                const header = try line.parse({}, parseHeader);
+                const header = try line.parse(self.gpa, parseHeader);
                 if (values.below(segment.last_seq, header.seq)) break;
                 // A stub carries no key in a field index.
                 if (header.removed) continue;
@@ -3208,7 +3212,7 @@ pub fn Journal(comptime Event: type) type {
                     error.WriteFailed => error.NotRoundTrippable,
                 },
                 error.OutOfMemory => error.OutOfMemory,
-                error.OutputLimit, error.LengthLimit, error.ItemLimit, error.WorkLimit, error.AllocationLimit => error.RecordTooLarge,
+                error.InputLimit, error.OutputLimit, error.LengthLimit, error.ItemLimit, error.WorkLimit, error.AllocationLimit => error.RecordTooLarge,
                 else => error.NotRoundTrippable,
             };
         }
@@ -3221,7 +3225,8 @@ pub fn Journal(comptime Event: type) type {
         /// back before this returns.
         fn openLine(self: *const Self, encoding: *Encoding, seq: Seq, at: Time, back_link: u32, event: Event, batch: ?envelope.Batch, place: ?StreamAt) AppendError!json.OpenObject {
             const out = &encoding.output;
-            const value_options: json.WriteOptions = .{ .gpa = self.gpa, .limits = .sized(values.limit(self.config.max_record_bytes)) };
+            // A `Raw` is checked as `eventParse` has it read.
+            const value_options: json.WriteOptions = .{ .gpa = self.gpa, .limits = .sized(values.limit(self.config.max_record_bytes)), .raw = .syntax };
             const v = self.config.schema_version;
             return (if (batch) |b| (if (place) |in| json.writeObjectOpen(&out.writer, LineInStreamBatch{
                 .seq = seq.raw(),
@@ -3330,7 +3335,10 @@ pub fn Journal(comptime Event: type) type {
             // found by the envelope reader every replay uses, and parsed
             // exactly as every read parses it, so an event a read would
             // refuse is refused here, before it reaches the disk.
-            const fields = envelope.read({}, stored) catch return error.NotRoundTrippable;
+            const fields = envelope.read(self.gpa, stored) catch |err| switch (err) {
+                error.NotRecord => return error.NotRoundTrippable,
+                error.OutOfMemory => |e| return e,
+            };
             const span = (fields.head() catch return error.NotRoundTrippable).ev;
             const parsed = json.parseLeaky(
                 Event,
@@ -3382,7 +3390,7 @@ pub fn Journal(comptime Event: type) type {
             var run: Continuity = .{ .cursor = from };
             while (try scan.next(io)) |line| {
                 if (scan.takeBoundary()) |boundary| try run.beginSegment(boundary);
-                const header = try line.parse({}, parseHeader);
+                const header = try line.parse(self.gpa, parseHeader);
                 if (!try run.accept(header) or header.removed) continue;
 
                 const arena = try createArena(self.gpa);
@@ -3605,9 +3613,13 @@ pub fn Journal(comptime Event: type) type {
         /// stream `id` the place names.
         fn lineAt(self: *Self, s: *State, io: Io, id: []const u8, place: StreamPlace) RefreshError!?HeldLine {
             const bytes = try s.log.lineOf(io, place.segment, place.offset) orelse return null;
+            errdefer self.gpa.free(bytes);
             // Part of a line, or a damaged one, has no header: which of
             // the two is told by looking the record up again.
-            const parsed = parseHeader({}, bytes) catch null;
+            const parsed: ?Header = parseHeader(self.gpa, bytes) catch |err| switch (err) {
+                error.CorruptRecord, error.ChecksumMismatch => null,
+                error.OutOfMemory => |e| return e,
+            };
             if (parsed) |header| if (header.in_stream) |in| {
                 if (header.seq == place.seq and in.version == place.version and
                     std.mem.eql(u8, bytes[in.id.from..in.id.to], id)) return .{ .bytes = bytes, .header = header };
@@ -4182,7 +4194,7 @@ pub fn Journal(comptime Event: type) type {
             if (try s.log.scanAtInto(io, &scan, segment.base_seq, values.no_bytes)) {
                 while (try scan.next(io)) |line| {
                     if (scan.bases[scan.at] != segment.base_seq) break;
-                    const header = try line.parse({}, parseHeader);
+                    const header = try line.parse(self.gpa, parseHeader);
                     const in = header.in_stream orelse continue;
                     const bytes = line.readForParse();
                     try placed.append(self.gpa, .{
@@ -4308,7 +4320,7 @@ pub fn Journal(comptime Event: type) type {
             defer scan.deinit(io);
             if (!try s.log.scanAtInto(io, &scan, active.base_seq, values.no_bytes)) return;
             while (try scan.next(io)) |line| {
-                const header = try line.parse({}, parseHeader);
+                const header = try line.parse(self.gpa, parseHeader);
                 // A reader's file may have grown past what it has taken in.
                 if (header.seq.compare(active.last_seq) == .gt) break;
                 const in = header.in_stream orelse continue;
@@ -4439,12 +4451,12 @@ pub fn Journal(comptime Event: type) type {
         /// then `"x":1`, `sc` (the checksum of all before it) and the
         /// record's own `c`, which the record after it links back to.
         fn stubOf(s: *State, line: []const u8, out: *std.ArrayList(u8)) error{ OutOfMemory, CorruptRecord }!bool {
-            const header = parseHeader({}, line) catch return error.CorruptRecord;
+            const gpa = s.streams.gpa;
+            const header = parseHeader(gpa, line) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CorruptRecord;
             if (header.removed) return false;
             const in = header.in_stream orelse return false;
             const id = line[in.id.from..in.id.to];
             if (in.version.compare(s.streams.truncation(id)) != .lt) return false;
-            const gpa = s.streams.gpa;
             var w: std.Io.Writer.Allocating = .fromArrayList(gpa, out);
             defer out.* = w.toArrayList();
             w.writer.print("{{\"seq\":{d},\"at\":{d},\"v\":{d},\"p\":{d}", .{ header.seq.raw(), header.at.raw(), header.version, header.p }) catch return error.OutOfMemory;
@@ -4596,8 +4608,11 @@ pub fn Journal(comptime Event: type) type {
 
         /// A line's envelope, read through its members (`envelope.read`),
         /// and its checksum checked.
-        fn parseHeader(_: void, line: []const u8) HeaderError!Header {
-            const fields = envelope.read({}, line) catch return error.CorruptRecord;
+        fn parseHeader(gpa: Allocator, line: []const u8) HeaderError!Header {
+            const fields = envelope.read(gpa, line) catch |err| switch (err) {
+                error.NotRecord => return error.CorruptRecord,
+                error.OutOfMemory => |e| return e,
+            };
             // A line that does not end in a checksum is not a record and
             // there is nothing to check it against.
             const t = fields.trailer orelse return error.CorruptRecord;
@@ -4610,7 +4625,7 @@ pub fn Journal(comptime Event: type) type {
         }
 
         /// What reading a line's envelope can find wrong with it.
-        const HeaderError = error{ CorruptRecord, ChecksumMismatch };
+        const HeaderError = Allocator.Error || error{ CorruptRecord, ChecksumMismatch };
 
         /// Only the schema and migration hook determine how an event is read.
         /// A walk owns this value rather than observing the journal as it goes.

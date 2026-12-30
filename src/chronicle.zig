@@ -42,6 +42,18 @@ const implementation = @import("journal.zig");
 /// that carries events it does not read. It is strand's `json.Raw`, read back
 /// as a slice of the record's line; `strand.json.parseLeaky(T, arena,
 /// raw.bytes, .{})` reads it as a type.
+///
+/// An event of this type, and a field of one, holds any JSON that fits in
+/// `Options.max_record_bytes`: a member given twice, a value nested however
+/// deep, a number however long. It is read back byte for byte, but for a line
+/// break between two tokens, which is written as a space since a record is one
+/// line, and white space around the value, which is not part of it. What is not
+/// JSON is refused, on writing and on reading.
+///
+/// What a `Raw` holds is not known to be fit for a type: the parse that reads
+/// it as one refuses a member given twice, 128 levels passed and a number past
+/// 1 KiB unless its options say otherwise. A type that has a `Raw` in it is read
+/// with `.raw = .syntax` in them, as a record is, to take any JSON there.
 pub const Raw = strand.json.Raw;
 
 /// Where a record sits in the sequence, and so where a reader has got to.
@@ -228,7 +240,8 @@ pub const Position = implementation.Position;
 /// accept it and `strand.json.parseLeaky` must read back what was written,
 /// strictly, with no member it does not read. A tagged union of structs is the
 /// expected shape; a `Raw` is an event kept as its bytes, read back as a slice
-/// of the line, and a `strand.json.Value` an event of any shape. A type with a
+/// of the line, and a `strand.json.Value` an event of any shape, held to the
+/// limits a parse has: no member twice, 128 levels, numbers of 1 KiB. A type with a
 /// meaning of its own declares strand's `strandSerialize` and
 /// `strandDeserialize`.
 pub fn Journal(comptime Event: type) type {
@@ -346,7 +359,8 @@ pub fn Journal(comptime Event: type) type {
         /// of the record's line, which lasts as long as the record does.
         /// `event.parse(Old, arena, .{})` reads the old shape as a type,
         /// with its strings borrowed from the line where they need no
-        /// unescaping. What the hook allocates from `arena` — that parse, a
+        /// unescaping; where `Old` has a `Raw` in it, `.{ .raw = .syntax }`
+        /// takes all that `Raw` may hold. What the hook allocates from `arena` — that parse, a
         /// string put together, a slice of the new form — lasts exactly as
         /// long as the record does, and so does anything in `event` the
         /// returned `Event` borrows. Nothing needs freeing: the arena goes
@@ -376,8 +390,8 @@ pub fn Journal(comptime Event: type) type {
         ///   does not match: the bytes on the disk are not the bytes that
         ///   were written. This is the one corruption a parse cannot find.
         /// * `CorruptRecord` — a line is not a JSON object with the members
-        ///   this format requires, or its `ev` does not parse as `Event`:
-        ///   damage that breaks the JSON is found here, before the checksum
+        ///   this format requires, or its `ev` does not parse as `Event`, one
+        ///   that gives a field twice included: damage that breaks the JSON is found here, before the checksum
         ///   is read.
         /// * `TruncatedRecord` — a line is unterminated where a complete one
         ///   was required: the final line with `Options.on_truncated` set to
@@ -463,8 +477,8 @@ pub fn Journal(comptime Event: type) type {
         ///   sequence.
         /// * `NotRoundTrippable`: the event was written to JSON but did not
         ///   parse back as `Event` the way every read parses it, one that
-        ///   writes a member it does not read back included. Nothing was
-        ///   written to the file.
+        ///   writes a member it does not read back included, or a `Raw` in it
+        ///   is not JSON. Nothing was written to the file.
         /// * `SequenceExhausted`: the newest sequence number is
         ///   `maxInt(i64)`, and one more could not be read back, because a
         ///   sequence number is a JSON integer.

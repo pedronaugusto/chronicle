@@ -1459,7 +1459,7 @@ fn describeSealed(log: *Self, io: Io, segment: *Segment) OpenError!void {
         segment.times = scanned.times;
         return;
     }
-    segment.last_seq = (try provenRecord(line.unparsed())).seq;
+    segment.last_seq = (try provenRecord(log.gpa, line.unparsed())).seq;
 }
 
 //========================================================================
@@ -2206,14 +2206,17 @@ const Envelope = struct {
 
 /// The members of a line the envelope reads, or null when the line is no
 /// record (`envelope.read`).
-fn fieldsOf(text: Unparsed) ?envelopes.Fields {
-    return text.parse({}, envelopes.read) catch null;
+fn fieldsOf(gpa: Allocator, text: Unparsed) Allocator.Error!?envelopes.Fields {
+    return text.parse(gpa, envelopes.read) catch |err| switch (err) {
+        error.NotRecord => null,
+        error.OutOfMemory => |e| return e,
+    };
 }
 
 /// A line's `seq`, `at` and `c`, or null when the line is not an object
 /// carrying a sequence number at all.
-fn envelopeOf(text: Unparsed) ?Envelope {
-    return envelopeFrom(fieldsOf(text) orelse return null);
+fn envelopeOf(gpa: Allocator, text: Unparsed) Allocator.Error!?Envelope {
+    return envelopeFrom(try fieldsOf(gpa, text) orelse return null);
 }
 
 fn envelopeFrom(fields: envelopes.Fields) ?Envelope {
@@ -2226,8 +2229,8 @@ const Proven = struct { seq: Seq, c: u32 };
 
 /// Read a line whose numbers decide which segments stand: its checksum is
 /// checked before either is taken from it.
-fn provenRecord(text: Unparsed) error{ CorruptRecord, ChecksumMismatch }!Proven {
-    const fields = fieldsOf(text) orelse return error.CorruptRecord;
+fn provenRecord(gpa: Allocator, text: Unparsed) (Allocator.Error || error{ CorruptRecord, ChecksumMismatch })!Proven {
+    const fields = try fieldsOf(gpa, text) orelse return error.CorruptRecord;
     const found = fields.stamp() orelse return error.CorruptRecord;
     const trailer = fields.trailer orelse return error.CorruptRecord;
     if (Crc32c.hash(trailer.covered) != trailer.sum) return error.ChecksumMismatch;
@@ -2517,7 +2520,7 @@ fn scanSegment(log: *Self, io: Io, segment: Segment, place: enum { sealed, newes
             at_header = false;
         } else {
             // Each line is read once, for everything the scan asks of it.
-            const fields = if (text) |bytes| fieldsOf(bytes) else null;
+            const fields = if (text) |bytes| try fieldsOf(log.gpa, bytes) else null;
             const found = if (fields) |members| envelopeFrom(members) else null;
             const seq = values.advance(segment.base_seq, scanned.lines) catch return error.CorruptRecord;
             ending.line(text, fields, seq, .{ .lines = scanned.lines, .complete_bytes = scanned.complete_bytes, .chain = scanned.chain });
@@ -2842,7 +2845,7 @@ pub const Scan = struct {
                 error.LineTooLong => return false,
                 error.ControlByte, error.MissingSeparator => aegis.assert.never("the framing rejects no control byte and has no separator"),
             }) orelse return false;
-            const found = envelopeOf(.init(line.line)) orelse continue;
+            const found = try envelopeOf(scan.gpa, .init(line.line)) orelse continue;
             if (found.seq.compare(seq) != .lt) return true;
         }
     }
@@ -3032,10 +3035,11 @@ fn endOf(log: *Self, io: Io, segment: Segment, at: usize, seq: Seq, linked: bool
     defer scan.deinit(io);
     var end: ?Bytes = null;
     while (try scan.next(io)) |line| {
-        const record = (provenRecord(line) catch |err| switch (err) {
+        const record = (provenRecord(log.gpa, line) catch |err| switch (err) {
             // No number to go by. The walk back reads the line and reports it,
             // or it is after `seq` and not asked for.
             error.CorruptRecord, error.ChecksumMismatch => null,
+            error.OutOfMemory => |e| return e,
         }) orelse continue;
         if (values.below(record.seq, seq)) continue;
         if (record.seq == seq) {
@@ -3046,7 +3050,7 @@ fn endOf(log: *Self, io: Io, segment: Segment, at: usize, seq: Seq, linked: bool
         // Of the record right after it alone: where that one is damaged, what
         // a later one links to is no word on this.
         const follows = record.seq == values.following(seq);
-        return .{ .end = end orelse scan.line_start, .link = if (follows) (fieldsOf(line) orelse return error.CorruptRecord).backLink() else null };
+        return .{ .end = end orelse scan.line_start, .link = if (follows) (try fieldsOf(log.gpa, line) orelse return error.CorruptRecord).backLink() else null };
     }
     return .{ .end = end orelse segment.bytes, .link = null };
 }
@@ -3277,7 +3281,7 @@ fn scannedSeqAtOrAfter(
     defer scan.deinit(io);
     var index = values.no_records;
     while (try scan.next(io)) |line| : (index = values.plus(index, .fromRaw(1))) {
-        const envelope = envelopeOf(line) orelse return error.CorruptRecord;
+        const envelope = try envelopeOf(log.gpa, line) orelse return error.CorruptRecord;
         const at = envelope.at orelse return error.CorruptRecord;
         if (!values.below(at, want)) return values.advance(from_seq, index) catch error.CorruptRecord;
     }
@@ -3383,7 +3387,7 @@ fn scannedSeqAtOrBefore(
     var index = values.no_records;
     var found: ?Seq = null;
     while (try scan.next(io)) |line| : (index = values.plus(index, .fromRaw(1))) {
-        const envelope = envelopeOf(line) orelse return error.CorruptRecord;
+        const envelope = try envelopeOf(log.gpa, line) orelse return error.CorruptRecord;
         const at = envelope.at orelse return error.CorruptRecord;
         if (values.below(want, at)) {
             if (rising) break;
@@ -3746,9 +3750,9 @@ fn writeSegmentAgain(log: *Self, io: Io, segment: Segment, before: ?Segment) Ope
     var scan = try log.scanOver(&.{segment}, values.no_bytes, .live, null);
     defer scan.deinit(io);
     while (try scan.next(io)) |line| : (count = values.plus(count, .fromRaw(1))) {
-        const record = try provenRecord(line);
+        const record = try provenRecord(log.gpa, line);
         if (record.seq != (values.advance(segment.base_seq, count) catch return error.CorruptRecord)) return error.DiscontinuousSeq;
-        const link = (fieldsOf(line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
+        const link = (try fieldsOf(log.gpa, line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
         if (link != chain) return error.BrokenChain;
         chain = record.c;
         try writer.interface.writeAll(line.readForParse());
@@ -3908,7 +3912,7 @@ fn openActive(log: *Self, io: Io) OpenError!void {
                 const line = try log.lastLineFrom(io, file, segment.*);
                 defer log.gpa.free(line.bytes);
                 if (!line.terminated) return error.TruncatedRecord;
-                break :chain (try provenRecord(line.unparsed())).c;
+                break :chain (try provenRecord(log.gpa, line.unparsed())).c;
             };
             if (indexed.synced and indexed.last_checksum == log.chain) log.closed = segment.bytes;
             return;
@@ -4137,7 +4141,7 @@ fn lastChecksum(log: *Self, io: Io, segment: Segment, root: u32) OpenError!u32 {
     const line = try log.lastLine(io, segment);
     defer log.gpa.free(line.bytes);
     if (!line.terminated) return error.TruncatedRecord;
-    return (try provenRecord(line.unparsed())).c;
+    return (try provenRecord(log.gpa, line.unparsed())).c;
 }
 
 /// Keep the active segment zero-filled `Options.preallocate_bytes` ahead of
@@ -4427,7 +4431,7 @@ fn isAllBefore(log: *Self, io: Io, at: usize, moment: Time) CompactError!bool {
     var scan = try log.scanOver(&.{segment.*}, values.no_bytes, .live, null);
     defer scan.deinit(io);
     while (try scan.next(io)) |line| {
-        const stamp = (envelopeOf(line) orelse return error.CorruptRecord).at orelse return error.CorruptRecord;
+        const stamp = (try envelopeOf(log.gpa, line) orelse return error.CorruptRecord).at orelse return error.CorruptRecord;
         if (!values.below(stamp, moment)) return false;
     }
     return true;
@@ -4518,7 +4522,7 @@ fn offsetAfter(log: *Self, io: Io, segment: Segment, seq: Seq) (OpenError || err
         const past = at.compare(seq) == .gt;
         // A segment cut before its first record keeps no part of a batch.
         if (at.eql(seq) or (past and offset != segment.header_bytes)) {
-            if (batchIn(line)) |batch| {
+            if (try batchIn(log.gpa, line)) |batch| {
                 if (batch.first.compare(seq) != .gt and seq.compare(batch.last) == .lt) return error.SeqInsideBatch;
             }
         }
@@ -4530,8 +4534,8 @@ fn offsetAfter(log: *Self, io: Io, segment: Segment, seq: Seq) (OpenError || err
 
 /// The atomic batch the record of `text` was written in, or null for one in
 /// none and for a line that is no record.
-fn batchIn(text: Unparsed) ?envelopes.Batch {
-    return (fieldsOf(text) orelse return null).batchOf();
+fn batchIn(gpa: Allocator, text: Unparsed) Allocator.Error!?envelopes.Batch {
+    return (try fieldsOf(gpa, text) orelse return null).batchOf();
 }
 
 /// Rewrite the log keeping only the records after `keep_after_seq`.
@@ -4690,7 +4694,7 @@ fn rewriteSegment(log: *Self, io: Io, segment: Segment, keep_from: Seq) CompactE
             // Records are copied byte for byte, so the new file's chain has
             // to root where the first of them links back to. That number is
             // in the record itself.
-            const root = (fieldsOf(line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
+            const root = (try fieldsOf(log.gpa, line) orelse return error.CorruptRecord).backLink() orelse return error.CorruptRecord;
             var buffer: [longest_header.raw()]u8 = undefined;
             const header: SegmentHeader = .{
                 .version = start_format,

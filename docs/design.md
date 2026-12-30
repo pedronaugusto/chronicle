@@ -94,7 +94,7 @@ count.
 Everything a scan returns, and every file read whole, is a `values.Unparsed`
 (`aegis.input.Untrusted([]const u8)`). It cannot be read as a record, a segment
 header or a sequence number without handing it to the reader that answers for it,
-whose result is a refined value or a named refusal: `envelope.read` for a
+whose result is a refined value, a named refusal or `OutOfMemory`: `envelope.read` for a
 record's members (`Fields`, from which `head`, `stamp`, `backLink` and `batchOf`
 are taken), `parseHeader` for a record's envelope with its checksum checked,
 `parseSegmentHeader` for a file's first line, `streams.Index.parse` for a
@@ -119,6 +119,26 @@ before its `seq` or `c` is taken. A segment whose root does not link to the one
 before it is `BrokenChain`, whatever it holds, and nothing is removed because of
 one. A segment that overlaps the one before it replaces it only when both end in the
 same record. Everything else there is refused, and the files are left.
+
+**What an event may hold.** A `Raw` is JSON the journal keeps for someone else, so the
+journal asks one thing of it: that it is JSON. Whether a name may come twice, how deep a
+value goes and how long a number is are for whoever reads the bytes as something, and a
+journal that refused them would lose what it was given or, worse, not open. What is read
+into a type is held to strand's limits as it always was, in the same record too, since
+there the reader is this package: a field given twice has no one meaning. strand says the
+two apart with one option (`raw = .syntax`), set where a record is written, where its
+envelope is read, and where its event is parsed, which one function's options do for every
+read (`eventParse`). The envelope's read goes over every member's value, the event's
+included, before any type is known, so it checks all of them as JSON alone and the parse
+of the event says the rest.
+
+A `Raw` is as deep as the record's size allows: two bytes a level, so 524 000 levels in the
+1 MiB a record may be by default. Its check is a loop, not a call a level, and holds one bit
+a level: 1024 of them on the stack and the rest on the journal's allocator until the value
+is passed, 64 KiB for that record and up to twice as much while the list grows. So a
+record's envelope can want memory, and running out of it is `OutOfMemory` everywhere a line
+is read, never a line that is no record: an open that took the one for the other would call
+a good journal damaged, or cut its last record off.
 
 A header's event span is cut from the line it was read from; handing `eventFrom`
 a pair that do not belong together is refused in every build, not only in Debug.
