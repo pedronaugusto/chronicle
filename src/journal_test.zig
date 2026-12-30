@@ -9213,7 +9213,7 @@ test "an event holding any JSON is appended byte for byte, read back at once or 
         defer journal.deinit(io);
         try expect.equal(Records.fromRaw(4), try journal.verify(io));
         const read = try journal.readStream(io, stream, .fromRaw(1));
-        defer read.deinit(io);
+        defer read.deinit();
         try testing.expectEqualStrings(body, (try read.next(io)).?.event.took.body.bytes);
         // Compaction copies the lines it keeps, and a truncated stream's go.
         try journal.truncateStreamBefore(io, stream, .fromRaw(3));
