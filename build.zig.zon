@@ -7,10 +7,7 @@
 
         // Encoding and decoding a line. Pinned to a commit; the hash is what
         // the build checks.
-        .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.19.0#9d5d94451ea47699229c833f9eb68a834115b6a5",
-            .hash = "strand-0.19.0-8LNWVq-WNACr_GnYVpw656NfSinkk8jA78MbYgzgsLqy",
-        },
+        .strand = .{ .path = "../strand-owned" },
 
         // Durable files: every sync, atomic replace, batch and file identity.
         .airlock = .{
