@@ -3445,10 +3445,14 @@ pub fn chainTip(log: *const Self) u32 {
 ///
 /// `proof` is the first record of its commit when it has no `u`, null when it
 /// has one.
+///
+/// `bytes` holds no newline, which would make two broken lines of a record that
+/// was acknowledged. strand writes a record on one line whatever is in it, and
+/// this holds it to that, in every build, before the line is in the file.
 pub fn stageLine(log: *Self, io: Io, bytes: []const u8, at: Time, checksum: u32, proof: ?Seq, rotation: Rotation) Self.StageError!void {
     log.assertValid();
     if (log.active == null) return error.ReadOnly;
-    aegis.assert.invariant(std.mem.findScalar(u8, bytes, '\n') == null, "std.mem.findScalar(u8, bytes, '\\n') == null");
+    aegis.assert.invariant(std.mem.findScalar(u8, bytes, '\n') == null, "a record's line has a newline in it, which would split the record on the disk");
     var segment = &log.segments.items[log.segments.items.len - 1];
 
     const needed: Bytes = .fromRaw(bytes.len + 1);

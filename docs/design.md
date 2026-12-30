@@ -598,6 +598,11 @@ the early seals for `index_memory`.
   `i64`, or outside its batch.
 - `encode` refuses to write a record with such a number: it would be durable
   before anything read it back.
+- `Log.stageLine` stops at a line with a newline in it. The newline is what ends a
+  record, so one inside it would leave two lines, neither of them a record. strand
+  escapes one in a string and writes one between the tokens of a `Raw` as a space, so
+  none comes; the check is on the bytes that go to the file, and costs a pass over
+  them.
 - `Builder.wants` and the log's offsets use checked subtraction, so a record
   that moves backwards in its segment stops the program.
 
