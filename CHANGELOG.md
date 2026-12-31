@@ -6,9 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-31
+
+### Breaking
+
+- chronicle is on strand 0.20: a program that uses strand beside it, as one whose events hold a `strand.json.Raw` or a `strand.json.Value` does, moves to it.
+
 ### Changed
 
 - A record with a value nested past 1024 levels takes a bit a level on the journal's allocator while its envelope is read, an open's first look at the log included. Running out of it is `OutOfMemory`.
+- Pins strand 0.20.0 and reactor 0.13.1; development on preflight 0.27.3.
 
 ### Fixed
 
@@ -1011,7 +1018,8 @@ back.
 - Fuzz tests over arbitrary journal and snapshot file contents, because the
   file shapes this package exists to survive are the ones nobody chose.
 
-[Unreleased]: https://github.com/pedronaugusto/chronicle/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/chronicle/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/pedronaugusto/chronicle/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/pedronaugusto/chronicle/compare/v0.13.1...v0.14.0
 [0.11.0]: https://github.com/pedronaugusto/chronicle/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/pedronaugusto/chronicle/compare/v0.9.6...v0.10.0
