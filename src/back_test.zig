@@ -222,27 +222,32 @@ test "damage to any byte of a record is the same error from both sides" {
 
 test "a record changed with its checksum breaks the chain from both sides" {
     const io = testing.io;
-    const a_record = "{\"counted\":{\"n\":6,";
+    // Ten digits each, of which the last six are free to change.
+    const base = 1_000_000_000;
+    const a_record = "{\"counted\":{\"n\":1000";
     var p = try Place.init();
     defer p.deinit();
     const journal = try Journal.open(testing.allocator, io, p.path, .{ .max_segment_records = .fromRaw(4) });
     defer journal.deinit(io);
-    for (1..13) |n| _ = try journal.append(io, .fromRaw(@intCast(n)), counted(@intCast(n)).event, .{});
+    for (1..13) |n| _ = try journal.append(io, .fromRaw(@intCast(n)), counted(@intCast(base + n)).event, .{});
     const name = try p.segment(5);
     const whole = try p.read(name);
-    const digit = std.mem.find(u8, whole, a_record).? + a_record.len - 2;
-    const start = std.mem.findScalarLast(u8, whole[0..digit], '\n').? + 1;
-    const end = std.mem.findScalarPos(u8, whole, digit, '\n').?;
+    const digits = std.mem.find(u8, whole, a_record ++ "000006,").? + a_record.len;
+    const start = std.mem.findScalarLast(u8, whole[0..digits], '\n').? + 1;
+    const end = std.mem.findScalarPos(u8, whole, digits, '\n').?;
     const sum_at = std.mem.findLast(u8, whole[0..end], ",\"c\":").?;
-    // Another number whose checksum has as many digits, so that nothing moves.
-    const found = for ("012345789") |other| {
-        const changed = try p.arena.allocator().dupe(u8, whole);
-        changed[digit] = other;
-        const sum = try p.arena.allocator().print("{d}", .{chronicle.checksum(changed[start..sum_at])});
-        const room = changed[sum_at + 5 .. end - 1];
+    // Another number whose checksum has as many digits, so that nothing moves. Most have ten, and
+    // one with fewer may take many numbers to meet.
+    const found = try p.arena.allocator().dupe(u8, whole);
+    const room = found[sum_at + 5 .. end - 1];
+    for (0..1_000_000) |other| {
+        if (other == 6) continue;
+        _ = try std.mem.print(found[digits..][0..6], "{d:0>6}", .{other});
+        var buffer: [20]u8 = undefined;
+        const sum = try std.mem.print(&buffer, "{d}", .{chronicle.checksum(found[start..sum_at])});
         if (sum.len != room.len) continue;
         @memcpy(room, sum);
-        break changed;
+        break;
     } else return error.NoChecksumFits;
     try p.write(name, found);
     // Every record reads; the link between two of them does not hold.
